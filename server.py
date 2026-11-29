@@ -1,14 +1,24 @@
 """server.py — Servidor Web/API do nó BRN
-Versão: 13.9.27
+Versão: 13.9.28
 ================================================================
-v13.9.27 (2026-11-24) — DESCOBERTA DE PEER MAIS ALTO + SYNC FORÇADO:
-  [NEW] GET /api/peers — lista peers ordenados por altura DESC.
-  [NEW] GET /api/sync/peer-max — pergunta via P2P a altura de cada peer.
-  [NEW] POST /api/sync/force — força sync com o peer mais alto.
-  [NEW] POST /api/sync/auto — descobre peer mais alto e dispara sync.
-  [NEW] GET /api/sync/status melhorado com max_peer_height e peer_mais_alto.
-  [KEEP] v13.9.26: /api/mine/gate, /api/consensus/validators,
-         /api/block/<h>/signatures, /api/trust/nodes, etc.
+v13.9.28 (2026-11-29) — PROPAGAÇÃO DE VALIDADOR + GUARDA DE SK:
+  [NEW] POST /api/wallet/integrate — endpoint que o
+        wallet_integrator.integrate_and_propagate() dos peers
+        chamava e tomava HTTP 404. Recebe pubkey, adiciona ao
+        trust, broadcasta via P2P, devolve {ok, refreshed,
+        peers, multisig_ready, in_trust, in_top5}.
+  [NEW] POST /api/trust/add_validator — alias/compat.
+  [NEW] GET /api/trust/whoami — retorna local_pk deste nó.
+  [FIX] api_nova_carteira NÃO sobrescreve _local_validator_sk
+        quando já existe chave diferente (vinda de .validator_sk
+        via auto_config). Sintoma corrigido: criar carteira nova
+        na GUI trocava o signer e forçava fork com os peers.
+        Use BRN_WALLET_SK_OVERWRITE=1 para reverter.
+  [FIX] api_wallet_set_validator_sk — mesma proteção, 409 em
+        conflito sem env var.
+  [NEW] _install_sk_with_guard, _add_validator_to_trust,
+        _persist_trust, _broadcast_trust_update.
+  [KEEP] 100% do v13.9.27.
 ================================================================
 """
 from __future__ import annotations
@@ -132,6 +142,293 @@ def _get_pool_client_local():
 
 
 # ============================================================
+# [v13.9.28] HELPERS DE SK COM GUARDA DE CONFLITO
+# ============================================================
+def _current_sk_pubkey(chain) -> str:
+    """Retorna a pubkey da SK atualmente instalada no chain ('' se nenhuma)."""
+    if chain is None:
+        return ""
+    sk = getattr(chain, "_local_validator_sk", None)
+    if sk is None:
+        return ""
+    try:
+        return (getattr(sk, "pub_hex", "") or "").lower()
+    except Exception:
+        return ""
+
+
+def _install_sk_with_guard(chain, wallet_obj,
+                           allow_overwrite: Optional[bool] = None,
+                           source: str = "manual") -> Dict[str, Any]:
+    """Instala a SK no chain, respeitando conflito.
+
+    Retorna:
+      {
+        "installed": bool,       # se ficou instalada agora
+        "already_ok": bool,      # se já era a mesma SK
+        "conflict": bool,        # se havia SK diferente e não sobrescrevemos
+        "existing_pubkey": str,
+        "new_pubkey": str,
+        "reason": str,           # "primeira_instalacao" | "ja_instalada" |
+                                 # "conflict" | "overwritten" | "chain_ausente" |
+                                 # "error:<msg>"
+      }
+    """
+    out = {
+        "installed": False, "already_ok": False, "conflict": False,
+        "existing_pubkey": "", "new_pubkey": "", "reason": "",
+    }
+    if chain is None:
+        out["reason"] = "chain_ausente"
+        return out
+
+    try:
+        new_pub = (wallet_obj.pub_hex or "").lower()
+    except Exception as e:
+        out["reason"] = f"error:pubkey_invalida:{e}"
+        return out
+    out["new_pubkey"] = new_pub
+
+    if allow_overwrite is None:
+        allow_overwrite = (os.environ.get("BRN_WALLET_SK_OVERWRITE", "0") == "1")
+
+    existing_pub = _current_sk_pubkey(chain)
+    out["existing_pubkey"] = existing_pub
+
+    if not existing_pub:
+        try:
+            chain.set_local_validator_sk(wallet_obj)
+            out["installed"] = True
+            out["reason"] = "primeira_instalacao"
+            log.info(
+                "[SK-GUARD] source=%s — primeira instalação: %s…",
+                source, new_pub[:16],
+            )
+            return out
+        except Exception as e:
+            out["reason"] = f"error:set_sk:{e}"
+            log.exception("[SK-GUARD] set_local_validator_sk falhou")
+            return out
+
+    if existing_pub == new_pub:
+        out["already_ok"] = True
+        out["reason"] = "ja_instalada"
+        log.info(
+            "[SK-GUARD] source=%s — chave já instalada: %s…",
+            source, new_pub[:16],
+        )
+        return out
+
+    if not allow_overwrite:
+        out["conflict"] = True
+        out["reason"] = "conflict"
+        log.warning(
+            "[SK-GUARD] source=%s — CONFLITO: chain assina com %s…, "
+            "carteira tem %s…. NÃO sobrescrevi (BRN_WALLET_SK_OVERWRITE=0).",
+            source, existing_pub[:16], new_pub[:16],
+        )
+        return out
+
+    try:
+        log.warning(
+            "[SK-GUARD] source=%s — SOBRESCREVENDO %s… → %s… "
+            "(allow_overwrite=True)",
+            source, existing_pub[:16], new_pub[:16],
+        )
+        chain.set_local_validator_sk(wallet_obj)
+        out["installed"] = True
+        out["reason"] = "overwritten"
+        return out
+    except Exception as e:
+        out["reason"] = f"error:set_sk:{e}"
+        log.exception("[SK-GUARD] set_local_validator_sk (overwrite) falhou")
+        return out
+
+
+# ============================================================
+# [v13.9.28] HELPERS DE TRUST (para /api/wallet/integrate)
+# ============================================================
+def _persist_trust(trust) -> bool:
+    """Tenta persistir trust em disco via método conhecido."""
+    if trust is None:
+        return False
+    for name in ("save", "save_to_disk", "persist", "_save"):
+        m = getattr(trust, name, None)
+        if callable(m):
+            try:
+                m()
+                return True
+            except Exception as e:
+                log.debug("[trust] %s falhou: %s", name, e)
+    return False
+
+
+def _add_validator_to_trust(trust, pubkey: str, address: str = "",
+                             trust_score: float = 500.0,
+                             peer_addr: str = "",
+                             node_id: str = "") -> Dict[str, Any]:
+    """Adiciona/atualiza um validador no trust_network.
+
+    Compatível com múltiplas APIs de TrustNetwork. Retorna
+    {"ok": bool, "via": str, "msg": str}.
+    """
+    if trust is None:
+        return {"ok": False, "via": "", "msg": "trust_network não injetado"}
+
+    pubkey = (pubkey or "").strip().lower()
+    if not pubkey:
+        return {"ok": False, "via": "", "msg": "pubkey vazia"}
+
+    # Tentativa por método conhecido (kwargs primeiro, depois posicional)
+    for name in ("add_or_update_node", "add_node", "register_node",
+                 "upsert_node", "add_validator", "register_validator"):
+        m = getattr(trust, name, None)
+        if not callable(m):
+            continue
+        try:
+            m(
+                pubkey,
+                trust_score=float(trust_score),
+                is_validator=True,
+                address=address or "",
+                peer_addr=peer_addr or "",
+                node_id=node_id or "",
+            )
+            return {"ok": True, "via": name, "msg": "ok"}
+        except TypeError:
+            try:
+                m(pubkey, float(trust_score), True)
+                return {"ok": True, "via": f"{name}(posicional)",
+                        "msg": "ok"}
+            except Exception as e:
+                return {"ok": False, "via": name, "msg": str(e)}
+        except Exception as e:
+            return {"ok": False, "via": name, "msg": str(e)}
+
+    # Fallback: mexe direto em trust.nodes (precisa da classe Node)
+    try:
+        nodes = getattr(trust, "nodes", None)
+        if not isinstance(nodes, dict):
+            return {"ok": False, "via": "",
+                    "msg": "trust.nodes ausente ou não-dict"}
+
+        if pubkey in nodes:
+            node = nodes[pubkey]
+            try:
+                node.trust_score = float(trust_score)
+            except Exception:
+                pass
+            try:
+                node.is_validator = True
+            except Exception:
+                pass
+            for attr, val in (("address", address), ("peer_addr", peer_addr),
+                              ("node_id", node_id)):
+                if val:
+                    try:
+                        setattr(node, attr, val)
+                    except Exception:
+                        pass
+            return {"ok": True, "via": "nodes[existing]", "msg": "atualizado"}
+
+        NodeClass = type(next(iter(nodes.values()))) if nodes else None
+        if NodeClass is None:
+            return {"ok": False, "via": "",
+                    "msg": "sem classe Node detectável para criar"}
+
+        kwargs = {"public_key": pubkey,
+                  "trust_score": float(trust_score),
+                  "is_validator": True}
+        if address:
+            kwargs["address"] = address
+        if peer_addr:
+            kwargs["peer_addr"] = peer_addr
+        if node_id:
+            kwargs["node_id"] = node_id
+
+        try:
+            nodes[pubkey] = NodeClass(**kwargs)
+        except TypeError:
+            nodes[pubkey] = NodeClass()
+            n = nodes[pubkey]
+            for k, v in kwargs.items():
+                try:
+                    setattr(n, k, v)
+                except Exception:
+                    pass
+        return {"ok": True, "via": "nodes[new]", "msg": "criado"}
+    except Exception as e:
+        return {"ok": False, "via": "fallback", "msg": str(e)}
+
+
+def _broadcast_trust_update(pubkey: str, address: str = "",
+                             trust_score: float = 500.0,
+                             peer_addr: str = "") -> Dict[str, Any]:
+    """Tenta broadcastar a nova pubkey para os outros peers via P2P."""
+    p2p = _get_p2p_manager()
+    if p2p is None:
+        return {"ok": False, "sent": 0, "via": "",
+                "msg": "p2p não injetado"}
+
+    payload = {
+        "pubkey": pubkey,
+        "address": address or "",
+        "trust_score": float(trust_score),
+        "is_validator": True,
+        "peer_addr": peer_addr or "",
+    }
+
+    for name in ("broadcast_trust_update", "broadcast_trust",
+                 "broadcast_validators", "broadcast_validator_add"):
+        m = getattr(p2p, name, None)
+        if callable(m):
+            try:
+                r = m(payload)
+                return {"ok": True, "sent": 1, "via": name,
+                        "msg": f"retorno={r!r}"[:200]}
+            except TypeError:
+                try:
+                    r = m(pubkey, float(trust_score), True)
+                    return {"ok": True, "sent": 1, "via": f"{name}(posicional)",
+                            "msg": f"retorno={r!r}"[:200]}
+                except Exception as e:
+                    return {"ok": False, "sent": 0, "via": name,
+                            "msg": str(e)}
+            except Exception as e:
+                return {"ok": False, "sent": 0, "via": name, "msg": str(e)}
+
+    log.info(
+        "[trust-broadcast] p2p sem método broadcast_trust_*. "
+        "pubkey=%s… só foi adicionada ao trust LOCAL. Outros peers "
+        "precisam rodar POST /api/wallet/integrate com a mesma pubkey.",
+        (pubkey or "")[:16],
+    )
+    return {"ok": False, "sent": 0, "via": "",
+            "msg": "p2p sem método de broadcast; adicionado só localmente"}
+
+
+def _trust_snapshot(trust) -> Dict[str, Any]:
+    """Resumo do trust para a resposta do /api/wallet/integrate."""
+    out = {"total": 0, "validators": 0, "connected": 0}
+    if trust is None or not hasattr(trust, "nodes"):
+        return out
+    try:
+        nodes = trust.nodes or {}
+        out["total"] = len(nodes)
+        out["validators"] = sum(
+            1 for n in nodes.values()
+            if getattr(n, "is_validator", False)
+        )
+        out["connected"] = sum(
+            1 for n in nodes.values()
+            if getattr(n, "connected", False)
+        )
+    except Exception:
+        pass
+    return out
+
+
+# ============================================================
 # Helpers de gate
 # ============================================================
 def _build_gate_detail() -> dict:
@@ -237,7 +534,6 @@ def _compute_mining_allowed() -> tuple:
 # Helpers de sync
 # ============================================================
 def _list_peers_from_db() -> List[Dict[str, Any]]:
-    """Lê peers do SQLite, normaliza e ordena por altura DESC."""
     if _chain is None or not hasattr(_chain.db, "listar_peers"):
         return []
     try:
@@ -280,7 +576,6 @@ def _list_peers_from_db() -> List[Dict[str, Any]]:
 
 
 def _probe_peer_height(peer_addr: str, timeout: float = 2.0) -> Optional[int]:
-    """Pergunta a um peer via P2P qual é a altura dele."""
     try:
         from p2p_unified import P2PClient
     except ImportError:
@@ -304,10 +599,6 @@ def _probe_peer_height(peer_addr: str, timeout: float = 2.0) -> Optional[int]:
 
 def _find_highest_peer(probe_p2p: bool = True,
                       timeout_per_peer: float = 2.0) -> Dict[str, Any]:
-    """
-    Retorna o peer com maior altura. Se probe_p2p=True, pergunta
-    a altura em tempo real via P2P (mais confiável); senão usa o DB.
-    """
     local_h = -1
     if _chain is not None:
         try:
@@ -353,7 +644,6 @@ def _find_highest_peer(probe_p2p: bool = True,
 
 def _do_force_sync(peer_addr: Optional[str] = None,
                    auto: bool = True) -> Dict[str, Any]:
-    """Força sync com um peer (ou descobre o mais alto se auto=True)."""
     global _last_force_sync
 
     p2p = _get_p2p_manager()
@@ -466,7 +756,7 @@ def health():
             "bootstrap_would_fire": len(active) < 2,
             "local_pk": (local_pk[:16] + "...") if local_pk else "",
         },
-        "version": "13.9.27",
+        "version": "13.9.28",
     })
 
 
@@ -665,6 +955,23 @@ def api_block_signatures(height: int):
 # ============================================================
 # [4] TRUST NETWORK
 # ============================================================
+@app.route("/api/trust/whoami", methods=["GET"])
+def api_trust_whoami():
+    """[v13.9.28] Diagnóstico: retorna o local_pk e peer_id deste nó."""
+    local_pk = _current_sk_pubkey(_chain)
+    trust = _get_trust_network()
+    snap = _trust_snapshot(trust)
+    return jsonify({
+        "ok": True,
+        "peer_id": _BRN_PEER_ID,
+        "local_pk": (local_pk[:16] + "...") if local_pk else "",
+        "local_pk_full": local_pk,
+        "sk_installed": bool(local_pk),
+        "trust": snap,
+        "version": "13.9.28",
+    })
+
+
 @app.route("/api/trust/nodes", methods=["GET"])
 def api_trust_nodes():
     try:
@@ -710,15 +1017,11 @@ def api_trust_nodes():
 @app.route("/api/trust/stats", methods=["GET"])
 def api_trust_stats():
     trust = _get_trust_network()
-    if trust is None or not hasattr(trust, "nodes"):
+    snap = _trust_snapshot(trust)
+    if snap["total"] == 0:
         return jsonify({"ok": True, "total": 0, "validators": 0,
                         "connected": 0, "top_score": 0.0})
     try:
-        total = len(trust.nodes)
-        validators = sum(1 for n in trust.nodes.values()
-                         if getattr(n, "is_validator", False))
-        connected = sum(1 for n in trust.nodes.values()
-                        if getattr(n, "connected", False))
         top_score = 0.0
         for n in trust.nodes.values():
             try:
@@ -728,11 +1031,219 @@ def api_trust_stats():
             except Exception:
                 pass
         return jsonify({
-            "ok": True, "total": total, "validators": validators,
-            "connected": connected, "top_score": top_score,
+            "ok": True,
+            "total": snap["total"],
+            "validators": snap["validators"],
+            "connected": snap["connected"],
+            "top_score": top_score,
         })
     except Exception as e:
         return jsonify({"ok": False, "msg": str(e)}), 500
+
+
+# ============================================================
+# [4.b] [v13.9.28] /api/wallet/integrate — o endpoint que o
+#       wallet_integrator dos peers chama e tomava HTTP 404.
+# ============================================================
+@app.route("/api/wallet/integrate", methods=["POST"])
+def api_wallet_integrate():
+    """Recebe pubkey de um peer e adiciona como validador no trust local.
+
+    É chamado por `wallet_integrator.integrate_and_propagate()` no nó
+    PEER. Antes de v13.9.28 esse endpoint não existia — o peer recebia
+    HTTP 404 e o broadcast silenciosamente falhava.
+
+    Body:
+      {
+        "pubkey": "02abc…",       # obrigatório (66 hex comprimido ou 64)
+        "address": "brn1…",       # opcional
+        "node_id": "abc…",        # opcional
+        "peer_addr": "ip:port",   # opcional
+        "trust_score": 500,       # opcional, default 500
+        "broadcast": true         # opcional, default true
+      }
+
+    Retorna:
+      {
+        "ok": true,
+        "refreshed": true,
+        "peers": 3,
+        "multisig_ready": true,
+        "in_trust": true,
+        "in_top5": true,
+        "pubkey": "02abc…",
+        "trust": {"total": 3, "validators": 2, "connected": 2},
+        "via_trust": "add_or_update_node",
+        "via_broadcast": "broadcast_trust_update",
+        "existing": false,
+        "already_was_validator": false,
+        "version": "13.9.28"
+      }
+    """
+    if _chain is None:
+        return jsonify({"ok": False, "msg": "chain nao injetada",
+                        "refreshed": False, "peers": 0,
+                        "multisig_ready": False,
+                        "in_trust": False, "in_top5": False}), 503
+
+    try:
+        data = request.get_json(silent=True) or {}
+        pubkey = (data.get("pubkey")
+                  or data.get("public_key")
+                  or data.get("validator_pubkey")
+                  or "").strip().lower()
+        address = (data.get("address") or "").strip()
+        node_id = (data.get("node_id") or "").strip()
+        peer_addr = (data.get("peer_addr") or "").strip()
+        try:
+            trust_score = float(data.get("trust_score", 500.0))
+        except (ValueError, TypeError):
+            trust_score = 500.0
+        do_broadcast = bool(data.get("broadcast", True))
+
+        if not pubkey:
+            return jsonify({
+                "ok": False, "msg": "pubkey ausente",
+                "refreshed": False, "peers": 0,
+                "multisig_ready": False,
+                "in_trust": False, "in_top5": False,
+            }), 400
+        if len(pubkey) not in (64, 66):
+            return jsonify({
+                "ok": False,
+                "msg": f"pubkey deve ter 64 ou 66 chars (tem {len(pubkey)})",
+                "refreshed": False, "peers": 0,
+                "multisig_ready": False,
+                "in_trust": False, "in_top5": False,
+            }), 400
+        try:
+            int(pubkey, 16)
+        except ValueError:
+            return jsonify({
+                "ok": False, "msg": "pubkey não é hex",
+                "refreshed": False, "peers": 0,
+                "multisig_ready": False,
+                "in_trust": False, "in_top5": False,
+            }), 400
+
+        trust = _get_trust_network()
+        if trust is None:
+            return jsonify({
+                "ok": False, "msg": "trust_network não injetado no origin",
+                "refreshed": False, "peers": 0,
+                "multisig_ready": False,
+                "in_trust": False, "in_top5": False,
+            }), 503
+
+        # Já era validador antes?
+        already_was_validator = False
+        try:
+            nodes = getattr(trust, "nodes", {}) or {}
+            if pubkey in nodes:
+                already_was_validator = bool(
+                    getattr(nodes[pubkey], "is_validator", False)
+                )
+        except Exception:
+            pass
+
+        # Adicionar/atualizar no trust
+        add_res = _add_validator_to_trust(
+            trust, pubkey,
+            address=address, trust_score=trust_score,
+            peer_addr=peer_addr, node_id=node_id,
+        )
+        if not add_res["ok"]:
+            log.warning(
+                "[wallet/integrate] falha ao adicionar %s…: %s (via=%s)",
+                pubkey[:16], add_res["msg"], add_res["via"],
+            )
+            return jsonify({
+                "ok": False,
+                "msg": f"trust add falhou: {add_res['msg']}",
+                "refreshed": False, "peers": 0,
+                "multisig_ready": False,
+                "in_trust": False, "in_top5": False,
+                "via_trust": add_res["via"],
+            }), 500
+
+        # Persistir em disco
+        persisted = _persist_trust(trust)
+        if not persisted:
+            log.warning(
+                "[wallet/integrate] trust não persistiu em disco "
+                "(sem método save). A alteração vale só em memória "
+                "até o próximo restart."
+            )
+
+        # Broadcast via P2P para os outros peers
+        bcast_res = {"ok": False, "sent": 0, "via": "", "msg": ""}
+        if do_broadcast:
+            bcast_res = _broadcast_trust_update(
+                pubkey, address=address,
+                trust_score=trust_score, peer_addr=peer_addr,
+            )
+
+        # Snapshot e verificação final
+        snap = _trust_snapshot(trust)
+        in_trust = False
+        in_top5 = False
+        multisig_ready = False
+        try:
+            active = list(_chain._get_active_validators() or [])
+            in_trust = (pubkey in [p.lower() for p in active])
+            top5 = []
+            if hasattr(trust, "get_top_validators"):
+                top5 = [p.lower() for p in
+                        (trust.get_top_validators(count=5) or [])]
+            in_top5 = (pubkey in top5)
+            req = int(_chain._required_signatures(active))
+            multisig_ready = (req > 0 and len(active) > 0)
+        except Exception as e:
+            log.debug("[wallet/integrate] checagem pós-add falhou: %s", e)
+
+        log.info(
+            "[wallet/integrate] %s… (score=%.0f, addr=%s) — "
+            "via=%s persistiu=%s in_trust=%s in_top5=%s peers=%d "
+            "bcast=%s",
+            pubkey[:16], trust_score, address[:16] if address else "-",
+            add_res["via"], persisted, in_trust, in_top5,
+            snap["total"], bcast_res["via"] or "none",
+        )
+
+        return jsonify({
+            "ok": True,
+            "refreshed": persisted or add_res["ok"],
+            "peers": snap["total"],
+            "multisig_ready": multisig_ready,
+            "in_trust": in_trust,
+            "in_top5": in_top5,
+            "pubkey": pubkey,
+            "address": address,
+            "trust": snap,
+            "via_trust": add_res["via"],
+            "persisted": persisted,
+            "via_broadcast": bcast_res.get("via", ""),
+            "broadcast_sent": bcast_res.get("sent", 0),
+            "broadcast_ok": bcast_res.get("ok", False),
+            "already_was_validator": already_was_validator,
+            "version": "13.9.28",
+        })
+    except Exception as e:
+        log.exception("api_wallet_integrate falhou")
+        return jsonify({
+            "ok": False, "msg": str(e),
+            "refreshed": False, "peers": 0,
+            "multisig_ready": False,
+            "in_trust": False, "in_top5": False,
+        }), 500
+
+
+@app.route("/api/trust/add_validator", methods=["POST"])
+def api_trust_add_validator():
+    """[v13.9.28] Alias/compat para versões antigas do wallet_integrator
+    que postavam em /api/trust/add_validator em vez de
+    /api/wallet/integrate. Reaproveita a mesma implementação."""
+    return api_wallet_integrate()
 
 
 # ============================================================
@@ -770,11 +1281,29 @@ def api_wallet_set_validator_sk():
             return jsonify({"ok": False, "msg": f"SK inválida: {e}",
                             "sk_installed": False}), 400
 
+        # [v13.9.28] Guarda de conflito — mesma lógica do api_nova_carteira
+        guard = _install_sk_with_guard(
+            _chain, wobj, source="set_validator_sk"
+        )
+        if guard["conflict"]:
+            return jsonify({
+                "ok": False,
+                "sk_installed": False,
+                "msg": (
+                    f"Chain já assina com {guard['existing_pubkey'][:16]}… — "
+                    f"para trocar, defina BRN_WALLET_SK_OVERWRITE=1"
+                ),
+                "existing_pubkey": guard["existing_pubkey"],
+                "new_pubkey": guard["new_pubkey"],
+                "guard": guard,
+            }), 409
+
         propagated = False
         peers_notified = 0
         warnings = []
         errors = []
 
+        # Propagação via wallet_integrator (agora vai achar o endpoint)
         try:
             from wallet_integrator import integrate as _wi_integrate
             r = _wi_integrate(
@@ -793,10 +1322,8 @@ def api_wallet_set_validator_sk():
         except Exception as e:
             warnings.append(f"wallet_integrator exception: {e}")
 
-        try:
-            _chain.set_local_validator_sk(wobj)
-        except Exception as e:
-            errors.append(f"set_local_validator_sk: {e}")
+        if not guard["installed"] and not guard["already_ok"]:
+            errors.append(f"guard: {guard['reason']}")
 
         sk_now = getattr(_chain, "_local_validator_sk", None)
         sk_installed = sk_now is not None
@@ -805,7 +1332,8 @@ def api_wallet_set_validator_sk():
         multisig_ready = False
         try:
             active = list(_chain._get_active_validators() or [])
-            in_trust = (wobj.pub_hex in active)
+            in_trust = (wobj.pub_hex.lower() in
+                        [p.lower() for p in active])
             req = int(_chain._required_signatures(active))
             multisig_ready = (req > 0)
         except Exception:
@@ -822,6 +1350,7 @@ def api_wallet_set_validator_sk():
             "peers_notified": peers_notified,
             "warnings": warnings,
             "errors": errors,
+            "guard": guard,
         })
     except Exception as e:
         log.exception("api_wallet_set_validator_sk falhou")
@@ -834,6 +1363,16 @@ def api_wallet_set_validator_sk():
 # ============================================================
 @app.route("/api/nova-carteira", methods=["POST"])
 def api_nova_carteira():
+    """[v13.9.28] Cria carteira nova. NÃO sobrescreve SK de assinatura
+    já instalada (protege o .validator_sk do auto_config).
+
+    Comportamento:
+      - Sem carteira anterior: instala a nova SK como signer
+      - Carteira igual: idempotente
+      - Carteira diferente + BRN_WALLET_SK_OVERWRITE=0 (default):
+        NÃO sobrescreve — wallet serve só para receber
+      - BRN_WALLET_SK_OVERWRITE=1: sobrescreve (comportamento antigo)
+    """
     try:
         from wallet import Wallet
         w = Wallet()
@@ -845,6 +1384,7 @@ def api_nova_carteira():
             "warning": "Guarde a chave privada em local seguro.",
         }
 
+        # 1) Salvar em current_wallet.json (mesmo storage da GUI)
         try:
             pw = (os.environ.get("BRN_WALLET_SESSION_PASS", "").strip()
                   or os.environ.get("BRN_NODE_PASSWORD", "").strip())
@@ -861,16 +1401,37 @@ def api_nova_carteira():
             data["wallet_saved"] = False
             data["wallet_saved_error"] = str(e)
 
-        try:
-            if _chain is not None:
-                _chain.set_local_validator_sk(w)
-                data["sk_installed"] = True
-                log.info("[nova-carteira] SK instalada: %s...", w.address[:16])
-            else:
-                data["sk_installed"] = False
-        except Exception as e:
-            data["sk_installed"] = False
-            data["sk_installed_error"] = str(e)
+        # 2) [v13.9.28] Instalar SK com GUARDA de conflito
+        guard = _install_sk_with_guard(
+            _chain, w, source="nova_carteira"
+        )
+        data["sk_installed"] = guard["installed"] or guard["already_ok"]
+        data["sk_already_ok"] = guard["already_ok"]
+        data["sk_conflict"] = guard["conflict"]
+        data["sk_reason"] = guard["reason"]
+        data["sk_existing_pubkey"] = guard["existing_pubkey"][:16] + "…" if guard["existing_pubkey"] else ""
+        data["sk_new_pubkey"] = guard["new_pubkey"][:16] + "…" if guard["new_pubkey"] else ""
+
+        if guard["conflict"]:
+            data["sk_msg"] = (
+                "Carteira criada e salva. Ela recebe recompensas, MAS "
+                "a chave de assinatura de blocos NÃO foi trocada "
+                "(continua sendo a .validator_sk do auto_config). "
+                "Para trocar a validadora oficial, defina "
+                "BRN_WALLET_SK_OVERWRITE=1 ou use /api/wallet/set_validator_sk "
+                "com essa intenção."
+            )
+            log.warning(
+                "[nova-carteira] CONFLITO: chain assina com %s…, "
+                "carteira tem %s…. wallet só recebe.",
+                guard["existing_pubkey"][:16], guard["new_pubkey"][:16],
+            )
+        else:
+            log.info(
+                "[nova-carteira] SK %s: %s… (reason=%s)",
+                "instalada" if guard["installed"] else "já era",
+                guard["new_pubkey"][:16], guard["reason"],
+            )
 
         return jsonify(data)
     except Exception as e:
@@ -1686,7 +2247,6 @@ def api_sync_status():
 
 @app.route("/api/sync/peer-max", methods=["GET"])
 def api_sync_peer_max():
-    """Pergunta a cada peer conhecido (via P2P) qual é a altura dele."""
     try:
         probe = request.args.get("probe", "1") in ("1", "true", "True")
         timeout = float(request.args.get("timeout", "2.0"))
@@ -1701,7 +2261,6 @@ def api_sync_peer_max():
 
 @app.route("/api/sync/force", methods=["POST"])
 def api_sync_force():
-    """Força sync com um peer (ou descobre o mais alto se auto=True)."""
     data = request.get_json(silent=True) or {}
     peer = (data.get("peer") or request.args.get("peer") or "").strip() or None
     auto = bool(data.get("auto", True))
@@ -1715,7 +2274,6 @@ def api_sync_force():
 
 @app.route("/api/sync/auto", methods=["POST"])
 def api_sync_auto():
-    """Descobre peer mais alto e dispara sync."""
     try:
         r = _do_force_sync(peer_addr=None, auto=True)
         return jsonify(r), (200 if r.get("ok") else 400)
