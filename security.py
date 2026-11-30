@@ -110,6 +110,7 @@ DEFAULT_RATE_LIMITS = {
     "trust_nodes":      (300,  60),
     "experiment":       (60,   60),
     # [v6.3] Backup / Restore
+    "validator_announce": (30,  60),
     "backup_files":       (60,  60),
     "backup_download":    (10,  60),
     "backup_restore":     (5,   60),
