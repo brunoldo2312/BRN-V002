@@ -1,6 +1,11 @@
 """
-p2p_unified.py — BRN P2P Network v6.7.15
+p2p_unified.py — BRN P2P Network v6.7.16
 ================================================================
+v6.7.16 (2026-11-29) — REGISTRO REAL DO announce_validator:
+  [FIX] Mensagem announce_validator passa a chamar
+        trust.register_new_validator (score inicial < threshold de
+        validador; não promove sozinho). Antes era "APENAS LOG", e por
+        isso o trust_network.json ficava só com o nó local.
 v6.7.15 (2026-11-15) — FIX CRÍTICO: LOOP INFINITO NO BLOCO GENESIS:
   [FIX] _sync_incremental agora ignora a validação multi-sig para o
         Bloco #0 (Genesis), que por definição não possui assinaturas
@@ -13,6 +18,8 @@ v6.7.15 (2026-11-15) — FIX CRÍTICO: LOOP INFINITO NO BLOCO GENESIS:
 ================================================================
 """
 from __future__ import annotations
+
+__version__ = "6.7.16"
 
 import os
 import json
@@ -742,15 +749,43 @@ class P2PServer(threading.Thread):
                 return self.pbft.handle_commit(msg)
 
             if mtype == "announce_validator":
-                pub = (msg.get("pubkey") or "").strip()
+                pub = (msg.get("pubkey") or "").strip().lower()
                 addr_v = (msg.get("address") or "").strip()
-                if pub and addr_v:
+                registered = False
+                # [FIX v6.7.8] Registro real no TrustNetwork, em vez de
+                # log apenas. register_new_validator trava o score inicial
+                # abaixo de TRUST_THRESHOLD_VALIDATOR (150): anunciante
+                # não vira validador sozinho — promoção exige blocos
+                # assinados (record_block_signed / AUTO_PROMOTE_MIN_BLOCKS).
+                if pub and len(pub) == 66:
+                    trust = getattr(self.bc, "trust_net", None)
+                    if trust is not None and hasattr(
+                            trust, "register_new_validator"):
+                        try:
+                            r = trust.register_new_validator(pub, addr_v)
+                            registered = bool(r.get("ok"))
+                            if hasattr(trust, "flush"):
+                                try:
+                                    trust.flush()
+                                except Exception:
+                                    pass
+                        except Exception as e:
+                            log.debug(
+                                "[P2P] announce register falhou: %s", e)
+                if registered:
                     log.info(
-                        "[P2P] announce_validator recebido de %s (%s) — "
-                        "APENAS LOG. Registro só via /api/pool/register.",
-                        pub[:16] + "…", addr_v[:16] + "…",
+                        "[P2P] announce_validator registrado: %s… score inicial "
+                        "abaixo do threshold (não promove sozinho)",
+                        pub[:16] + "…",
                     )
-                return {"type": "ack", "ok": True}
+                elif pub:
+                    log.info(
+                        "[P2P] announce_validator de %s… sem trust/registro "
+                        "(pubkey=%s)",
+                        pub[:16] + "…",
+                        "valida" if len(pub) == 66 else "invalida",
+                    )
+                return {"type": "ack", "ok": True, "registered": registered}
 
             if mtype == "relay_capabilities":
                 if self.on_relay_caps and peer_id:
