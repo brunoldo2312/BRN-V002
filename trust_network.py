@@ -1,37 +1,36 @@
-# trust_network.py — Rede de confiança e reputação do BRN (v3.14.1)
+# trust_network.py — Rede de confiança e reputação do BRN (v3.15.0)
 # ================================================================
-# v3.14.1 (2026-11-22) — PINAGEM DE ORIGIN PUBKEY:
-#   [FIX CRÍTICO] _load() agora valida a assinatura do Origin contra
-#         BRN_ORIGIN_PUBKEY (env), não contra a origin_pubkey embutida
-#         no próprio arquivo. Antes, atacante com write no
-#         trust_network.json (ou MITM do /api/trust/download) podia
-#         assinar com chave própria e mandar origin_pubkey
-#         correspondente — o cliente aceitava. Agora, com o env
-#         setado, qualquer assinatura que não bata com a pinned é
-#         rejeitada e o cliente descarta o payload.
-#   [NEW] Se BRN_ORIGIN_PUBKEY não está setado, o cliente mantém o
-#         comportamento antigo (TOFU) MAS loga warning explícito
-#         recomendando pinar.
-#   [KEEP] v3.14: Ed25519 dos dois lados, NEW_CLIENT_INITIAL_SCORE=100,
-#         get_active_validators sem fallback, heartbeat sem score,
-#         AUTO_PROMOTE_MIN_BLOCKS=50, flush atômico.
-# v3.14 (2026-11-17): (changelog original mantido)
-#   [FIX CRÍTICO] NEW_CLIENT_INITIAL_SCORE 500 -> 100.
-#   [FIX CRÍTICO] Assinatura do Origin usa Ed25519 nos dois lados.
-#   [FIX] get_active_validators() sem fallback para top.
-#   [FIX] heartbeat() não dá score.
-#   [FIX] AUTO_PROMOTE_MIN_BLOCKS 10 -> 50.
-#   [KEEP] v3.13: flush atômico, throttled, _load com JSONDecodeError.
+# v3.15.0 (2026-12-01) — SINAL ATIVO + REMOÇÃO DE FANTASMAS:
+#   [NEW] probe_and_prune(): ping ativo TCP (:6001) + HTTP (:5000
+#         /api/trust/ping) em cada nó do trust. Quem responde tem
+#         last_seen=now, connected=True. Quem falha N vezes seguidas
+#         é REMOVIDO do trust — sai do get_top_validators() e
+#         get_active_validators(), abrindo vaga para peers ativos.
+#   [NEW] handle_ping(pubkey, ...): endpoint receptor chamado pelo
+#         /api/trust/ping. Atualiza last_seen imediatamente.
+#   [NEW] set_local_pubkey() / get_local_pubkey(): o próprio nó
+#         nunca é removido pelo probe (auto-conexão).
+#   [NEW] get_probe_state() / get_pruned_history(): diagnóstico.
+#   [NEW] Configs: BRN_TRUST_PROBE_MAX_FAILS (3),
+#         BRN_TRUST_PROBE_TCP_TIMEOUT (2s),
+#         BRN_TRUST_PROBE_HTTP_TIMEOUT (2s),
+#         BRN_TRUST_PROBE_ENABLED (1).
+#   [KEEP] 100% do v3.14.1: pinagem de origin pubkey, Ed25519,
+#          NEW_CLIENT_INITIAL_SCORE=100, get_active_validators sem
+#          fallback, AUTO_PROMOTE 50 blocos, flush atômico.
 # ================================================================
 from __future__ import annotations
 
-__version__ = "3.14.1"
+__version__ = "3.15.0"
 
 import json
 import logging
 import os
+import socket
 import threading
 import time
+import urllib.error
+import urllib.request
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
 from typing import Dict, List, Optional, Set
@@ -72,11 +71,20 @@ ACTIVE_TTL_SECONDS = int(os.environ.get("BRN_TRUST_ACTIVE_TTL", "300"))
 SCORE_PROTECTED = int(os.environ.get("BRN_TRUST_PROTECT_SCORE", "500"))
 PRUNE_INTERVAL_S = 60.0
 
-# [FIX v3.14] Nó novo nasce com 100 (new), NÃO com 500 (validador protegido)
 NEW_CLIENT_INITIAL_SCORE = float(os.environ.get("BRN_NEW_CLIENT_SCORE", "100"))
-# [FIX v3.14] 50 blocos assinados pra auto-promover, não 10
 AUTO_PROMOTE_MIN_BLOCKS = int(os.environ.get("BRN_AUTO_PROMOTE_MIN_BLOCKS", "50"))
 AUTO_PROMOTE_SCORE = float(os.environ.get("BRN_AUTO_PROMOTE_SCORE", "1000"))
+
+# ============================================================
+# [v3.15.0] Probe ativo
+# ============================================================
+PROBE_ENABLED = os.environ.get("BRN_TRUST_PROBE_ENABLED", "1") == "1"
+PROBE_MAX_FAILS = int(os.environ.get("BRN_TRUST_PROBE_MAX_FAILS", "3"))
+PROBE_TCP_TIMEOUT = float(os.environ.get("BRN_TRUST_PROBE_TCP_TIMEOUT", "2.0"))
+PROBE_HTTP_TIMEOUT = float(os.environ.get("BRN_TRUST_PROBE_HTTP_TIMEOUT", "2.0"))
+PROBE_HTTP_PORT = int(os.environ.get("BRN_TRUST_PING_PORT", "5000"))
+PROBE_P2P_PORT_DEFAULT = int(os.environ.get("BRN_P2P_PORT", "6001"))
+P2P_MAGIC = b"BRN5"
 
 
 @dataclass
@@ -153,7 +161,6 @@ class TrustNetwork:
         self.data_file = Path(data_file)
         self.local_file = self.data_file.with_suffix(".local.json")
         self.is_origin = is_origin
-        # node_sk pode ser: Ed25519PrivateKey, Wallet, ou bytes (32B seed Ed25519)
         self.node_sk = self._normalize_origin_key(node_sk)
 
         self.nodes: Dict[str, NodeRecord] = {}
@@ -162,12 +169,18 @@ class TrustNetwork:
         self._last_rotation_height: int = 0
 
         self._origin_pubkey: str = ""
+        self._local_pubkey: str = ""    # [v3.15.0]
         self._last_prune: float = 0.0
 
         self._lock = threading.RLock()
         self._dirty = False
         self._dirty_local = False
         self._last_flush = 0.0
+
+        # [v3.15.0] Tracking de falhas por peer
+        self._probe_state: Dict[str, Dict] = {}
+        # [v3.15.0] Histórico de removidos (mantém 1h)
+        self._pruned_history: List[Dict] = []
 
         self._stop_flush = threading.Event()
         self._flush_thread = threading.Thread(
@@ -184,23 +197,16 @@ class TrustNetwork:
 
     @staticmethod
     def _normalize_origin_key(node_sk):
-        """
-        [FIX v3.14] Normaliza a chave do Origin para Ed25519PrivateKey.
-        Antes o flush assumia Wallet (Schnorr) e o load assumia Ed25519.
-        Agora os dois lados usam Ed25519.
-        """
         if node_sk is None:
             return None
         if isinstance(node_sk, Ed25519PrivateKey):
             return node_sk
-        # Wallet: tem .priv (32 bytes) — usa como seed Ed25519
         priv = getattr(node_sk, "priv", None)
         if isinstance(priv, (bytes, bytearray)) and len(priv) == 32:
             try:
                 return Ed25519PrivateKey.from_private_bytes(bytes(priv))
             except Exception:
                 pass
-        # bytes / hex direto
         try:
             if isinstance(node_sk, str):
                 raw = bytes.fromhex(node_sk)
@@ -223,6 +229,452 @@ class TrustNetwork:
             log.info("[TrustNetwork] origin_pubkey=%s… (protegida)",
                      self._origin_pubkey[:16])
 
+    # ============================================================
+    # [v3.15.0] Local pubkey (próprio nó — protegido do probe)
+    # ============================================================
+    def set_local_pubkey(self, pk: str) -> None:
+        self._local_pubkey = (pk or "").strip().lower()
+        if self._local_pubkey:
+            log.info("[TrustNetwork] local_pubkey=%s… (protegida do probe)",
+                     self._local_pubkey[:16])
+
+    def get_local_pubkey(self) -> str:
+        return self._local_pubkey
+
+    # ============================================================
+    # [v3.15.0] Probe ativo — helpers
+    # ============================================================
+    @staticmethod
+    def _split_addr(addr: str, default_port: int) -> tuple:
+        """'ip:port' → (ip, port). Se não tiver ':', usa default_port."""
+        if not addr:
+            return ("", default_port)
+        addr = addr.strip()
+        if ":" in addr:
+            try:
+                ip, ps = addr.rsplit(":", 1)
+                return (ip.strip(), int(ps))
+            except (ValueError, TypeError):
+                return (addr, default_port)
+        return (addr, default_port)
+
+    def _tcp_ping(self, ip: str, port: int, timeout: float) -> Optional[Dict]:
+        """Faz get_chain_height via TCP. Retorna {'height', 'hash'} ou None."""
+        if not ip:
+            return None
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.settimeout(timeout)
+            try:
+                s.connect((ip, int(port)))
+                msg = {"type": "get_chain_height"}
+                msg["_chain"] = os.environ.get("BRN_CHAIN_ID", "mainnet")
+                msg["_port"] = int(os.environ.get("BRN_P2P_PORT", "6001"))
+                s.sendall(P2P_MAGIC + json.dumps(msg).encode())
+                raw = b""
+                deadline = time.time() + timeout
+                while time.time() < deadline:
+                    try:
+                        chunk = s.recv(65536)
+                    except socket.timeout:
+                        break
+                    if not chunk:
+                        break
+                    raw += chunk
+                    if raw.startswith(P2P_MAGIC):
+                        try:
+                            resp = json.loads(raw[len(P2P_MAGIC):].decode())
+                            return {
+                                "height": int(resp.get("height", -1)),
+                                "hash": resp.get("hash", ""),
+                            }
+                        except Exception:
+                            continue
+            finally:
+                try:
+                    s.close()
+                except Exception:
+                    pass
+        except Exception:
+            return None
+        return None
+
+    def _http_ping(self, ip: str, port: int, timeout: float) -> Optional[Dict]:
+        """POST /api/trust/ping. Retorna {'pong', 'height', 'server_time'} ou None."""
+        if not ip:
+            return None
+        url = f"http://{ip}:{int(port)}/api/trust/ping"
+        try:
+            body = json.dumps({
+                "pubkey": self._local_pubkey,
+                "from": os.environ.get("BRN_PEER_ID", ""),
+            }).encode()
+            req = urllib.request.Request(
+                url, data=body,
+                headers={"Content-Type": "application/json",
+                         "User-Agent": "brn-trust-probe/3.15"},
+            )
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                data = json.loads(r.read().decode("utf-8", errors="replace"))
+                return {
+                    "pong": bool(data.get("pong", False)),
+                    "height": int(data.get("height", -1) or -1),
+                    "server_time": data.get("server_time"),
+                }
+        except urllib.error.HTTPError as e:
+            # 404 é esperado se o peer é versão antiga — não conta como vivo
+            if e.code == 404:
+                return None
+            return None
+        except Exception:
+            return None
+
+    def _probe_one(self, pubkey: str, addr: str) -> Dict:
+        """
+        Tenta TCP :6001 e HTTP :5000.
+        Retorna {'alive': bool, 'source': 'tcp'|'http'|'none',
+                 'height': int, 'elapsed_ms': int}
+        """
+        t0 = time.time()
+        ip, p2p_port = self._split_addr(addr, PROBE_P2P_PORT_DEFAULT)
+        if not ip:
+            return {"alive": False, "source": "none", "height": -1,
+                    "elapsed_ms": 0}
+
+        # 1) TCP (fonte canônica)
+        r = self._tcp_ping(ip, p2p_port, PROBE_TCP_TIMEOUT)
+        if r is not None and r.get("height", -1) >= 0:
+            return {"alive": True, "source": "tcp",
+                    "height": int(r["height"]),
+                    "elapsed_ms": int((time.time() - t0) * 1000)}
+
+        # 2) HTTP (fallback — peer pode ter P2P fechado)
+        r2 = self._http_ping(ip, PROBE_HTTP_PORT, PROBE_HTTP_TIMEOUT)
+        if r2 is not None and r2.get("pong"):
+            return {"alive": True, "source": "http",
+                    "height": int(r2.get("height", -1)),
+                    "elapsed_ms": int((time.time() - t0) * 1000)}
+
+        return {"alive": False, "source": "none", "height": -1,
+                "elapsed_ms": int((time.time() - t0) * 1000)}
+
+    # ============================================================
+    # [v3.15.0] probe_and_prune — o método principal
+    # ============================================================
+    def probe_and_prune(self, p2p=None, chain=None,
+                        http_timeout: Optional[float] = None,
+                        tcp_timeout: Optional[float] = None,
+                        max_fails: Optional[int] = None,
+                        local_pubkey: Optional[str] = None) -> dict:
+        """
+        Sinal ativo: ping cada nó do trust, remove quem falha N vezes seguidas.
+
+        Regras:
+          - _local_pubkey (próprio nó): SEMPRE marcado como vivo (não faz ping).
+          - _origin_pubkey (âncora bootstrap): NUNCA removido. Se TCP/HTTP
+            falham, mantém como connected=False mas não incrementa falhas.
+          - Qualquer outro: TCP :6001 (2s) → HTTP :5000/api/trust/ping (2s).
+            Se ambos falham, fails += 1. Se fails >= max_fails → REMOVE.
+            Se algum responde, fails = 0, last_seen = now, connected = True.
+
+        Retorna:
+          {
+            "ok": True,
+            "probed": N,
+            "alive": M,
+            "pruned": [{"pubkey", "reason", "fails"}],
+            "still_dead": [{"pubkey", "fails"}],
+            "elapsed_ms": X,
+            "local_marked": True/False,
+            "origin_marked": True/False,
+          }
+        """
+        if not PROBE_ENABLED:
+            return {"ok": False, "msg": "probe desabilitado por env",
+                    "probed": 0, "alive": 0, "pruned": [], "still_dead": []}
+
+        t_max_fails = int(max_fails if max_fails is not None else PROBE_MAX_FAILS)
+        t_http = float(http_timeout if http_timeout is not None else PROBE_HTTP_TIMEOUT)
+        t_tcp = float(tcp_timeout if tcp_timeout is not None else PROBE_TCP_TIMEOUT)
+        # Ajusta global (usado por _probe_one) temporariamente
+        global PROBE_TCP_TIMEOUT, PROBE_HTTP_TIMEOUT
+        _prev_tcp, _prev_http = PROBE_TCP_TIMEOUT, PROBE_HTTP_TIMEOUT
+        PROBE_TCP_TIMEOUT, PROBE_HTTP_TIMEOUT = t_tcp, t_http
+
+        # Resolve local_pubkey
+        if local_pubkey:
+            local_pk = local_pubkey.strip().lower()
+        elif self._local_pubkey:
+            local_pk = self._local_pubkey
+        elif chain is not None:
+            sk = getattr(chain, "_local_validator_sk", None)
+            if sk is not None:
+                try:
+                    local_pk = (sk.pub_hex or "").lower()
+                except Exception:
+                    local_pk = ""
+            else:
+                local_pk = ""
+        else:
+            local_pk = ""
+
+        t_start = time.time()
+        now = time.time()
+        pruned: List[Dict] = []
+        still_dead: List[Dict] = []
+        alive_count = 0
+        probed = 0
+        local_marked = False
+        origin_marked = False
+
+        # Snapshot dos nós (para não segurar lock durante ping)
+        with self._lock:
+            snapshot = [
+                (nid, n.public_key.lower() if n.public_key else "",
+                 n.peer_addr or "", bool(n.is_validator))
+                for nid, n in self.nodes.items()
+            ]
+
+        for nid, pk, peer_addr, is_val in snapshot:
+            # 1) Próprio nó: sempre vivo
+            if local_pk and (pk == local_pk or nid.lower() == local_pk):
+                with self._lock:
+                    n = self.nodes.get(nid)
+                    if n is not None:
+                        n.last_seen = now
+                        n.connected = True
+                        n.last_connect_time = now
+                        self._probe_state[pk] = {
+                            "fails": 0, "last_probe": now,
+                            "last_alive": now, "source": "local",
+                        }
+                        self._mark_dirty()
+                local_marked = True
+                alive_count += 1
+                continue
+
+            # 2) Origin pinado: protege
+            if self._origin_pubkey and pk == self._origin_pubkey:
+                ip, p2p_port = self._split_addr(peer_addr, PROBE_P2P_PORT_DEFAULT)
+                probe_res = {"alive": False, "source": "none"}
+                if ip:
+                    probed += 1
+                    probe_res = self._probe_one(pk, peer_addr)
+                with self._lock:
+                    n = self.nodes.get(nid)
+                    if n is not None:
+                        if probe_res["alive"]:
+                            n.last_seen = now
+                            n.connected = True
+                            alive_count += 1
+                        else:
+                            # Não remove, só marca desconectado
+                            n.connected = False
+                        self._probe_state[pk] = {
+                            "fails": 0,
+                            "last_probe": now,
+                            "last_alive": (now if probe_res["alive"]
+                                           else self._probe_state.get(pk, {})
+                                                .get("last_alive", 0)),
+                            "source": probe_res["source"],
+                            "protected": True,
+                            "reason": "origin",
+                        }
+                        self._mark_dirty()
+                origin_marked = True
+                continue
+
+            # 3) Peers normais: ping direto
+            probed += 1
+            probe_res = self._probe_one(pk, peer_addr)
+            with self._lock:
+                n = self.nodes.get(nid)
+                if n is None:
+                    continue
+                state = self._probe_state.setdefault(pk, {
+                    "fails": 0, "last_probe": 0,
+                    "last_alive": 0, "source": "none",
+                })
+                state["last_probe"] = now
+                if probe_res["alive"]:
+                    n.last_seen = now
+                    n.connected = True
+                    n.last_connect_time = now
+                    state["fails"] = 0
+                    state["last_alive"] = now
+                    state["source"] = probe_res["source"]
+                    alive_count += 1
+                else:
+                    state["fails"] = int(state.get("fails", 0)) + 1
+                    state["source"] = "none"
+                    n.connected = False
+                    if state["fails"] >= t_max_fails:
+                        # REMOVE
+                        removed_reason = (
+                            f"probe falhou {state['fails']}x "
+                            f"(último alive: "
+                            f"{int(now - state.get('last_alive', 0))}s atrás)"
+                        )
+                        del self.nodes[nid]
+                        pruned.append({
+                            "pubkey": pk,
+                            "node_id": nid,
+                            "reason": removed_reason,
+                            "fails": state["fails"],
+                            "peer_addr": peer_addr,
+                            "was_validator": is_val,
+                        })
+                        self._pruned_history.append({
+                            "ts": now,
+                            "pubkey": pk,
+                            "node_id": nid,
+                            "reason": removed_reason,
+                            "fails": state["fails"],
+                        })
+                        self._probe_state.pop(pk, None)
+                        log.warning(
+                            "[TrustNetwork] PROBE-REMOVE: %s… (%s) — %s",
+                            nid[:12], pk[:16] if pk else "?",
+                            removed_reason,
+                        )
+                    else:
+                        still_dead.append({
+                            "pubkey": pk,
+                            "node_id": nid,
+                            "fails": state["fails"],
+                        })
+                self._mark_dirty()
+
+        # Poda o histórico de removidos (só últimos 1h)
+        cutoff = now - 3600
+        self._pruned_history = [
+            h for h in self._pruned_history if h.get("ts", 0) >= cutoff
+        ]
+
+        PROBE_TCP_TIMEOUT, PROBE_HTTP_TIMEOUT = _prev_tcp, _prev_http
+
+        elapsed = int((time.time() - t_start) * 1000)
+
+        if pruned:
+            # Marca dirty para flush
+            self._mark_dirty()
+            log.warning(
+                "[TrustNetwork] probe_and_prune: %d removido(s), %d vivo(s), "
+                "%d com falha pendente (%.0fms)",
+                len(pruned), alive_count, len(still_dead), elapsed,
+            )
+        else:
+            log.info(
+                "[TrustNetwork] probe_and_prune: %d/%d vivo(s), "
+                "%d dead (%.0fms)",
+                alive_count, probed, len(still_dead), elapsed,
+            )
+
+        return {
+            "ok": True,
+            "probed": probed,
+            "alive": alive_count,
+            "pruned": pruned,
+            "still_dead": still_dead,
+            "elapsed_ms": elapsed,
+            "local_marked": local_marked,
+            "origin_marked": origin_marked,
+            "total_nodes_after": len(self.nodes),
+        }
+
+    # ============================================================
+    # [v3.15.0] Receptor de ping — chamado pelo /api/trust/ping
+    # ============================================================
+    def handle_ping(self, pubkey: str, address: str = "",
+                    peer_addr: str = "", node_id: str = "") -> dict:
+        """
+        Registra que um peer mandou sinal. Atualiza last_seen e connected.
+
+        Se a pubkey não existir no trust, registra com score inicial (100).
+        NÃO promove para validador automaticamente — isso só via
+        record_block_signed() ou register_new_validator() com score alto.
+        """
+        pk = (pubkey or "").strip().lower()
+        if not pk:
+            return {"ok": False, "msg": "pubkey vazia"}
+        if len(pk) not in (64, 66):
+            return {"ok": False, "msg": f"pubkey inválida (len={len(pk)})"}
+        try:
+            int(pk, 16)
+        except ValueError:
+            return {"ok": False, "msg": "pubkey não é hex"}
+
+        now = time.time()
+        with self._lock:
+            n = self.nodes.get(pk)
+            if n is None:
+                n = NodeRecord(
+                    node_id=node_id or pk,
+                    address=address or pk[:16],
+                    public_key=pk,
+                    peer_addr=peer_addr or "",
+                    trust_score=NEW_CLIENT_INITIAL_SCORE,
+                    trust_level="new",
+                    last_seen=now,
+                    connected=True,
+                    last_connect_time=now,
+                )
+                self.nodes[pk] = n
+                log.info(
+                    "[TrustNetwork] handle_ping: novo %s… score=%.0f (via ping)",
+                    pk[:16], NEW_CLIENT_INITIAL_SCORE,
+                )
+            else:
+                n.last_seen = now
+                n.connected = True
+                n.last_connect_time = now
+                if peer_addr:
+                    n.peer_addr = peer_addr
+                if address:
+                    n.address = address
+                log.debug("[TrustNetwork] handle_ping: %s… atualizado",
+                          pk[:16])
+            # Reseta falhas do probe
+            self._probe_state[pk] = {
+                "fails": 0, "last_probe": now, "last_alive": now,
+                "source": "http-ping",
+            }
+            self._mark_dirty()
+            return {
+                "ok": True,
+                "pubkey": pk,
+                "score": n.trust_score,
+                "trust_level": n.trust_level,
+                "is_validator": n.is_validator,
+                "nodes_total": len(self.nodes),
+            }
+
+    # ============================================================
+    # [v3.15.0] Diagnóstico
+    # ============================================================
+    def get_probe_state(self) -> dict:
+        with self._lock:
+            return {
+                "enabled": PROBE_ENABLED,
+                "max_fails": PROBE_MAX_FAILS,
+                "tcp_timeout": PROBE_TCP_TIMEOUT,
+                "http_timeout": PROBE_HTTP_TIMEOUT,
+                "nodes": {
+                    pk: dict(st) for pk, st in self._probe_state.items()
+                },
+            }
+
+    def get_pruned_history(self) -> List[Dict]:
+        cutoff = time.time() - 3600
+        with self._lock:
+            return [
+                dict(h) for h in self._pruned_history
+                if h.get("ts", 0) >= cutoff
+            ]
+
+    # ============================================================
+    # Métodos herdados do v3.14.1 (sem mudança)
+    # ============================================================
     def sync_local_validator(self, pubkey: str, address: str = "",
                              peer_addr: str = "") -> bool:
         if not pubkey:
@@ -230,6 +682,7 @@ class TrustNetwork:
         pk = pubkey.strip().lower()
         if not pk:
             return False
+        self.set_local_pubkey(pk)
         with self._lock:
             self.register_node(pk, address or pk[:16], pk, peer_addr)
             n = self.nodes.get(pk)
@@ -252,9 +705,7 @@ class TrustNetwork:
         except ValueError:
             return {"ok": False, "msg": "pubkey não é hex"}
         pk = pubkey.strip().lower()
-        # [FIX] Default agora é 100 (new), não 500
         score = initial_score if initial_score is not None else NEW_CLIENT_INITIAL_SCORE
-        # Trava: ninguém pode se auto-registrar já como validador protegido
         score = min(score, TRUST_THRESHOLD_VALIDATOR - 1) if initial_score is None else score
         with self._lock:
             existing = self.nodes.get(pk)
@@ -331,6 +782,8 @@ class TrustNetwork:
             for nid, n in list(self.nodes.items()):
                 if self._origin_pubkey and n.public_key.lower() == self._origin_pubkey:
                     continue
+                if self._local_pubkey and n.public_key.lower() == self._local_pubkey:
+                    continue
                 if n.trust_score >= SCORE_PROTECTED:
                     continue
                 if (now - n.last_seen) > max_age_s:
@@ -353,6 +806,8 @@ class TrustNetwork:
             for nid, n in list(self.nodes.items()):
                 pk = (n.public_key or "").strip().lower()
                 if pk and pk == self._origin_pubkey:
+                    continue
+                if pk and pk == self._local_pubkey:
                     continue
                 if n.trust_score >= SCORE_PROTECTED:
                     continue
@@ -406,9 +861,8 @@ class TrustNetwork:
 
         try:
             if node_sk is not None:
-                # [FIX v3.14] Ed25519 dos dois lados. node_sk já é Ed25519PrivateKey.
                 payload = json.dumps(data, sort_keys=True, separators=(",", ":")).encode("utf-8")
-                sig = node_sk.sign(payload)  # bytes
+                sig = node_sk.sign(payload)
                 data["signature"] = sig.hex()
                 pub = node_sk.public_key().public_bytes_raw().hex()
                 data["origin_pubkey"] = pub
@@ -448,10 +902,6 @@ class TrustNetwork:
                 if sig_hex and origin_pub_hex:
                     payload = json.dumps(data, sort_keys=True, separators=(",", ":")).encode("utf-8")
                     try:
-                        # [FIX v3.14.1] Verifica contra a pubkey PINADA (env),
-                        # não contra a pubkey que veio dentro do arquivo.
-                        # Se BRN_ORIGIN_PUBKEY está setado, qualquer arquivo
-                        # assinado por outra chave é rejeitado.
                         pinned = (os.environ.get("BRN_ORIGIN_PUBKEY") or "").strip().lower()
                         if pinned:
                             if origin_pub_hex.lower() != pinned:
@@ -600,8 +1050,6 @@ class TrustNetwork:
             self._mark_dirty()
 
     def heartbeat(self, node_id: str) -> None:
-        # [FIX v3.14] Heartbeat NÃO dá score. Só atualiza last_seen.
-        # Score vem de: assinar bloco, validar bloco, ficar online de verdade.
         with self._lock:
             n = self.nodes.get(node_id)
             if not n:
@@ -786,10 +1234,6 @@ class TrustNetwork:
             return out
 
     def get_active_validators(self, count: int = 5) -> List[str]:
-        """
-        [FIX v3.14] Retorna SÓ quem está ativo de verdade.
-        Sem fallback para top. Se ninguém ativo, retorna [].
-        """
         try:
             n_target = max(1, int(count))
         except (TypeError, ValueError):
@@ -809,9 +1253,15 @@ class TrustNetwork:
                     None,
                 )
                 if origin is not None and origin not in active:
-                    # Origin é exceção: mesmo sem heartbeat recente, ela é
-                    # a âncora de bootstrap — mas SÓ ela, não o top inteiro.
                     active.append(origin)
+            if self._local_pubkey:
+                local = next(
+                    (n for n in cands
+                     if (n.public_key or "").strip().lower() == self._local_pubkey),
+                    None,
+                )
+                if local is not None and local not in active:
+                    active.append(local)
             if not active:
                 log.warning(
                     "[TrustNetwork] get_active_validators: nenhum nó ativo — retornando []"
