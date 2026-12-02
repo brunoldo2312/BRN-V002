@@ -1,116 +1,155 @@
-#!/usr/bin/env python3
-import os
-import time
-import re
+"""trust_daemon.py — Daemon de sinal + limpeza de trust (v1.1.0)
+================================================================
+v1.1.0 (2026-12-01) — PROBE ATIVO:
+  [NEW] Loop chama trust.probe_and_prune(p2p, chain) a cada intervalo
+        (default 30s). Pinga cada peer, remove quem falha N vezes,
+        deixa ativos entrarem no top5.
+  [NEW] Auto-registra a chave local no trust se ainda não estiver lá
+        (evita "connected=False" para o próprio nó).
+  [NEW] Log claro: probed/alive/pruned por ciclo.
+  [KEEP] Compatível com main._setup_trust_daemon().
+================================================================
+"""
+from __future__ import annotations
+
 import logging
+import os
+import threading
+import time
+from typing import Optional
+
+__version__ = "1.1.0"
 
 log = logging.getLogger("trust_daemon")
 
-def start_daemon(chain, trust, p2p, password, is_origin, stop_event):
-    import threading
-    
+PROBE_INTERVAL = int(os.environ.get("BRN_TRUST_PROBE_INTERVAL", "30"))
+
+
+def _local_pubkey(chain) -> str:
+    """Descobre a pubkey local do chain, se houver."""
+    if chain is None:
+        return ""
+    sk = getattr(chain, "_local_validator_sk", None)
+    if sk is None:
+        return ""
+    try:
+        return (sk.pub_hex or "").lower()
+    except Exception:
+        return ""
+
+
+def _ensure_local_in_trust(trust, chain) -> None:
+    """Garante que a chave local está no trust e marca como connected."""
+    local_pk = _local_pubkey(chain)
+    if not local_pk:
+        return
+    try:
+        if hasattr(trust, "set_local_pubkey"):
+            trust.set_local_pubkey(local_pk)
+        nodes = getattr(trust, "nodes", {})
+        if local_pk not in nodes:
+            if hasattr(trust, "sync_local_validator"):
+                trust.sync_local_validator(local_pk)
+                log.info("[TrustDaemon] chave local auto-registrada: %s…",
+                         local_pk[:16])
+        else:
+            n = nodes[local_pk]
+            n.last_seen = time.time()
+            n.connected = True
+            if hasattr(trust, "heartbeat_self"):
+                trust.heartbeat_self(local_pk)
+    except Exception as e:
+        log.debug("[TrustDaemon] _ensure_local_in_trust falhou: %s", e)
+
+
+def start_daemon(chain, trust, p2p=None, password: str = "",
+                 is_origin: bool = False,
+                 stop_evt: Optional[threading.Event] = None,
+                 interval: int = PROBE_INTERVAL) -> threading.Thread:
+    """Inicia o daemon de trust.
+
+    Loop:
+      1. Garante que a chave local está no trust (auto-register)
+      2. Chama trust.probe_and_prune(p2p, chain) — sinal ativo
+      3. Remove fantasmas via trust.remove_ghosts() se ainda houver
+      4. Log do estado a cada ciclo
+
+    Retorna a Thread (daemon) em execução.
+    """
+    if trust is None:
+        log.warning("[TrustDaemon] trust=None — daemon inativo")
+        return None
+
+    if stop_evt is None:
+        stop_evt = threading.Event()
+
+    interval = max(10, int(interval))
+
     def _loop():
-        log.info("[TrustDaemon] Iniciado (varredura a cada 120s)")
-        try:
-            from db import ChainDB
-            from secure_store import load_current_wallet
-            from bech32 import address_from_pubkey
-            from p2p_unified import P2PClient, CHAIN_ID
-        except ImportError as e:
-            log.error(f"[TrustDaemon] Falha ao importar modulos: {e}")
+        log.info("[TrustDaemon] v%s iniciado (interval=%ds, probe=%s)",
+                 __version__, interval,
+                 "ON" if os.environ.get("BRN_TRUST_PROBE_ENABLED", "1") == "1"
+                 else "OFF")
+        # Pequeno delay inicial para o boot estabilizar
+        if stop_evt.wait(3):
             return
 
-        if stop_event.wait(15):
-            return
-
-        while not stop_event.is_set():
+        last_prune_report = 0
+        while not stop_evt.wait(interval):
             try:
-                h = chain.db.height()
-                test_block = chain.db.get_block(h)
-                if not test_block:
-                    stop_event.wait(120)
-                    continue
+                # 1) Garante chave local registrada
+                _ensure_local_in_trust(trust, chain)
 
-                # [NOVO] Tenta pegar a chave da memória (GUI) primeiro
-                local_pk = ""
-                if getattr(chain, "_local_validator_sk", None) is not None:
-                    local_pk = chain._local_validator_sk.pub_hex.lower()
-                elif password:
-                    # Fallback: se a senha estiver no .env, tenta decifrar
-                    try:
-                        w = load_current_wallet(password)
-                        if w and w.get("ok"):
-                            local_pk = (w.get("public_key") or w.get("pub_hex") or "").strip().lower()
-                    except Exception:
-                        pass
+                # 2) Sinal ativo — ping todos, remove quem falhou N vezes
+                try:
+                    res = trust.probe_and_prune(
+                        p2p=p2p, chain=chain,
+                        local_pubkey=_local_pubkey(chain),
+                    )
+                    if res and res.get("pruned"):
+                        for p in res["pruned"]:
+                            log.warning(
+                                "[TrustDaemon] REMOVIDO: %s… — %s",
+                                (p.get("pubkey") or p.get("node_id") or "?")[:16],
+                                p.get("reason", "?"),
+                            )
+                    elif res:
+                        log.info(
+                            "[TrustDaemon] probe: %d/%d vivo(s), %d dead, %.0fms",
+                            res.get("alive", 0), res.get("probed", 0),
+                            len(res.get("still_dead", []) or []),
+                            res.get("elapsed_ms", 0),
+                        )
+                except AttributeError:
+                    log.debug("[TrustDaemon] trust sem probe_and_prune — "
+                              "atualize trust_network.py para v3.15.0+")
+                except Exception as e:
+                    log.warning("[TrustDaemon] probe_and_prune falhou: %s", e)
 
-                if len(local_pk) == 66 and local_pk not in trust.nodes:
-                    addr = address_from_pubkey(bytes.fromhex(local_pk))
-                    trust.register_node(node_id=local_pk, address=addr, public_key=local_pk, peer_addr="127.0.0.1:6001")
-                    trust.nodes[local_pk].trust_score = 150.0
-                    trust.nodes[local_pk].is_validator = True
-                    log.info(f"[TrustDaemon] Chave local (GUI) adicionada: {local_pk[:16]}...")
+                # 3) Remove fantasmas antigos via last_seen (legado)
+                try:
+                    if hasattr(trust, "remove_ghosts"):
+                        removed = trust.remove_ghosts(max_age_s=600)
+                        if removed and time.time() - last_prune_report > 60:
+                            log.info("[TrustDaemon] remove_ghosts: %d removidos",
+                                     removed)
+                            last_prune_report = time.time()
+                except Exception as e:
+                    log.debug("[TrustDaemon] remove_ghosts falhou: %s", e)
 
-                db = ChainDB("brn_v2_chain.db")
-                peers = db.listar_peers(apenas_ativos=True, janela=1800)
-                db.close()
-
-                if p2p:
-                    for p in peers:
-                        pk = (p.get("public_key") or "").strip().lower()
-                        peer_addr = p.get("address", "")
-                        
-                        if "127.0.0.1" in peer_addr:
-                            continue
-                        meu_ip = os.environ.get("BRN_SEU_ENDERECO", "")
-                        if meu_ip and peer_addr == meu_ip:
-                            continue
-
-                        if len(pk) != 66 or not pk.startswith(("02", "03")):
-                            try:
-                                ip, port_s = peer_addr.rsplit(":", 1)
-                                msg = {"type": "sign_block", "block": test_block, "_chain": CHAIN_ID, "_port": 6001}
-                                resp, _ = P2PClient.send_message(ip, int(port_s), msg, timeout=2.0)
-                                if resp:
-                                    new_pk = (resp.get("pubkey") or "").strip().lower()
-                                    if not new_pk and resp.get("error"):
-                                        m = re.search(r'my_pub=([0-9a-fA-F]+)', resp["error"])
-                                        if m: new_pk = m.group(1).lower()
-                                    if len(new_pk) == 66 and new_pk.startswith(("02", "03")):
-                                        pk = new_pk
-                            except Exception:
-                                pass
-                        
-                        if len(pk) == 66 and pk.startswith(("02", "03")):
-                            if pk not in trust.nodes:
-                                addr = address_from_pubkey(bytes.fromhex(pk))
-                                trust.register_node(node_id=pk, address=addr, public_key=pk, peer_addr=peer_addr)
-                                trust.nodes[pk].trust_score = 150.0
-                                trust.nodes[pk].is_validator = True
-                                trust.nodes[pk].connected = True
-                                log.info(f"[TrustDaemon] Novo validador ativo: {pk[:16]}...")
-                            else:
-                                trust.nodes[pk].last_seen = time.time()
-                                trust.nodes[pk].connected = True
-                                if trust.nodes[pk].trust_score < 150:
-                                    trust.nodes[pk].trust_score = 150.0
-                                trust.nodes[pk].is_validator = True
-
-                removidos = trust.remove_ghosts(max_age_s=180)
-                if removidos > 0:
-                    log.warning(f"[TrustDaemon] Removidos {removidos} validador(es) inativo(s).")
-
-                trust.flush()
-                validadores_atuais = [n for n in trust.nodes.values() if n.is_validator]
-                log.info(f"[TrustDaemon] Rede verificada. Validadores ativos: {len(validadores_atuais)}")
+                # 4) Log do estado
+                try:
+                    val = trust.get_active_validators(count=10)
+                    log.info("[TrustDaemon] Rede verificada. "
+                             "Validadores ativos: %d (total no trust: %d)",
+                             len(val), len(getattr(trust, "nodes", {}) or {}))
+                except Exception:
+                    pass
 
             except Exception as e:
-                log.error(f"[TrustDaemon] Erro no loop: {e}")
+                log.exception("[TrustDaemon] loop exceção: %s", e)
 
-            if stop_event.wait(120):
-                break
-                
-        log.info("[TrustDaemon] Encerrado.")
+        log.info("[TrustDaemon] encerrado")
 
     t = threading.Thread(target=_loop, daemon=True, name="TrustDaemon")
     t.start()
