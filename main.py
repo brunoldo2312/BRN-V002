@@ -1,44 +1,31 @@
-"""main.py — Entrypoint do nó BRN (v13.9.28)
+"""main.py — Entrypoint do nó BRN (v13.9.29)
 ================================================================
+v13.9.29 (2026-12-04) — GUI FALHA ≠ NÓ MORRE:
+  [FIX] _start_gui retornando False (webview ausente, sem DISPLAY,
+        erro de import) agora cai para MODO HEADLESS em vez de
+        encerrar o processo. Antes: nó morria em ~1s.
+  [NEW] _is_headless_environment(): detecta Codespace/SSH/Docker
+        (sem DISPLAY/WAYLAND_DISPLAY) e força headless sem nem
+        tentar importar webview.
+  [NEW] Bloco final de main() reestruturado: GUI roda na main
+        thread (pywebview exige) mas se falhar, mantém o loop
+        keep-alive headless ativo.
+  [KEEP] v13.9.28: mineração DINÂMICA por altura da rede
+         (_get_network_max_height), fallback isolado após
+         BRN_NO_NETWORK_FALLBACK_S, SK_VALIDATION_STATE com
+         network_max_height/source.
+  [KEEP] v13.9.27: typos em massa (getLoger, heght, auto_configre,
+         send_mesage, _sign_colector, integreate, oin, etc).
 v13.9.28 (2026-12-04) — MINERAÇÃO DINÂMICA POR ALTURA DA REDE:
   [NEW] _get_network_max_height(): consulta peers P2P + origin HTTP
         e retorna a MAIOR altura vista (ignora stale/loopback).
-  [NEW] _auto_mine_loop reescrita: em vez de esperar
-        fast_sync_until fixo, sincroniza até a MAIOR altura da rede
-        (dinâmica) e libera mineração quando local_h >= max_net - tol.
-  [NEW] SK_VALIDATION_STATE ganha network_max_height e
-        network_max_source (visíveis via /api/status).
-  [NEW] Fallback ISOLADO após BRN_NO_NETWORK_FALLBACK_S (default 300s)
-        sem peers — permite minerar sozinho em rede totalmente caída
-        (blocos serão reorg-ados quando peers voltarem).
-  [NEW] --origem continua pulando auto-mine (usa PoolManager), mas
-        BRN_FORCE_MINE=1 ignora o skip para testes.
-  [CHG] fast_sync_until continua existindo — mas só controla SKIP de
-        validação em _maybe_enable_fast_sync. NÃO bloqueia mineração.
-  [FIX] pywebview: webview.start() volta a rodar na MAIN THREAD
-        (v13.9.26 tinha colocado em thread separada e crashava com
-        "pywebview must be run on a main thread"). Loop keep-alive
-        do modo headless fica após a GUI retornar.
-v13.9.27 (2026-12-02) — CORREÇÃO DE TYPOS EM MASSA:
-  [FIX] logging.getLoger → getLogger (~25 ocorrências).
-  [FIX] chain.db.heght() → chain.db.height().
-  [FIX] SQL "SELECT MAX(heght)" → "SELECT MAX(height)".
-  [FIX] auto_configre_bootstrap → auto_configure_bootstrap.
-  [FIX] send_mesage → send_message; get_chain_heght → get_chain_height.
-  [FIX] _sign_colector → _sign_collector.
-  [FIX] integrate_and_propagate (era integreate).
-  [FIX] "".oin(...) → "".join(...).
-  [FIX] %(mesage)s → %(message)s; "% s" → "%s"; "±% d" → "±%d".
-  [FIX] Chaves de estado unificadas: local_height, target_height,
-        validators_ready, address_configured, pubkey_configured,
-        origin_online, "running".
-  [FIX] _auto_configre → _auto_configure; _delayed_auto_configre →
-        _delayed_auto_configure.
-v13.9.26 (2026-12-02) — SEGURANÇA:
-  [SEC] _resolve_validator_sk não loga sk_hex completo.
-  [SEC] .validator_sk criptografado via secure_store.
-  [FIX] port_guard loga exceções.
-  [FIX] P2PClient import fora do loop em _peer_healer_loop.
+  [NEW] _auto_mine_loop reescrita: sincroniza até a MAIOR altura da
+        rede (dinâmica) e libera mineração quando local_h >=
+        max_net - tol. fast_sync_until NÃO bloqueia mais mineração.
+  [NEW] Fallback ISOLADO após BRN_NO_NETWORK_FALLBACK_S (default 300s).
+  [NEW] SK_VALIDATION_STATE ganha network_max_height/max_source.
+  [FIX] pywebview: webview.start() na MAIN THREAD (crash antigo:
+        "pywebview must be run on a main thread").
 ================================================================
 """
 from __future__ import annotations
@@ -61,7 +48,7 @@ os.chdir(BASE_DIR)
 try:
     from version import VERSION, BUILD_DATE
 except ImportError:
-    VERSION = "13.9.28"
+    VERSION = "13.9.29"
     BUILD_DATE = "2026-12-04"
 
 try:
@@ -593,7 +580,8 @@ def _check_blockchain_version() -> bool:
         log.error("[version] não importei blockchain: %s", e)
         return os.environ.get("BRN_STRICT_MULTISIG") != "1"
 
-    ok = ver.startswith("9.4") or (ver >= "9.4.10") or ver.startswith("9.5")
+    ok = ver.startswith("9.4") or (ver >= "9.4.10") or ver.startswith("9.5") \
+         or ver.startswith("9.6") or ver.startswith("9.7")
     if ok:
         log.info("[version] blockchain.py v%s (multi-sig OK)", ver)
         return True
@@ -842,6 +830,18 @@ def _start_explorer(chain):
 # =============================================================
 # GUI / wallet
 # =============================================================
+def _is_headless_environment() -> bool:
+    """True se não há display gráfico (Codespace, SSH, Docker, etc).
+
+    Posix: sem DISPLAY nem WAYLAND_DISPLAY → headless.
+    Windows/macOS: sempre tem GUI disponível → False.
+    """
+    if os.name == "posix":
+        return not (os.environ.get("DISPLAY")
+                    or os.environ.get("WAYLAND_DISPLAY"))
+    return False
+
+
 def _candidate_gui_passwords() -> list:
     cands = []
     seen = set()
@@ -992,10 +992,29 @@ def _auto_unlock_gui(api, allow_interactive: bool = True) -> tuple:
 
 def _start_gui(allow_interactive: bool = True) -> bool:
     """Abre a janela pywebview. DEVE rodar na MAIN THREAD
-    (pywebview exige). Bloqueia até a janela ser fechada."""
+    (pywebview exige). Bloqueia até a janela ser fechada.
+
+    Retorna:
+      True  = janela abriu e foi fechada pelo usuário
+      False = não foi possível abrir (webview ausente, sem DISPLAY,
+              erro de import) — chamador deve cair para headless.
+    """
+    # [FIX v13.9.29] Import falha → retornar False (não encerrar o nó)
     try:
         import webview
+    except Exception as e:
+        logging.getLogger("main").warning(
+            "[gui] pywebview indisponível (%s) — use MODO HEADLESS", e)
+        return False
+
+    try:
         from app_wallet_v3 import WalletApi
+    except Exception as e:
+        logging.getLogger("main").warning(
+            "[gui] app_wallet_v3 indisponível (%s) — use MODO HEADLESS", e)
+        return False
+
+    try:
         log = logging.getLogger("main")
         api = WalletApi()
         log.info("[GUI] tentando abrir carteira salva...")
@@ -1044,7 +1063,7 @@ def _start_gui(allow_interactive: bool = True) -> bool:
         log.info("[gui] abrindo %s", url)
 
         # [FIX v13.9.28] pywebview EXIGE main thread — chamar start()
-        # diretamente (bloqueia a main thread até o usuário fechar a janela).
+        # diretamente (bloqueia até o usuário fechar a janela).
         webview.create_window("BRN Wallet", url=url, width=1100, height=780,
                               js_api=api)
         webview.start()
@@ -1199,7 +1218,7 @@ def _ping_origin(timeout: float = 3.0) -> bool:
             import urllib.request
             req = urllib.request.Request(
                 f"{pool_url}/api/status",
-                headers={"User-Agent": "brn-main/13.9.28"},
+                headers={"User-Agent": "brn-main/13.9.29"},
             )
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 return r.status == 200
@@ -1730,7 +1749,6 @@ def _status_reporter_loop(chain, stop_evt: threading.Event,
                 if ph > target_h:
                     target_h = ph
 
-            # [v13.9.28] Considera também origin HTTP
             try:
                 net_max_h, net_src = _get_network_max_height(
                     chain, os.environ.get("BRN_POOL_URL", "").strip())
@@ -1749,11 +1767,6 @@ def _status_reporter_loop(chain, stop_evt: threading.Event,
             except Exception:
                 ok_val = False
                 n_synced = 0
-
-            try:
-                fast_until = int(os.environ.get("BRN_FAST_SYNC_UNTIL", "4084"))
-            except (ValueError, TypeError):
-                fast_until = 4084
 
             if getattr(chain, "_local_validator_sk", None) is None:
                 gate_s = "no_sk"
@@ -1807,7 +1820,7 @@ def _auto_configure(chain, p2p, trust, web_port: int, is_origin: bool,
     })
 
     log.info("=" * 64)
-    log.info(" [SK RESOLUTION v13.9.28]")
+    log.info(" [SK RESOLUTION v13.9.29]")
     log.info("=" * 64)
     log.info("  source           : %s", source or "(nenhum)")
     log.info("  SK_HEX len       : %d", len(sk_hex) if sk_hex else 0)
@@ -2202,18 +2215,28 @@ def main() -> int:
     log.info("   P2P       : :%d", p2p_port)
     log.info("=" * 64)
 
+    # [FIX v13.9.29] GUI falha NÃO mata o nó — cai para headless
     if want_gui:
-        allow_interactive = not args.no_interactive
-        log.info("[gui] abrindo (interativo=%s)", allow_interactive)
-        # [FIX v13.9.28] GUI ocupa a main thread (pywebview exige).
-        # Threads do nó (P2P, HTTP, sync, auto-mine) seguem como daemons.
-        try:
-            _start_gui(allow_interactive=allow_interactive)
-        except KeyboardInterrupt:
-            pass
-        log.info("[main] janela fechada — encerrando nó")
-        _shutdown()
-        return 0
+        if _is_headless_environment():
+            log.warning("[gui] sem DISPLAY detectado — forçando MODO HEADLESS")
+            want_gui = False
+        else:
+            allow_interactive = not args.no_interactive
+            log.info("[gui] abrindo (interativo=%s)", allow_interactive)
+            try:
+                gui_ok = _start_gui(allow_interactive=allow_interactive)
+            except Exception as e:
+                log.warning("[gui] _start_gui exception: %s", e)
+                gui_ok = False
+
+            if gui_ok:
+                log.info("[main] janela fechada — encerrando nó")
+                _shutdown()
+                return 0
+            else:
+                log.warning("[gui] falhou — caindo para MODO HEADLESS "
+                            "(nó continua ativo)")
+                want_gui = False
 
     if args.no_gui:
         log.info("[gui] desligada por --no-gui")
