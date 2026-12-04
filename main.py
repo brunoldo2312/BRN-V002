@@ -1957,6 +1957,33 @@ def _do_force_http_resync(db_path: str, headless: bool = False) -> int:
         print(f"[main] DB não existe: {db_path}")
         return 0
 
+    # [GUARD] Sem fonte de rede, renomear o DB apaga a única cadeia válida
+    # local (origin fica offline e o nó mina blocos órfãos do genesis).
+    # Exige confirmação explícita quando o Origin não responde com altura.
+    pool_url = os.environ.get("BRN_POOL_URL", "").strip().rstrip("/")
+    origin_ok = False
+    if pool_url:
+        try:
+            import json as _json
+            import urllib.request as _urllib_request
+            with _urllib_request.urlopen(
+                    pool_url + "/api/status", timeout=5) as _r:
+                _data = _json.loads(
+                    _r.read().decode("utf-8", "ignore"))
+            origin_ok = int(_data.get("height", 0) or 0) > 0
+        except Exception:
+            origin_ok = False
+    if not origin_ok:
+        if os.environ.get("BRN_FORCE_RESYNC_CONFIRM", "0") != "1":
+            print("[main] CANCELADO: BRN_POOL_URL inacessível ou sem altura.")
+            print("       Sem fonte de rede, o re-sync criaria uma cadeia nova")
+            print("       órfã do genesis. Resolva a conectividade do Origin e")
+            print("       tente de novo; ou defina BRN_FORCE_RESYNC_CONFIRM=1")
+            print("       apenas se souber que o backup atual será restaurado.")
+            return 3
+        print("[main] AVISO: Origin inacessível, mas BRN_FORCE_RESYNC_CONFIRM=1")
+        print("       — prosseguindo com a renomeação (não recomendado).")
+
     backup = f"{db_path}.bak.{int(time.time())}"
     try:
         os.rename(db_path, backup)
