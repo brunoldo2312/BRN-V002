@@ -358,6 +358,33 @@ class Database:
         if "blocks" in tables:
             cols = [r[1] for r in conn.execute("PRAGMA table_info(blocks)").fetchall()]
             if "data" not in cols:
+                # [GUARD] Não descartar a cadeia antiga sem espelho:
+                # antes do DROP, copia os blocos para um SQLite lado a lado.
+                try:
+                    mirror = str(Path(self.db_path).with_suffix(
+                        f".pre_migration_{int(time.time())}.db"))
+                    safe = mirror.replace("'", "''")
+                    conn.execute(f"ATTACH DATABASE '{safe}' AS premig")
+                    conn.execute(
+                        "CREATE TABLE premig.blocks_old AS "
+                        "SELECT * FROM blocks")
+                    n_old = conn.execute(
+                        "SELECT COUNT(*) FROM premig.blocks_old").fetchone()[0]
+                    logger.warning(
+                        "[DB MIGRATION] %d blocos antigos espelhados em %s "
+                        "antes de recriar blocks.", n_old, mirror)
+                    if n_old == 0:
+                        raise RuntimeError(
+                            "migração bloqueada: blocks antigo vazio; "
+                            "verifique o arquivo do DB antes de continuar")
+                except RuntimeError:
+                    raise
+                except Exception as _e:
+                    logger.error(
+                        "[DB MIGRATION] falha ao espelhar blocos antigos "
+                        "(%s); abortando para não perder a cadeia.", _e)
+                    raise RuntimeError(
+                        f"migração bloqueada: backup de blocks falhou ({_e})")
                 logger.info("[DB MIGRATION] Recriando tabela blocks no formato novo")
                 conn.execute("DROP TABLE IF EXISTS blocks")
                 conn.execute("""
@@ -374,6 +401,32 @@ class Database:
                         created_at REAL NOT NULL DEFAULT (strftime('%s','now'))
                     )
                 """)
+                # [GUARD] Reaproveita os blocos espelhados em vez de perder
+                # a cadeia durante a troca de schema.
+                try:
+                    conn.execute(
+                        "INSERT INTO blocks "
+                        "(height, hash, prev_hash, timestamp, nonce, merkle,"
+                        " difficulty, cumulative_work, data, created_at) "
+                        "SELECT height, hash, prev_hash, timestamp, nonce,"
+                        " merkle, difficulty, cumulative_work, '{}', "
+                        "COALESCE(timestamp, 0) FROM premig.blocks_old")
+                    logger.info(
+                        "[DB MIGRATION] %d blocos migrados para o schema novo",
+                        n_old)
+                except Exception as _copy_e:
+                    logger.error(
+                        "[DB MIGRATION] não copiei os blocos antigos (%s); "
+                        "espelho disponível em %s", _copy_e, mirror)
+                finally:
+                    try:
+                        conn.commit()
+                    except Exception:
+                        pass
+                    try:
+                        conn.execute("DETACH DATABASE premig")
+                    except Exception:
+                        pass
         for name, ddl in [
             ("utxos", """CREATE TABLE IF NOT EXISTS utxos (
                 txid TEXT NOT NULL, vout INTEGER NOT NULL, address TEXT NOT NULL DEFAULT '',
