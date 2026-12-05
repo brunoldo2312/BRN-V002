@@ -60,6 +60,11 @@ REORG_COOLDOWN_S     = float(os.environ.get("BRN_REORG_COOLDOWN_S", "60"))
 # [v9.4] Aguardar Origin e convergência
 ORIGIN_WAIT_INTERVAL = float(os.environ.get("BRN_ORIGIN_WAIT_S", "30"))
 ORIGIN_WAIT_TIMEOUT  = float(os.environ.get("BRN_ORIGIN_TIMEOUT_S", "0"))  # 0 = infinito
+# [v9.4.2] Fallback P2P quando o Origin cai: por padrão o loop NÃO trava
+# mais esperando o Origin HTTP; ele prossegue baixando blocos dos peers
+# P2P. BRN_SYNC_REQUIRE_ORIGIN=1 restaura o travamento antigo.
+REQUIRE_ORIGIN = os.environ.get("BRN_SYNC_REQUIRE_ORIGIN", "0") == "1"
+ORIGIN_BOOT_WAIT_S = float(os.environ.get("BRN_ORIGIN_BOOT_WAIT_S", "20"))
 CONVERGENCE_CYCLES   = int(os.environ.get("BRN_CONVERGENCE_CYCLES", "3"))
 CONVERGENCE_INTERVAL = float(os.environ.get("BRN_CONVERGENCE_INTERVAL", "10"))
 
@@ -335,7 +340,16 @@ class ChainSyncManager:
                 self.status.waiting_origin = False
                 return False
 
-            if self._stop_sync.wait(ORIGIN_WAIT_INTERVAL):
+            # [FIX] respeitar max_wait_s: antes o wait usava sempre
+            # ORIGIN_WAIT_INTERVAL (30s), então um timeout de 0.3s virada
+            # 30s de travamento no boot do fallback.
+            if max_wait_s > 0:
+                remaining = max(
+                    0.0, max_wait_s - (time.time() - t_start))
+                wait_s = min(ORIGIN_WAIT_INTERVAL, remaining)
+            else:
+                wait_s = ORIGIN_WAIT_INTERVAL
+            if self._stop_sync.wait(wait_s):
                 break
 
         self.status.waiting_origin = False
@@ -924,24 +938,35 @@ class ChainSyncManager:
                         "[SYNC] aguardando Origin (%s) ficar online...",
                         self._origin_url,
                     )
-                    online = self._wait_origin_online()
-                    if not online and self._stop_sync.is_set():
+                    boot_wait = None if REQUIRE_ORIGIN else ORIGIN_BOOT_WAIT_S
+                    online = self._wait_origin_online(max_wait_s=boot_wait)
+                    if not online and REQUIRE_ORIGIN and self._stop_sync.is_set():
                         return
+                    if not online and not REQUIRE_ORIGIN:
+                        log.warning(
+                            "[SYNC] Origin indisponível no boot — fallback "
+                            "P2P ativo (BRN_SYNC_REQUIRE_ORIGIN=1 para "
+                            "exigir Origin)"
+                        )
 
                 while not self._stop_sync.is_set():
                     try:
-                        if self._origin_url and not self._check_origin_online():
-                            self.status.origin_online = False
+                        origin_ok = (not self._origin_url
+                                     ) or self._check_origin_online()
+                        self.status.origin_online = origin_ok
+                        if not origin_ok:
                             log.warning(
-                                "[SYNC] Origin caiu — aguardando voltar..."
+                                "[SYNC] Origin offline — seguindo com "
+                                "peers P2P (BRN_SYNC_REQUIRE_ORIGIN=1 "
+                                "para exigir Origin)"
                             )
-                            if not self._wait_origin_online():
-                                if self._stop_sync.is_set():
-                                    break
-                            continue
-
-                        self.status.origin_online = True
-                        self.sync_trust_network()
+                            if REQUIRE_ORIGIN:
+                                if not self._wait_origin_online():
+                                    if self._stop_sync.is_set():
+                                        break
+                                continue
+                        elif self._origin_url:
+                            self.sync_trust_network()
                         self._refresh_peers_from_p2p()
 
                         fork_peer = self._detect_fork()
