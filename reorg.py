@@ -43,6 +43,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 
@@ -50,7 +51,11 @@ log = logging.getLogger("reorg")
 
 _REORG_LOCK = threading.RLock()
 
-DEFAULT_MAX_DEPTH = 200          # guarda conservador quando max_depth não vem do caller
+# [v2.6] Profundidade máxima de reorg configurável. Padrão 200 mantém a
+# guarda conservadora; BRN_REORG_MAX_DEPTH=1000 permite recuperar cadeias
+# locais órfãs longas (ex.: nó isolado que minerou ~800 blocos antes de
+# reconectar) quando o work remoto claramente vence o local.
+DEFAULT_MAX_DEPTH = int(os.environ.get("BRN_REORG_MAX_DEPTH", "200"))
 MAX_FUTURE_DRIFT_S = 120         # até 4 blocos (BLOCK_TIME default 30s) no futuro
 GENESIS_PREV_HASH = "0" * 64
 
