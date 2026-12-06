@@ -1,6 +1,19 @@
 """blockchain.py — Núcleo da Blockchain BRN
-Versão: 9.7.1 | Data: 27/11/2026
+Versão: 9.7.2 | Data: 06/12/2026
 ================================================================
+v9.7.2 (2026-12-06) — GATE DE MINERAÇÃO MANUAL:
+  [NEW] BRN_PEER_MAX_AGE_S (default 300s) — idade máxima de peer
+        para contar no gate manual.
+  [NEW] Blockchain.manual_mining_gate(): exige ≥3 peers remotos,
+        DISTINTOS e RECENTES na altura EXATA local. Compara
+        tip_hash quando ambos disponíveis. Bloqueia se qualquer
+        peer estiver à frente, se <3 peer válidos, ou se houver
+        falha ao consultar peers. NUNCA faz fallback isolado.
+  [NEW] mine_block_interruptible(manual=True): aplica o gate
+        antes do PoW, exceto quando chain._auto_mining_active=True
+        (setado por server.py durante a auto-mineração). Garante
+        que chamadas alternativas NÃO contornem o gate.
+  [KEEP] 100% do v9.7.1.
 v9.7.1 (2026-11-27) — P0-1 (relatório de escalabilidade):
   [NEW] accept_block usa self.db.apply_block_atomic(block) — UMA
         transação SQLite por bloco. Antes: add_block + N×apply_tx +
@@ -46,7 +59,7 @@ v9.5.9 (2026-11-15) — ROBUSTEZ DE BANCO DE DADOS
 """
 from __future__ import annotations
 
-__version__ = "9.7.1"
+__version__ = "9.7.2"
 
 import os
 import time
@@ -131,6 +144,22 @@ MIN_PEERS_FOR_MINING = int(
 PEER_SYNC_TOLERANCE = int(
     os.environ.get("BRN_PEER_SYNC_TOLERANCE", "2") or "2"
 )
+
+# ============================================================
+# [v9.7.2] CONFIG DO GATE DE MINERAÇÃO MANUAL
+# Exige N peers remotos, DISTINTOS, RECENTES (idade ≤ max) na
+# altura EXATA local. Aplicado aos botões "Minerar local/solo"
+# e "Minerar pool" (endpoints e caminho do núcleo).
+# ============================================================
+BRN_PEER_MAX_AGE_S = int(
+    os.environ.get("BRN_PEER_MAX_AGE_S", "300") or "300"
+)
+if BRN_PEER_MAX_AGE_S <= 0:
+    BRN_PEER_MAX_AGE_S = 300
+
+# Piso absoluto 3 — mesmo se BRN_MIN_PEERS_FOR_MINING < 3 for
+# setado (usado por outras lógicas do nó), o gate manual exige ≥3.
+MANUAL_MIN_PEERS_FOR_MINING = max(3, int(MIN_PEERS_FOR_MINING))
 
 if CONSENSUS_STRICT_FROM_HEIGHT > 0:
     log.warning(
@@ -579,6 +608,7 @@ class Blockchain:
         self._sign_collector = None
         self._local_validator_sk = None
         self._pbft = None
+        self._auto_mining_active = False  # [v9.7.2] gate manual flag
 
         if BRN_AUTO_WIRE:
             try:
@@ -1115,6 +1145,182 @@ class Blockchain:
 
     def _min_peers_for_mining(self) -> int:
         return max(1, int(MIN_PEERS_FOR_MINING))
+
+    # ============================================================
+    # [v9.7.2] GATE DE MINERAÇÃO MANUAL (solo/local e pool)
+    # Regras (TODAS precisam ser verdadeiras para liberar):
+    #   1. Altura local válida (>= 0)
+    #   2. Nenhum peer remoto recente com altura > local
+    #   3. >= required peers remotos DISTINTOS e RECENTES
+    #      com altura EXATAMENTE igual à local
+    #   4. Loopback/próprio nó/duplicatas não contam
+    #   5. tip_hash comparado quando AMBOS disponíveis
+    #   6. Falha/exceção ao consultar peers = BLOQUEIA
+    # NUNCA faz fallback isolado.
+    # ============================================================
+    def manual_mining_gate(self, min_peers: Optional[int] = None,
+                            max_peer_age: Optional[int] = None) -> dict:
+        if min_peers is None:
+            min_peers = max(3, int(MIN_PEERS_FOR_MINING))
+        else:
+            min_peers = max(3, int(min_peers))
+        if max_peer_age is None:
+            max_peer_age = BRN_PEER_MAX_AGE_S
+        else:
+            max_peer_age = max(1, int(max_peer_age))
+
+        result = {
+            "mining_allowed": False,
+            "reason": "",
+            "local_height": -1,
+            "network_max_height": 0,
+            "synced_peer_count": 0,
+            "required_peer_count": min_peers,
+            "peers_accepted": [],
+            "peers_rejected": [],
+        }
+
+        try:
+            local_h = int(self.db.height())
+        except Exception as e:
+            result["reason"] = f"falha ao obter altura local: {e}"
+            return result
+        result["local_height"] = local_h
+
+        if local_h < 0:
+            result["reason"] = "altura local inválida (DB vazio)"
+            return result
+
+        try:
+            local_tip = self.db.tip_hash() or ""
+        except Exception:
+            local_tip = ""
+
+        local_pubkey = ""
+        sk = getattr(self, "_local_validator_sk", None)
+        if sk is not None:
+            try:
+                local_pubkey = (sk.pub_hex or "").lower()
+            except Exception:
+                local_pubkey = ""
+
+        try:
+            peers = self.db.listar_peers(apenas_ativos=False) or []
+        except Exception as e:
+            result["reason"] = f"falha ao consultar peers: {e}"
+            return result
+
+        now = time.time()
+        seen_addrs = set()
+
+        for p in peers:
+            if not isinstance(p, dict):
+                continue
+            addr = (p.get("address") or "").strip()
+            if not addr:
+                result["peers_rejected"].append(
+                    {"address": "", "reason": "sem endereço"})
+                continue
+
+            ip = addr.rsplit(":", 1)[0] if ":" in addr else addr
+            if (not ip
+                    or ip.startswith("127.")
+                    or ip == "0.0.0.0"
+                    or ip == "::1"
+                    or ip.lower() == "localhost"):
+                result["peers_rejected"].append(
+                    {"address": addr, "reason": "loopback/próprio"})
+                continue
+
+            if addr in seen_addrs:
+                result["peers_rejected"].append(
+                    {"address": addr, "reason": "duplicata"})
+                continue
+            seen_addrs.add(addr)
+
+            peer_pk = (p.get("public_key") or "").lower()
+            if local_pubkey and peer_pk == local_pubkey:
+                result["peers_rejected"].append(
+                    {"address": addr, "reason": "próprio nó (pubkey local)"})
+                continue
+
+            try:
+                ph = int(p.get("height", 0) or 0)
+            except (ValueError, TypeError):
+                result["peers_rejected"].append(
+                    {"address": addr, "reason": "altura inválida"})
+                continue
+
+            try:
+                ls = float(p.get("last_seen", 0) or 0)
+            except (ValueError, TypeError):
+                ls = 0.0
+            age = int(now - ls) if ls > 0 else -1
+
+            if age < 0 or age > max_peer_age:
+                result["peers_rejected"].append({
+                    "address": addr,
+                    "reason": f"stale (age={age}s > {max_peer_age}s)",
+                    "height": ph, "age_s": age,
+                })
+                continue
+
+            if ph > result["network_max_height"]:
+                result["network_max_height"] = ph
+
+            if ph > local_h:
+                result["peers_rejected"].append({
+                    "address": addr,
+                    "reason": f"à frente (peer={ph} > local={local_h})",
+                    "height": ph, "age_s": age,
+                })
+                continue
+            if ph < local_h:
+                result["peers_rejected"].append({
+                    "address": addr,
+                    "reason": f"atrás (peer={ph} < local={local_h})",
+                    "height": ph, "age_s": age,
+                })
+                continue
+
+            peer_tip = (p.get("tip_hash") or "").strip()
+            if peer_tip and local_tip and peer_tip != local_tip:
+                result["peers_rejected"].append({
+                    "address": addr,
+                    "reason": "tip_hash divergente",
+                    "height": ph, "age_s": age,
+                    "tip_hash_peer": peer_tip[:16] + "...",
+                    "tip_hash_local": local_tip[:16] + "...",
+                })
+                continue
+
+            result["peers_accepted"].append({
+                "address": addr,
+                "height": ph,
+                "age_s": age,
+                "tip_hash_matched": bool(peer_tip and local_tip),
+            })
+
+        result["synced_peer_count"] = len(result["peers_accepted"])
+
+        if result["network_max_height"] > local_h:
+            result["reason"] = (
+                f"peer remoto à frente: rede={result['network_max_height']} "
+                f"> local={local_h}"
+            )
+            return result
+
+        if result["synced_peer_count"] < min_peers:
+            result["reason"] = (
+                f"apenas {result['synced_peer_count']}/{min_peers} "
+                f"peers remotos distintos e recentes na altura exata "
+                f"local ({local_h})"
+            )
+            return result
+
+        result["mining_allowed"] = True
+        result["reason"] = "ok"
+        return result
 
     def _is_strict_consensus_height(self, height: int) -> bool:
         try:
@@ -1708,11 +1914,32 @@ class Blockchain:
         return self.mine_block_interruptible(miner_address, miner_pubkey, None)
 
     def mine_block_interruptible(self, miner_address: str, miner_pubkey: str,
-                                  should_continue=None, progress_cb=None) -> dict:
+                                  should_continue=None, progress_cb=None,
+                                  *, manual: bool = True) -> dict:
         if not miner_pubkey:
             raise ValueError("mine_block_interruptible: miner_pubkey é obrigatória")
 
         height = self.db.height() + 1
+
+        # ============================================================
+        # [v9.7.2] GATE MANUAL (solo/local e pool) — altura EXATA
+        # Aplicado quando manual=True e NÃO estamos numa sessão de
+        # auto-mineração (chain._auto_mining_active=True).
+        # Chamadas diretas a mine_block/mine_block_interruptible caem
+        # aqui por padrão (manual=True) — garante que caminhos
+        # alternativos NÃO contornem o gate.
+        # ============================================================
+        if manual and not getattr(self, "_auto_mining_active", False):
+            gate = self.manual_mining_gate()
+            if not gate["mining_allowed"]:
+                log.warning(
+                    "[MANUAL-GATE] Bloco #%d: mineração manual BLOQUEADA — %s "
+                    "(local=%d rede=%d sync=%d/%d)",
+                    height, gate["reason"], gate["local_height"],
+                    gate["network_max_height"],
+                    gate["synced_peer_count"], gate["required_peer_count"],
+                )
+                return None
 
         # ============================================================
         # [v9.7.0] GATE DE MINERAÇÃO ≥ CONSENSUS_STRICT_FROM_HEIGHT
