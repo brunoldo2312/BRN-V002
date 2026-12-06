@@ -1,6 +1,18 @@
 """server.py — Servidor Web/API do nó BRN
-Versão: 13.9.28
+Versão: 13.9.29
 ================================================================
+v13.9.29 (2026-12-06) — GATE MANUAL 3 PEERS EXATOS:
+  [NEW] _manual_mining_gate_payload(): delega a
+        blockchain.manual_mining_gate(). Nunca aprova em erro.
+  [NEW] /api/miner/start e /api/pool/start_local aplicam o gate
+        manual (3 peers remotos, distintos, recentes, altura
+        EXATA, tip_hash quando disponível). Bloqueio → HTTP 409
+        com payload completo.
+  [NEW] /api/pool/start_local distingue auto-mine (main.py) via
+        campo "auto_mine" + IP local; auto-mine mantém o
+        _compute_mining_allowed antigo (inalterado).
+  [NEW] /api/pool/stop_local limpa chain._auto_mining_active.
+  [KEEP] 100% do v13.9.28.
 v13.9.28 (2026-11-29) — PROPAGAÇÃO DE VALIDADOR + GUARDA DE SK:
   [NEW] POST /api/wallet/integrate — endpoint que o
         wallet_integrator.integrate_and_propagate() dos peers
@@ -531,6 +543,46 @@ def _compute_mining_allowed() -> tuple:
 
 
 # ============================================================
+# [v13.9.29] Gate manual (3 peers EXATOS, sem fallback)
+# Delegado a blockchain.manual_mining_gate(). NUNCA aprova em erro.
+# ============================================================
+def _manual_mining_gate_payload() -> dict:
+    """Payload do gate manual (solo/pool).
+
+    Retorna sempre dict com: mining_allowed, reason, local_height,
+    network_max_height, synced_peer_count, required_peer_count,
+    peers_accepted, peers_rejected.
+
+    Chain ausente, gate indisponível ou exceção → mining_allowed=False.
+    """
+    default = {
+        "mining_allowed": False,
+        "reason": "chain nao injetada",
+        "local_height": -1,
+        "network_max_height": 0,
+        "synced_peer_count": 0,
+        "required_peer_count": 3,
+        "peers_accepted": [],
+        "peers_rejected": [],
+    }
+    chain = _get_chain()
+    if chain is None:
+        return default
+    gate_fn = getattr(chain, "manual_mining_gate", None)
+    if not callable(gate_fn):
+        return {**default,
+                "reason": "manual_mining_gate indisponivel no chain"}
+    try:
+        gate = gate_fn()
+    except Exception as e:
+        log.exception("manual_mining_gate falhou")
+        return {**default, "reason": f"erro no gate: {e}"}
+    if not isinstance(gate, dict) or "mining_allowed" not in gate:
+        return {**default, "reason": "resposta invalida do gate"}
+    return gate
+
+
+# ============================================================
 # Helpers de sync
 # ============================================================
 def _list_peers_from_db() -> List[Dict[str, Any]]:
@@ -756,7 +808,7 @@ def health():
             "bootstrap_would_fire": len(active) < 2,
             "local_pk": (local_pk[:16] + "...") if local_pk else "",
         },
-        "version": "13.9.28",
+        "version": "13.9.29",
     })
 
 
@@ -819,11 +871,18 @@ def api_mine_gate():
     try:
         force = request.args.get("force", "0") in ("1", "true", "True")
         allowed, reason, detail = _compute_mining_allowed()
+        # [v13.9.29] expõe também o gate manual (informativo; quem
+        # realmente bloqueia são /api/miner/start e /api/pool/start_local)
+        try:
+            manual = _manual_mining_gate_payload()
+        except Exception as e:
+            manual = {"error": str(e)}
         return jsonify({
             "ok": True,
             "mining_allowed": allowed,
             "reason": reason,
             "detail": detail,
+            "manual_gate": manual,
             "force": force,
             "generated_at": int(time.time()),
         })
@@ -968,7 +1027,7 @@ def api_trust_whoami():
         "local_pk_full": local_pk,
         "sk_installed": bool(local_pk),
         "trust": snap,
-        "version": "13.9.28",
+        "version": "13.9.29",
     })
 
 
@@ -1077,7 +1136,7 @@ def api_wallet_integrate():
         "via_broadcast": "broadcast_trust_update",
         "existing": false,
         "already_was_validator": false,
-        "version": "13.9.28"
+        "version": "13.9.29"
       }
     """
     if _chain is None:
@@ -1226,7 +1285,7 @@ def api_wallet_integrate():
             "broadcast_sent": bcast_res.get("sent", 0),
             "broadcast_ok": bcast_res.get("ok", False),
             "already_was_validator": already_was_validator,
-            "version": "13.9.28",
+            "version": "13.9.29",
         })
     except Exception as e:
         log.exception("api_wallet_integrate falhou")
@@ -1815,14 +1874,10 @@ def api_miner_start():
     if _chain is None:
         return jsonify({"ok": False, "msg": "chain nao injetada"}), 503
     try:
-        allowed, reason, detail = _compute_mining_allowed()
-        if not allowed:
-            return jsonify({
-                "ok": False,
-                "msg": f"Mineração bloqueada: {reason}",
-                "mining_allowed": False,
-                "gate": {"reason": reason, "detail": detail},
-            }), 409
+        # [v13.9.29] Gate manual — 3 peers EXATOS, sem fallback isolado
+        gate = _manual_mining_gate_payload()
+        if not gate.get("mining_allowed"):
+            return jsonify(gate), 409
 
         data = request.get_json(silent=True) or {}
         addr = (data.get("validator_address")
@@ -1867,7 +1922,7 @@ def api_miner_start():
         st["rede_descentralizada"] = bool(
             getattr(_chain, "rede_descentralizada", False))
         st["fila_tamanho"] = len(getattr(_chain, "fila_mineracao", {}) or {})
-        return jsonify({"ok": True, "msg": "Minerador iniciado.", **st})
+        return jsonify({**gate, "ok": True, "msg": "Minerador iniciado.", **st})
     except Exception as e:
         log.exception("api_miner_start falhou")
         return jsonify({"ok": False, "msg": str(e)}), 500
@@ -1938,16 +1993,47 @@ def api_pool_start_local():
     if _chain is None:
         return jsonify({"ok": False, "msg": "chain nao injetada"}), 503
     try:
-        allowed, reason, detail = _compute_mining_allowed()
-        if not allowed:
-            return jsonify({
-                "ok": False,
-                "msg": f"Mineração bloqueada: {reason}",
-                "mining_allowed": False,
-                "gate": {"reason": reason, "detail": detail},
-            }), 409
-
         data = request.get_json(silent=True) or {}
+
+        # [v13.9.29] Distinguir auto-mine (main.py _auto_mine_loop) do
+        # clique manual. Auto-mine só é aceito de localhost e mantém o
+        # comportamento antigo (já tem seus próprios gates em
+        # _get_network_max_height / _verify_validators_synced).
+        remote_addr = request.remote_addr or ""
+        is_local = remote_addr in ("127.0.0.1", "::1", "localhost")
+        auto_mine = bool(data.get("auto_mine", False)) and is_local
+
+        if auto_mine:
+            allowed, reason, detail = _compute_mining_allowed()
+            if not allowed:
+                return jsonify({
+                    "ok": False,
+                    "msg": f"Mineração bloqueada: {reason}",
+                    "mining_allowed": False,
+                    "gate": {"reason": reason, "detail": detail},
+                }), 409
+            # Sinaliza ao core que esta sessão é auto-mineração e NÃO
+            # deve ser bloqueada pelo gate manual (ver
+            # Blockchain.mine_block_interruptible manual=True).
+            try:
+                _chain._auto_mining_active = True
+            except Exception:
+                pass
+            gate = {
+                "mining_allowed": True,
+                "reason": "auto_mine",
+                "local_height": -1,
+                "network_max_height": 0,
+                "synced_peer_count": 0,
+                "required_peer_count": 0,
+                "peers_accepted": [],
+                "peers_rejected": [],
+            }
+        else:
+            gate = _manual_mining_gate_payload()
+            if not gate.get("mining_allowed"):
+                return jsonify(gate), 409
+
         addr = (data.get("address") or "").strip()
         pubkey = (data.get("pubkey") or "").strip()
         if not addr or not pubkey:
@@ -1991,7 +2077,7 @@ def api_pool_start_local():
             ok, msg = start_fn(addr, pubkey)
 
         st = pc.status() if hasattr(pc, "status") else {}
-        return jsonify({"ok": bool(ok), "msg": msg, **st})
+        return jsonify({**gate, "ok": bool(ok), "msg": msg, **st})
     except Exception as e:
         log.exception("api_pool_start_local falhou")
         return jsonify({"ok": False, "msg": str(e)}), 500
@@ -2003,6 +2089,14 @@ def api_pool_stop_local():
     if pc is None:
         return jsonify({"ok": False, "msg": "PoolClient nao injetado"}), 503
     try:
+        # [v13.9.29] Encerra a sessão auto-mining no core. Próximo
+        # start_local(auto_mine=False) do usuário voltará a passar
+        # pelo gate manual.
+        if _chain is not None:
+            try:
+                _chain._auto_mining_active = False
+            except Exception:
+                pass
         stop_fn = None
         for name in ("stop_mining", "stop", "disconnect"):
             if hasattr(pc, name):
