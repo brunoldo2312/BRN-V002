@@ -1663,9 +1663,15 @@ def _auto_mine_loop(chain, address: str, pubkey: str, web_port: int,
                 continue
 
             try:
+                # [v13.9.29] marca como auto-mine para o endpoint
+                # /api/pool/start_local NÃO aplicar o gate manual de
+                # 3 peers exatos (a auto-mineração tem gates próprios
+                # acima). Chamada manual do botão continua sem este
+                # campo e passa pelo gate manual normalmente.
                 r = _requests.post(
                     f"http://127.0.0.1:{web_port}/api/pool/start_local",
-                    json={"address": address, "pubkey": pubkey},
+                    json={"address": address, "pubkey": pubkey,
+                          "auto_mine": True},
                     timeout=15,
                 )
                 try:
