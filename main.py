@@ -1,31 +1,50 @@
-"""main.py — Entrypoint do nó BRN (v13.9.29)
+"""main.py — Entrypoint do nó BRN (v13.9.25)
 ================================================================
-v13.9.29 (2026-12-04) — GUI FALHA ≠ NÓ MORRE:
-  [FIX] _start_gui retornando False (webview ausente, sem DISPLAY,
-        erro de import) agora cai para MODO HEADLESS em vez de
-        encerrar o processo. Antes: nó morria em ~1s.
-  [NEW] _is_headless_environment(): detecta Codespace/SSH/Docker
-        (sem DISPLAY/WAYLAND_DISPLAY) e força headless sem nem
-        tentar importar webview.
-  [NEW] Bloco final de main() reestruturado: GUI roda na main
-        thread (pywebview exige) mas se falhar, mantém o loop
-        keep-alive headless ativo.
-  [KEEP] v13.9.28: mineração DINÂMICA por altura da rede
-         (_get_network_max_height), fallback isolado após
-         BRN_NO_NETWORK_FALLBACK_S, SK_VALIDATION_STATE com
-         network_max_height/source.
-  [KEEP] v13.9.27: typos em massa (getLoger, heght, auto_configre,
-         send_mesage, _sign_colector, integreate, oin, etc).
-v13.9.28 (2026-12-04) — MINERAÇÃO DINÂMICA POR ALTURA DA REDE:
-  [NEW] _get_network_max_height(): consulta peers P2P + origin HTTP
-        e retorna a MAIOR altura vista (ignora stale/loopback).
-  [NEW] _auto_mine_loop reescrita: sincroniza até a MAIOR altura da
-        rede (dinâmica) e libera mineração quando local_h >=
-        max_net - tol. fast_sync_until NÃO bloqueia mais mineração.
-  [NEW] Fallback ISOLADO após BRN_NO_NETWORK_FALLBACK_S (default 300s).
-  [NEW] SK_VALIDATION_STATE ganha network_max_height/max_source.
-  [FIX] pywebview: webview.start() na MAIN THREAD (crash antigo:
-        "pywebview must be run on a main thread").
+v13.9.25 (2026-11-17) — PROPAGAÇÃO DE ENV PRO SERVER.PY:
+  [FIX CRÍTICO] _maybe_enable_fast_sync() agora SEMPRE escreve
+        os.environ["BRN_FAST_SYNC_UNTIL"], inclusive quando desativado
+        (--no-fast-sync ou --fast-sync-until 0). Antes só setava
+        BRN_ASSUME_VALID_UNTIL / BRN_BOOTSTRAP_SKIP_SIGS_UNTIL.
+        server.py lê BRN_FAST_SYNC_UNTIL no IMPORT (constante módulo-global
+        _MIN_FAST_SYNC_UNTIL), então com --no-fast-sync o main.py liberava
+        o auto-mine mas /api/pool/start_local retornava 409
+        "fast_sync_below_4084" em loop eterno. Sintoma: "PoolClient
+        falhou (1)" a cada 30s no log do auto-mine.
+  [FIX CRÍTICO] _start_web_server() agora chama srv.set_peer_id() com
+        BRN_PEER_ID (derivado logo após node_identity). Sem isto,
+        server._BRN_PEER_ID ficava vazio e, quando FastAPI falhava e o
+        main.py caía no fallback Flask (srv.app.run()), a rota /wallet
+        do Flask não redirecionava → operador perdia a GUI no browser.
+        Também /api/peer_id retornava peer_id="" nos health checks.
+  [FIX] main() agora propaga a porta HTTP resolvida (BRN_WEB_PORT ou
+        PORT ou 5000) para os.environ["BRN_WEB_PORT"]. server.py lê
+        BRN_WEB_PORT pra BOOTSTRAP_HTTP_PORT — no Render (PORT=10000,
+        sem BRN_WEB_PORT) os notify de bootstrap iam pra porta 5000.
+  [KEEP] v13.9.24: auto_discovery DEPOIS de _setup_logging;
+        _do_force_http_resync(headless=...) explícito;
+        _setup_logging() sempre retorna Logger.
+v13.9.24 (2026-11-17) — LIMPEZA:
+  [FIX] auto_discovery.auto_configure_bootstrap() movido para
+        DEPOIS de _setup_logging() — antes seus logs eram
+        descartados no logger raiz.
+  [FIX] _do_force_http_resync() recebe 'headless' como parâmetro
+        em vez de fazer '"--headless" in sys.argv'.
+  [FIX] _setup_logging() garante retorno de um Logger válido.
+v13.9.23 — AUTO-HEALER DE PEERS (CONSENSO):
+  [NEW] Thread _peer_healer_loop rodando a cada 15s.
+        Ela pinga os peers via P2P, descobre a altura real e
+        atualiza o SQLite, destravando o Mining Gate sem
+        precisar de scripts externos.
+v13.9.22 (2026-11-14) — DESCOBERTA AUTOMÁTICA DE PEERS (TAILSCALE):
+  [NEW] Ao iniciar, o nó chama auto_discovery.auto_configure_bootstrap()
+        para listar todos os IPs online na rede Tailscale e adicioná-los
+        automaticamente ao BRN_BOOTSTRAP_PEERS.
+v13.9.21 — CONSENSO DE ALTURA (SYNC REAL):
+  [FIX] O sistema não depende mais cegamente do bloco 6000 para
+        considerar o nó "sincronizado".
+v13.9.20 — SOLUÇÃO 2: caminho único de carteira por peer:
+  [NEW] PEER_ID = sha256(pubkey)[:16] derivado logo após carregar
+        node_identity. Injetado em os.environ["BRN_PEER_ID"].
 ================================================================
 """
 from __future__ import annotations
@@ -48,8 +67,8 @@ os.chdir(BASE_DIR)
 try:
     from version import VERSION, BUILD_DATE
 except ImportError:
-    VERSION = "13.9.29"
-    BUILD_DATE = "2026-12-04"
+    VERSION = "13.9.25"
+    BUILD_DATE = "2026-11-17"
 
 try:
     from isolation_detector import IsolationDetector
@@ -84,17 +103,13 @@ SK_VALIDATION_STATE = {
     "checked": False, "ok": False, "error": "", "source": "",
     "address_configured": "", "address_derived": "",
     "pubkey_configured": "", "pubkey_derived": "",
-    "origin_online": None, "auto_mine_status": "idle",
-    "gui_wallet_source": "",
+    "origin_online": None, "auto_mine_status": "idle", "gui_wallet_source": "",
     "local_height": -1,
     "fast_sync_active": False,
     "fast_sync_until": 0,
     "validators_ready": False,
     "validators_reason": "",
     "validators_detail": {},
-    # [v13.9.28] info da rede dinâmica
-    "network_max_height": 0,
-    "network_max_source": "",
 }
 
 HTTP_SYNC_PROGRESS = {
@@ -125,8 +140,7 @@ def parse_args():
     p.add_argument("--force-http-resync", action="store_true",
                    help="renomeia o DB para .bak.TIMESTAMP e sai")
     p.add_argument("--fast-sync-until", type=int, default=None,
-                   help="Altura até a qual pular validação completa "
-                        "(NÃO bloqueia mineração; ver _auto_mine_loop)")
+                   help="Altura até a qual pular validação completa")
     p.add_argument("--no-fast-sync", action="store_true",
                    help="Desativa fast-sync (validação completa desde o boot)")
     return p.parse_args()
@@ -190,7 +204,7 @@ def _setup_logging(level: str = "INFO") -> logging.Logger:
 
 
 # ============================================================
-# FAST-SYNC (skip de validação — NÃO bloqueia mais mineração)
+# FAST-SYNC
 # ============================================================
 def _get_current_db_height(db_path: str) -> int:
     if not os.path.isabs(db_path):
@@ -225,6 +239,10 @@ def _resolve_fast_sync_until(args) -> int:
 def _maybe_enable_fast_sync(fast_sync_until: int, args) -> None:
     log = logging.getLogger("main")
 
+    # [FIX v13.9.25] Sempre propagar BRN_FAST_SYNC_UNTIL pro server.py.
+    # server.py lê no IMPORT em _MIN_FAST_SYNC_UNTIL; sem isto,
+    # --no-fast-sync / --fast-sync-until 0 deixava main.py liberado
+    # mas /api/mine/gate retornava 409 "fast_sync_below_4084" para sempre.
     os.environ["BRN_FAST_SYNC_UNTIL"] = str(fast_sync_until)
 
     no_fast_sync = getattr(args, "no_fast_sync", False)
@@ -259,20 +277,16 @@ def _maybe_enable_fast_sync(fast_sync_until: int, args) -> None:
         os.environ["BRN_BOOTSTRAP_SKIP_SIGS_UNTIL"] = str(fast_sync_until)
 
     log.warning("=" * 64)
-    log.warning(" [FAST-SYNC] ATIVADO (SKIP de validação)")
+    log.warning(" [FAST-SYNC] ATIVADO")
     log.warning("=" * 64)
     log.warning("  altura atual    : %d", current_h)
-    log.warning("  skip até        : %d", fast_sync_until)
+    log.warning("  sync rápido até : %d", fast_sync_until)
     log.warning("  Blocos 1..%d aceitos SEM validação completa", fast_sync_until)
     log.warning("  A partir de %d, validação FULL é obrigatória.", fast_sync_until + 1)
-    log.warning("  Mineração: controlada DINAMICAMENTE por altura da rede")
-    log.warning("             (ver _auto_mine_loop / _get_network_max_height).")
+    log.warning("  Mineração só libera APÓS %d E validadores sincronizados.", fast_sync_until)
     log.warning("=" * 64)
 
 
-# ============================================================
-# Validadores / altura da rede
-# ============================================================
 def _verify_validators_synced(chain, min_validators: int = 1,
                               tolerance: int = 1,
                               max_age_s: int = 300) -> tuple:
@@ -352,66 +366,14 @@ def _verify_validators_synced(chain, min_validators: int = 1,
     ), details
 
 
-def _get_network_max_height(chain, pool_url: str = "",
-                             timeout: float = 5.0,
-                             max_age_s: int = 300) -> tuple:
-    """Retorna (max_height, source) — maior altura vista na rede.
-
-    Consulta (nesta ordem, pega o MAIOR):
-      1. Peers P2P no DB (coluna height, atualizada pelo Peer-Healer)
-      2. Origin HTTP (se pool_url fornecido e requests disponível)
-
-    Ignora peers stale (> max_age_s sem ping) e loopback.
-    Retorna (0, "") se nenhuma fonte acessível.
-    """
-    max_h = 0
-    source = ""
-    now = time.time()
-
-    try:
-        peers = chain.db.listar_peers(apenas_ativos=False) or []
-        for p in peers:
-            if not isinstance(p, dict):
-                continue
-            addr = (p.get("address") or "").strip()
-            if not addr:
-                continue
-            ip = addr.rsplit(":", 1)[0] if ":" in addr else addr
-            if not ip or ip.startswith("127.") or ip == "0.0.0.0":
-                continue
-            try:
-                ls = float(p.get("last_seen", 0) or 0)
-            except (ValueError, TypeError):
-                continue
-            if ls <= 0 or (now - ls) > max_age_s:
-                continue
-            try:
-                ph = int(p.get("height", 0) or 0)
-            except (ValueError, TypeError):
-                continue
-            if ph > max_h:
-                max_h = ph
-                source = f"p2p:{addr}"
-    except Exception:
-        pass
-
-    if pool_url and _HAS_REQUESTS:
-        try:
-            r = _requests.get(f"{pool_url}/api/status", timeout=timeout)
-            oh = int(r.json().get("height", 0) or 0)
-            if oh > max_h:
-                max_h = oh
-                source = f"http:{pool_url}"
-        except Exception:
-            pass
-
-    return max_h, source
-
-
-# =============================================================
+# ============================================================
 # PEER HEALER
-# =============================================================
+# ============================================================
 def _peer_healer_loop(chain, p2p, stop_evt: threading.Event, interval: int = 15):
+    """
+    Thread que pinga os peers via P2P e atualiza a altura real no SQLite.
+    Destrava o Mining Gate sem precisar de scripts externos.
+    """
     log = logging.getLogger("main")
     log.info("[Peer-Healer] iniciado (interval=%ds)", interval)
 
@@ -421,13 +383,7 @@ def _peer_healer_loop(chain, p2p, stop_evt: threading.Event, interval: int = 15)
 
     if not hasattr(chain.db, "upsert_peer"):
         log.warning("[Peer-Healer] chain.db não tem upsert_peer() — "
-                    "healer inativo (atualize db.py)")
-        return
-
-    try:
-        from p2p_unified import P2PClient
-    except ImportError:
-        log.warning("[Peer-Healer] p2p_unified indisponível — healer inativo.")
+                    "healer inativo (atualize db.py para v13.9.23+)")
         return
 
     while not stop_evt.wait(interval):
@@ -447,6 +403,7 @@ def _peer_healer_loop(chain, p2p, stop_evt: threading.Event, interval: int = 15)
 
                 try:
                     port = int(port_s)
+                    from p2p_unified import P2PClient
 
                     resp, _ = P2PClient.send_message(
                         ip, port, {"type": "get_chain_height"}, timeout=3.0)
@@ -477,14 +434,14 @@ def _peer_healer_loop(chain, p2p, stop_evt: threading.Event, interval: int = 15)
             log.debug("[Peer-Healer] Erro no loop: %s", e)
 
 
-# =============================================================
+# ============================================================
 # Identidade
-# =============================================================
+# ============================================================
 def _get_identity_password() -> str:
     log = logging.getLogger("main")
     pw = (
-        os.environ.get("BRN_NODE_PASWORD", "").strip()
-        or os.environ.get("BRN_WALLET_SESSION_PAS", "").strip()
+        os.environ.get("BRN_NODE_PASSWORD", "").strip()
+        or os.environ.get("BRN_WALLET_SESSION_PASS", "").strip()
     )
     if pw:
         return pw
@@ -519,8 +476,8 @@ def _load_or_create_node_identity():
         raise RuntimeError(f"crypto/secure_store indisponíveis: {e}") from e
 
     pw_env = (
-        os.environ.get("BRN_NODE_PASWORD", "").strip()
-        or os.environ.get("BRN_WALLET_SESSION_PAS", "").strip()
+        os.environ.get("BRN_NODE_PASSWORD", "").strip()
+        or os.environ.get("BRN_WALLET_SESSION_PASS", "").strip()
     )
     pw = _get_identity_password()
     p = BASE_DIR / "node_identity.enc"
@@ -580,8 +537,7 @@ def _check_blockchain_version() -> bool:
         log.error("[version] não importei blockchain: %s", e)
         return os.environ.get("BRN_STRICT_MULTISIG") != "1"
 
-    ok = ver.startswith("9.4") or (ver >= "9.4.10") or ver.startswith("9.5") \
-         or ver.startswith("9.6") or ver.startswith("9.7")
+    ok = ver.startswith("9.4") or (ver >= "9.4.10") or ver.startswith("9.5")
     if ok:
         log.info("[version] blockchain.py v%s (multi-sig OK)", ver)
         return True
@@ -739,6 +695,7 @@ def _start_web_server(chain, p2p, pool, sync_mgr, trust, web_port: int,
 
     srv.set_chain(chain)
 
+    # [FIX v13.9.25] Injeta PEER_ID no Flask.
     if hasattr(srv, "set_peer_id"):
         srv.set_peer_id(os.environ.get("BRN_PEER_ID", ""))
 
@@ -827,21 +784,9 @@ def _start_explorer(chain):
         logging.getLogger("main").debug("[explorer] não iniciou: %s", e)
 
 
-# =============================================================
+# ============================================================
 # GUI / wallet
-# =============================================================
-def _is_headless_environment() -> bool:
-    """True se não há display gráfico (Codespace, SSH, Docker, etc).
-
-    Posix: sem DISPLAY nem WAYLAND_DISPLAY → headless.
-    Windows/macOS: sempre tem GUI disponível → False.
-    """
-    if os.name == "posix":
-        return not (os.environ.get("DISPLAY")
-                    or os.environ.get("WAYLAND_DISPLAY"))
-    return False
-
-
+# ============================================================
 def _candidate_gui_passwords() -> list:
     cands = []
     seen = set()
@@ -853,10 +798,10 @@ def _candidate_gui_passwords() -> list:
         seen.add(v)
         cands.append((src, v))
 
-    _add("env:BRN_WALLET_SESSION_PAS",
-         os.environ.get("BRN_WALLET_SESSION_PAS", ""))
+    _add("env:BRN_WALLET_SESSION_PASS",
+         os.environ.get("BRN_WALLET_SESSION_PASS", ""))
     _add("env:BRN_VALIDATOR_SEED", os.environ.get("BRN_VALIDATOR_SEED", ""))
-    _add("env:BRN_NODE_PASWORD", os.environ.get("BRN_NODE_PASWORD", ""))
+    _add("env:BRN_NODE_PASSWORD", os.environ.get("BRN_NODE_PASSWORD", ""))
     p = BASE_DIR / ".node_password"
     if p.exists():
         try:
@@ -991,30 +936,9 @@ def _auto_unlock_gui(api, allow_interactive: bool = True) -> tuple:
 
 
 def _start_gui(allow_interactive: bool = True) -> bool:
-    """Abre a janela pywebview. DEVE rodar na MAIN THREAD
-    (pywebview exige). Bloqueia até a janela ser fechada.
-
-    Retorna:
-      True  = janela abriu e foi fechada pelo usuário
-      False = não foi possível abrir (webview ausente, sem DISPLAY,
-              erro de import) — chamador deve cair para headless.
-    """
-    # [FIX v13.9.29] Import falha → retornar False (não encerrar o nó)
     try:
         import webview
-    except Exception as e:
-        logging.getLogger("main").warning(
-            "[gui] pywebview indisponível (%s) — use MODO HEADLESS", e)
-        return False
-
-    try:
         from app_wallet_v3 import WalletApi
-    except Exception as e:
-        logging.getLogger("main").warning(
-            "[gui] app_wallet_v3 indisponível (%s) — use MODO HEADLESS", e)
-        return False
-
-    try:
         log = logging.getLogger("main")
         api = WalletApi()
         log.info("[GUI] tentando abrir carteira salva...")
@@ -1061,13 +985,9 @@ def _start_gui(allow_interactive: bool = True) -> bool:
             url = wallet_path.as_uri() if wallet_path.exists() else "about:blank"
 
         log.info("[gui] abrindo %s", url)
-
-        # [FIX v13.9.28] pywebview EXIGE main thread — chamar start()
-        # diretamente (bloqueia até o usuário fechar a janela).
         webview.create_window("BRN Wallet", url=url, width=1100, height=780,
                               js_api=api)
         webview.start()
-        log.info("[gui] janela fechada pelo usuário")
         return True
     except Exception as e:
         logging.getLogger("main").warning("[gui] falha: %s", e)
@@ -1078,8 +998,6 @@ def _start_gui(allow_interactive: bool = True) -> bool:
 # SK resolution
 # ============================================================
 def _resolve_validator_sk() -> tuple:
-    """Resolve a SK do validador. sk_hex NÃO é logada; .validator_sk
-    é criptografado via secure_store."""
     log = logging.getLogger("main")
     if not _HAS_WALLET:
         log.error("[SK] wallet.Wallet indisponível")
@@ -1109,46 +1027,19 @@ def _resolve_validator_sk() -> tuple:
         except Exception as e:
             log.warning("[SK] derivação de seed falhou: %s", e)
 
-    pw = _get_identity_password()
-    enc_file = BASE_DIR / ".validator_sk.enc"
-    plain_file = BASE_DIR / ".validator_sk"
-
-    if enc_file.exists() and pw:
+    sk_file = BASE_DIR / ".validator_sk"
+    if sk_file.exists():
         try:
-            from secure_store import load_node_identity
-            data = load_node_identity(pw, str(enc_file))
-            sk_hex = (data.get("sk") or "").strip()
-            if len(sk_hex) == 64 and all(c in "0123456789abcdefABCDEF" for c in sk_hex):
-                w = _Wallet(private_key_hex=sk_hex)
-                log.info("[SK] fonte: secure_store %s", enc_file.name)
-                return sk_hex, w.address, w.pub_hex, "secure_store"
-        except Exception as e:
-            log.debug("[SK] secure_store falhou para %s: %s", enc_file.name, e)
-
-    if plain_file.exists():
-        try:
-            content = plain_file.read_text(encoding="utf-8").strip()
+            content = sk_file.read_text(encoding="utf-8").strip()
             sk_hex = content.split("|")[0].strip()
             if len(sk_hex) == 64 and all(c in "0123456789abcdefABCDEF" for c in sk_hex):
                 w = _Wallet(private_key_hex=sk_hex)
-                log.info("[SK] fonte: arquivo %s (texto plano)", plain_file.name)
-                if pw:
-                    try:
-                        from secure_store import save_node_identity
-                        save_node_identity(
-                            {"sk": sk_hex, "pub": w.pub_hex,
-                             "migrated_from": "plaintext",
-                             "migrated_at": int(time.time())},
-                            pw, str(enc_file),
-                        )
-                        log.info("[SK] migrado para secure_store %s", enc_file.name)
-                    except Exception as e:
-                        log.debug("[SK] migração para secure_store falhou: %s", e)
+                log.info("[SK] fonte: arquivo %s", sk_file.name)
                 return sk_hex, w.address, w.pub_hex, "file"
             else:
-                log.warning("[SK] %s corrompido — ignorando", plain_file.name)
+                log.warning("[SK] %s corrompido — ignorando", sk_file.name)
         except Exception as e:
-            log.warning("[SK] leitura de %s falhou: %s", plain_file.name, e)
+            log.warning("[SK] leitura de %s falhou: %s", sk_file.name, e)
 
     try:
         w = _Wallet()
@@ -1156,48 +1047,25 @@ def _resolve_validator_sk() -> tuple:
         address = w.address
         pubkey = w.pub_hex
         source = "generated:volatile"
-
-        if pw:
+        try:
+            sk_file.write_text(sk_hex + "\n", encoding="utf-8")
             try:
-                from secure_store import save_node_identity
-                save_node_identity(
-                    {"sk": sk_hex, "pub": pubkey,
-                     "created_at": int(time.time())},
-                    pw, str(enc_file),
-                )
-                source = "generated:secure_store"
-                log.info("[SK] nova SK salva em secure_store %s", enc_file.name)
-            except Exception as e:
-                log.warning("[SK] secure_store falhou ao salvar: %s", e)
-                try:
-                    plain_file.write_text(sk_hex + "\n", encoding="utf-8")
-                    try:
-                        os.chmod(plain_file, 0o600)
-                    except Exception:
-                        pass
-                    source = "generated:file"
-                except Exception as e2:
-                    log.warning("[SK] não gravei .validator_sk: %s (volátil)", e2)
-        else:
-            try:
-                plain_file.write_text(sk_hex + "\n", encoding="utf-8")
-                try:
-                    os.chmod(plain_file, 0o600)
-                except Exception:
-                    pass
-                source = "generated:file"
-            except Exception as e:
-                log.warning("[SK] não gravei .validator_sk: %s (volátil)", e)
+                os.chmod(sk_file, 0o600)
+            except Exception:
+                pass
+            source = "generated:file"
+        except Exception as e:
+            log.warning("[SK] não gravei .validator_sk: %s (volátil)", e)
 
         log.warning("=" * 64)
         log.warning(" [SK] NOVA CARTEIRA GERADA — GUARDE PARA RECUPERAR")
         log.warning("=" * 64)
         log.warning("   address: %s", address)
         log.warning("   pubkey : %s", pubkey)
-        log.warning("   sk_hex : %s... (primeiros 8 chars)", sk_hex[:8])
+        log.warning("   sk_hex : %s", sk_hex)
         log.warning("")
         log.warning("   Para reusar: BRN_VALIDATOR_SEED=<qualquer-senha>")
-        log.warning("   Ou copie a sk_hex para: BRN_VALIDATOR_SK_HEX=<sua-sk>")
+        log.warning("   Ou copie a sk_hex para: BRN_VALIDATOR_SK_HEX=%s", sk_hex)
         log.warning("=" * 64)
 
         return sk_hex, address, pubkey, source
@@ -1218,7 +1086,7 @@ def _ping_origin(timeout: float = 3.0) -> bool:
             import urllib.request
             req = urllib.request.Request(
                 f"{pool_url}/api/status",
-                headers={"User-Agent": "brn-main/13.9.29"},
+                headers={"User-Agent": "brn-main/13.9.25"},
             )
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 return r.status == 200
@@ -1438,24 +1306,13 @@ def _force_http_sync_loop(chain, pool_url, stop_evt):
 
 
 # ============================================================
-# AUTO-MINE — lógica DINÂMICA por altura da rede (v13.9.28)
+# AUTO-MINE com 4 gates
 # ============================================================
 def _auto_mine_loop(chain, address: str, pubkey: str, web_port: int,
                     stop_evt: threading.Event,
-                    fast_sync_until: int = 0) -> None:
-    """Loop de auto-mineração com gates DINÂMICOS.
-
-    Regra: minera quando `local_h >= max_network_height - tolerance`
-    E ao menos `MIN_VALIDATORS` peers estão na mesma altura ±tolerance.
-    `fast_sync_until` continua sendo usado pelo _maybe_enable_fast_sync
-    (skip de validação), mas NÃO bloqueia mais a mineração.
-    """
+                    fast_sync_until: int = 4084) -> None:
     log = logging.getLogger("main")
-    log.info("[AUTO-MINE] loop iniciado (modo=dinâmico, fast_sync_until=%d)",
-             fast_sync_until)
-
-    _is_origin = os.environ.get("BRN_IS_ORIGIN", "0") == "1"
-    _FORCE_MINE = os.environ.get("BRN_FORCE_MINE", "0") == "1"
+    log.info("[AUTO-MINE] loop iniciado (fast_sync_until=%d)", fast_sync_until)
 
     try:
         MIN_VALIDATORS = max(1, int(os.environ.get(
@@ -1475,35 +1332,26 @@ def _auto_mine_loop(chain, address: str, pubkey: str, web_port: int,
     except (ValueError, TypeError):
         MAX_AGE_S = 300
 
-    try:
-        NO_NET_FALLBACK_S = max(0, int(os.environ.get(
-            "BRN_NO_NETWORK_FALLBACK_S", "300")))
-    except (ValueError, TypeError):
-        NO_NET_FALLBACK_S = 300
-    NO_NET_CYCLES = (max(1, NO_NET_FALLBACK_S // 30)
-                     if NO_NET_FALLBACK_S > 0 else 0)
-
     SK_VALIDATION_STATE["auto_mine_status"] = "starting"
-    SK_VALIDATION_STATE["fast_sync_until"] = fast_sync_until
-    SK_VALIDATION_STATE["fast_sync_active"] = False
-
-    if _is_origin and not _FORCE_MINE:
+    if os.environ.get("BRN_IS_ORIGIN", "0") == "1":
         log.info("[AUTO-MINE] Origin: mineração local pulada (usar pool)")
         return
+    SK_VALIDATION_STATE["fast_sync_until"] = fast_sync_until
+    SK_VALIDATION_STATE["fast_sync_active"] = False
 
     pool_url = os.environ.get("BRN_POOL_URL", "").strip()
     failures = 0
     currently_running = False
-    no_network_cycles = 0
 
     while not stop_evt.is_set():
         try:
             local_h = int(chain.db.height())
             SK_VALIDATION_STATE["local_height"] = local_h
+            SK_VALIDATION_STATE["fast_sync_active"] = (
+                fast_sync_until > 0 and local_h < fast_sync_until
+            )
 
-            # ============================================================
-            # Gate 1: SK instalada
-            # ============================================================
+            # Gate 1: SK
             if getattr(chain, "_local_validator_sk", None) is None:
                 SK_VALIDATION_STATE["auto_mine_status"] = "waiting_sk"
                 SK_VALIDATION_STATE["validators_ready"] = False
@@ -1521,29 +1369,27 @@ def _auto_mine_loop(chain, address: str, pubkey: str, web_port: int,
                     break
                 continue
 
-            # ============================================================
-            # Gate 2: altura dinâmica da rede
-            # ============================================================
-            if _FORCE_MINE:
-                max_network_h, max_source = local_h, "forced"
-            else:
-                max_network_h, max_source = _get_network_max_height(
-                    chain, pool_url, max_age_s=MAX_AGE_S)
+            # Gate 2: altura (Fast-Sync)
+            if fast_sync_until > 0 and local_h < fast_sync_until:
+                origin_synced = False
+                if _HAS_REQUESTS and pool_url:
+                    try:
+                        r = _requests.get(f"{pool_url}/api/status", timeout=3)
+                        remote_h = int(r.json().get("height", 0) or 0)
+                        if remote_h > 0 and local_h >= remote_h - TOLERANCE:
+                            origin_synced = True
+                    except Exception:
+                        pass
 
-            SK_VALIDATION_STATE["network_max_height"] = max_network_h
-            SK_VALIDATION_STATE["network_max_source"] = max_source
-
-            if max_network_h == 0 and not _FORCE_MINE:
-                no_network_cycles += 1
-                if NO_NET_CYCLES > 0 and no_network_cycles < NO_NET_CYCLES:
-                    SK_VALIDATION_STATE["auto_mine_status"] = "waiting_network"
+                if not origin_synced:
+                    SK_VALIDATION_STATE["auto_mine_status"] = "fast_sync"
                     SK_VALIDATION_STATE["validators_ready"] = False
                     SK_VALIDATION_STATE["validators_reason"] = (
-                        f"sem rede — aguardando "
-                        f"({no_network_cycles * 30}s/{NO_NET_FALLBACK_S}s)"
+                        f"fast-sync ativo: {local_h}/{fast_sync_until}"
                     )
                     if currently_running:
-                        log.warning("[AUTO-MINE] rede sumiu — parando PoolClient")
+                        log.warning("[AUTO-MINE] caiu em fast-sync — "
+                                    "parando PoolClient")
                         try:
                             _requests.post(
                                 f"http://127.0.0.1:{web_port}/api/pool/stop_local",
@@ -1551,33 +1397,33 @@ def _auto_mine_loop(chain, address: str, pubkey: str, web_port: int,
                         except Exception:
                             pass
                         currently_running = False
-                    log.info(
-                        "[AUTO-MINE] sem peers/origin (%d/%d ciclos antes "
-                        "do fallback isolado)",
-                        no_network_cycles, NO_NET_CYCLES)
-                    if stop_evt.wait(30):
+                    if stop_evt.wait(15):
                         break
                     continue
-                log.warning(
-                    "[AUTO-MINE] %ds sem rede — liberando mineração ISOLADA "
-                    "(BRN_NO_NETWORK_FALLBACK_S=%d). Blocos podem virar "
-                    "órfãos quando a rede voltar.",
-                    no_network_cycles * 30, NO_NET_FALLBACK_S)
-                max_network_h, max_source = local_h, "isolated_fallback"
-            else:
-                no_network_cycles = 0
 
-            # Gate 3: sincronizado com a rede?
-            if max_network_h > 0 and local_h < (max_network_h - TOLERANCE):
-                gap = max_network_h - local_h
-                SK_VALIDATION_STATE["auto_mine_status"] = "syncing"
+            pool_already = False
+            if _HAS_REQUESTS:
+                try:
+                    r = _requests.get(
+                        f"http://127.0.0.1:{web_port}/api/pool/local_status",
+                        timeout=5)
+                    if r.status_code == 200:
+                        data = r.json()
+                        if data.get("running"):
+                            pool_already = True
+                except Exception:
+                    pass
+
+            # Gate 3: Origin
+            origin_online = _ping_origin(timeout=3.0)
+            SK_VALIDATION_STATE["origin_online"] = origin_online
+
+            if not origin_online:
+                SK_VALIDATION_STATE["auto_mine_status"] = "waiting_origin"
                 SK_VALIDATION_STATE["validators_ready"] = False
-                SK_VALIDATION_STATE["validators_reason"] = (
-                    f"sincronizando: local={local_h} rede={max_network_h} "
-                    f"({max_source})"
-                )
-                if currently_running:
-                    log.warning("[AUTO-MINE] atrás da rede — parando PoolClient")
+                SK_VALIDATION_STATE["validators_reason"] = "Origin offline"
+                if currently_running and pool_already:
+                    log.warning("[AUTO-MINE] Origin offline — parando PoolClient")
                     try:
                         _requests.post(
                             f"http://127.0.0.1:{web_port}/api/pool/stop_local",
@@ -1585,17 +1431,47 @@ def _auto_mine_loop(chain, address: str, pubkey: str, web_port: int,
                     except Exception:
                         pass
                     currently_running = False
-                log.info(
-                    "[AUTO-MINE] aguardando sync: local=%d rede=%d gap=%d "
-                    "(fonte=%s)",
-                    local_h, max_network_h, gap, max_source)
-                if stop_evt.wait(15):
+                if failures == 0 or failures % 4 == 0:
+                    log.warning(
+                        "[AUTO-MINE] Origin offline (%s) — aguardando 30s",
+                        pool_url or "(vazio)")
+                failures += 1
+                if stop_evt.wait(30):
                     break
                 continue
 
-            # ============================================================
-            # Gate 4: peers sincronizados (garante quem pode assinar)
-            # ============================================================
+            if _HAS_REQUESTS:
+                try:
+                    r = _requests.get(f"{pool_url}/api/status", timeout=10)
+                    remote_h = int(r.json().get("height", 0) or 0)
+                    if local_h < remote_h - TOLERANCE:
+                        SK_VALIDATION_STATE["auto_mine_status"] = "waiting_sync"
+                        SK_VALIDATION_STATE["validators_ready"] = False
+                        SK_VALIDATION_STATE["validators_reason"] = (
+                            f"atrás do Origin: local={local_h} remote={remote_h}"
+                        )
+                        log.info("[AUTO-MINE] Aguardando sync com Origin: "
+                                 "local=%d / origin=%d", local_h, remote_h)
+                        if currently_running and pool_already:
+                            log.warning("[AUTO-MINE] atrás do Origin — "
+                                        "parando PoolClient")
+                            try:
+                                _requests.post(
+                                    f"http://127.0.0.1:{web_port}/api/pool/stop_local",
+                                    json={}, timeout=10)
+                            except Exception:
+                                pass
+                            currently_running = False
+                        if stop_evt.wait(15):
+                            break
+                        continue
+                except Exception as e:
+                    log.warning("[AUTO-MINE] Erro ao checar Origin: %s", e)
+                    if stop_evt.wait(15):
+                        break
+                    continue
+
+            # Gate 4: validadores
             ok_val, reason_val, detail_val = _verify_validators_synced(
                 chain,
                 min_validators=MIN_VALIDATORS,
@@ -1607,42 +1483,21 @@ def _auto_mine_loop(chain, address: str, pubkey: str, web_port: int,
             SK_VALIDATION_STATE["validators_detail"] = detail_val
 
             if not ok_val:
-                if max_source == "isolated_fallback" and local_h > 0:
-                    log.warning(
-                        "[AUTO-MINE] fallback isolado sem peers "
-                        "sincronizados — minerando sozinho (será reorg "
-                        "quando peers chegarem).")
-                else:
-                    SK_VALIDATION_STATE["auto_mine_status"] = "waiting_validators"
-                    if currently_running:
-                        log.warning("[AUTO-MINE] validadores dessincronizados — "
-                                    "parando PoolClient")
-                        try:
-                            _requests.post(
-                                f"http://127.0.0.1:{web_port}/api/pool/stop_local",
-                                json={}, timeout=10)
-                        except Exception:
-                            pass
-                        currently_running = False
-                    log.info("[AUTO-MINE] aguardando validadores: %s",
-                             reason_val)
-                    if stop_evt.wait(30):
-                        break
-                    continue
-
-            # ============================================================
-            # Gates OK — iniciar/garantir PoolClient
-            # ============================================================
-            pool_already = False
-            if _HAS_REQUESTS:
-                try:
-                    r = _requests.get(
-                        f"http://127.0.0.1:{web_port}/api/pool/local_status",
-                        timeout=5)
-                    if r.status_code == 200 and r.json().get("running"):
-                        pool_already = True
-                except Exception:
-                    pass
+                SK_VALIDATION_STATE["auto_mine_status"] = "waiting_validators"
+                if currently_running and pool_already:
+                    log.warning("[AUTO-MINE] validadores dessincronizados — "
+                                "parando PoolClient")
+                    try:
+                        _requests.post(
+                            f"http://127.0.0.1:{web_port}/api/pool/stop_local",
+                            json={}, timeout=10)
+                    except Exception:
+                        pass
+                    currently_running = False
+                log.info("[AUTO-MINE] aguardando validadores: %s", reason_val)
+                if stop_evt.wait(30):
+                    break
+                continue
 
             if pool_already:
                 SK_VALIDATION_STATE["auto_mine_status"] = "running"
@@ -1652,9 +1507,11 @@ def _auto_mine_loop(chain, address: str, pubkey: str, web_port: int,
                 continue
 
             SK_VALIDATION_STATE["auto_mine_status"] = "starting_pool"
-            log.info("[AUTO-MINE] ✅ gates OK — iniciando PoolClient "
-                     "(local=%d rede=%d ±%d, fonte=%s)",
-                     local_h, max_network_h, TOLERANCE, max_source)
+            log.info("[AUTO-MINE] ✅ 4 gates OK — iniciando PoolClient")
+            log.info("[AUTO-MINE]    altura=%d origin_online=True "
+                     "validators=%d/%d (±%d)",
+                     local_h, len(detail_val.get("synced_peers", [])),
+                     MIN_VALIDATORS, TOLERANCE)
 
             if not _HAS_REQUESTS:
                 SK_VALIDATION_STATE["auto_mine_status"] = "error_no_requests"
@@ -1663,15 +1520,9 @@ def _auto_mine_loop(chain, address: str, pubkey: str, web_port: int,
                 continue
 
             try:
-                # [v13.9.29] marca como auto-mine para o endpoint
-                # /api/pool/start_local NÃO aplicar o gate manual de
-                # 3 peers exatos (a auto-mineração tem gates próprios
-                # acima). Chamada manual do botão continua sem este
-                # campo e passa pelo gate manual normalmente.
                 r = _requests.post(
                     f"http://127.0.0.1:{web_port}/api/pool/start_local",
-                    json={"address": address, "pubkey": pubkey,
-                          "auto_mine": True},
+                    json={"address": address, "pubkey": pubkey},
                     timeout=15,
                 )
                 try:
@@ -1709,9 +1560,9 @@ def _auto_mine_loop(chain, address: str, pubkey: str, web_port: int,
     log.info("[AUTO-MINE] loop encerrado")
 
 
-# =============================================================
+# ============================================================
 # Status reporter
-# =============================================================
+# ============================================================
 def _status_reporter_loop(chain, stop_evt: threading.Event,
                           interval: int = 30) -> None:
     log = logging.getLogger("main")
@@ -1755,14 +1606,6 @@ def _status_reporter_loop(chain, stop_evt: threading.Event,
                 if ph > target_h:
                     target_h = ph
 
-            try:
-                net_max_h, net_src = _get_network_max_height(
-                    chain, os.environ.get("BRN_POOL_URL", "").strip())
-            except Exception:
-                net_max_h, net_src = 0, ""
-            if net_max_h > target_h:
-                target_h = net_max_h
-
             pct = 100.0 if target_h == 0 else min(
                 100.0, round((max(h, 0) / target_h) * 100.0, 1))
 
@@ -1774,12 +1617,20 @@ def _status_reporter_loop(chain, stop_evt: threading.Event,
                 ok_val = False
                 n_synced = 0
 
-            if getattr(chain, "_local_validator_sk", None) is None:
+            try:
+                fast_until = int(os.environ.get("BRN_FAST_SYNC_UNTIL", "4084"))
+            except (ValueError, TypeError):
+                fast_until = 4084
+
+            if fast_until > 0 and h < fast_until:
+                if h >= 0 and target_h > 0 and h >= target_h - 1:
+                    gate_s = "OK"
+                else:
+                    gate_s = f"fast_sync({h}/{fast_until})"
+            elif getattr(chain, "_local_validator_sk", None) is None:
                 gate_s = "no_sk"
             elif not ok_val:
                 gate_s = f"val({n_synced}/1)"
-            elif h < target_h - 1:
-                gate_s = f"sync({h}/{target_h})"
             else:
                 gate_s = "OK"
 
@@ -1795,24 +1646,23 @@ def _status_reporter_loop(chain, stop_evt: threading.Event,
                     pk_s = "?"
 
             log.info(
-                "[STATUS %s] h=%d/%d sync=%.0f%% peers=%d val=%s gate=%s "
-                "sign=%s pk=%s net=%s",
+                "[STATUS %s] h=%d/%d sync=%.0f%% peers=%d val=%s gate=%s sign=%s pk=%s",
                 time.strftime("%H:%M:%S"),
                 h, target_h, pct, fresh,
                 "YES" if ok_val else "NO",
-                gate_s, sign_s, pk_s, net_src or "-",
+                gate_s, sign_s, pk_s,
             )
         except Exception as e:
             log.debug("[STATUS] reporter falhou: %s", e)
 
 
-# =============================================================
+# ============================================================
 # Auto-configure
-# =============================================================
+# ============================================================
 def _auto_configure(chain, p2p, trust, web_port: int, is_origin: bool,
                     stop_evt: threading.Event,
                     force_auto_mine: bool = False,
-                    fast_sync_until: int = 0) -> None:
+                    fast_sync_until: int = 4084) -> None:
     log = logging.getLogger("main")
     sk_hex, address, pubkey, source = _resolve_validator_sk()
 
@@ -1826,7 +1676,7 @@ def _auto_configure(chain, p2p, trust, web_port: int, is_origin: bool,
     })
 
     log.info("=" * 64)
-    log.info(" [SK RESOLUTION v13.9.29]")
+    log.info(" [SK RESOLUTION v13.9.25]")
     log.info("=" * 64)
     log.info("  source           : %s", source or "(nenhum)")
     log.info("  SK_HEX len       : %d", len(sk_hex) if sk_hex else 0)
@@ -1911,7 +1761,7 @@ def _auto_configure(chain, p2p, trust, web_port: int, is_origin: bool,
 def _delayed_auto_configure(chain, p2p, trust, web_port: int, is_origin: bool,
                             stop_evt: threading.Event,
                             force_auto_mine: bool = False,
-                            fast_sync_until: int = 0) -> None:
+                            fast_sync_until: int = 4084) -> None:
     try:
         time.sleep(3)
         _auto_configure(
@@ -1963,33 +1813,6 @@ def _do_force_http_resync(db_path: str, headless: bool = False) -> int:
         print(f"[main] DB não existe: {db_path}")
         return 0
 
-    # [GUARD] Sem fonte de rede, renomear o DB apaga a única cadeia válida
-    # local (origin fica offline e o nó mina blocos órfãos do genesis).
-    # Exige confirmação explícita quando o Origin não responde com altura.
-    pool_url = os.environ.get("BRN_POOL_URL", "").strip().rstrip("/")
-    origin_ok = False
-    if pool_url:
-        try:
-            import json as _json
-            import urllib.request as _urllib_request
-            with _urllib_request.urlopen(
-                    pool_url + "/api/status", timeout=5) as _r:
-                _data = _json.loads(
-                    _r.read().decode("utf-8", "ignore"))
-            origin_ok = int(_data.get("height", 0) or 0) > 0
-        except Exception:
-            origin_ok = False
-    if not origin_ok:
-        if os.environ.get("BRN_FORCE_RESYNC_CONFIRM", "0") != "1":
-            print("[main] CANCELADO: BRN_POOL_URL inacessível ou sem altura.")
-            print("       Sem fonte de rede, o re-sync criaria uma cadeia nova")
-            print("       órfã do genesis. Resolva a conectividade do Origin e")
-            print("       tente de novo; ou defina BRN_FORCE_RESYNC_CONFIRM=1")
-            print("       apenas se souber que o backup atual será restaurado.")
-            return 3
-        print("[main] AVISO: Origin inacessível, mas BRN_FORCE_RESYNC_CONFIRM=1")
-        print("       — prosseguindo com a renomeação (não recomendado).")
-
     backup = f"{db_path}.bak.{int(time.time())}"
     try:
         os.rename(db_path, backup)
@@ -2012,9 +1835,9 @@ def _do_force_http_resync(db_path: str, headless: bool = False) -> int:
     return 0
 
 
-# =============================================================
+# ============================================================
 # MAIN
-# =============================================================
+# ============================================================
 def main() -> int:
     args = parse_args()
     if args.version:
@@ -2025,6 +1848,7 @@ def main() -> int:
 
     loaded = _load_env_file()
 
+    # CLI overrides (antes do logging, para que o log já mostre o modo correto)
     if args.client_mode:
         os.environ["BRN_IS_ORIGIN"] = "0"
     if args.origem:
@@ -2042,6 +1866,7 @@ def main() -> int:
         or "5000"
     )
 
+    # [FIX v13.9.25] Garante que server.py leia a mesma porta HTTP.
     os.environ["BRN_WEB_PORT"] = str(web_port)
 
     p2p_port = int(os.environ.get("BRN_P2P_PORT", "6001"))
@@ -2052,6 +1877,7 @@ def main() -> int:
 
     log = _setup_logging()
 
+    # AUTO-DISCOVERY DEPOIS do logging configurado (v13.9.24).
     try:
         import auto_discovery
         auto_discovery.auto_configure_bootstrap()
@@ -2070,8 +1896,8 @@ def main() -> int:
              VERSION, BUILD_DATE, is_origin)
     log.info(" base=%s env_loaded=%d", BASE_DIR, loaded)
     if fast_sync_until > 0:
-        log.info(" fast_sync_until=%d (skip de validação; "
-                 "NÃO bloqueia mineração)", fast_sync_until)
+        log.info(" fast_sync_until=%d (mineração só libera após)",
+                 fast_sync_until)
     log.info("=" * 64)
 
     cfg = _resolve_config(log)
@@ -2088,8 +1914,8 @@ def main() -> int:
         port_guard.check_brn_ports(checar_explorer=not args.no_explorer)
     except SystemExit:
         raise
-    except Exception as e:
-        log.warning("[port_guard] verificação falhou (ignorando): %s", e)
+    except Exception:
+        pass
 
     try:
         node_id_priv, node_id_pub = _load_or_create_node_identity()
@@ -2125,6 +1951,9 @@ def main() -> int:
         log.info("[chain] aberta height=%d is_origin=%s",
                  chain.db.height(), is_origin)
         SK_VALIDATION_STATE["local_height"] = int(chain.db.height())
+        SK_VALIDATION_STATE["fast_sync_active"] = (
+            fast_sync_until > 0 and chain.db.height() < fast_sync_until
+        )
     except Exception as e:
         log.error("[chain] fatal: %s", e)
         return 2
@@ -2137,7 +1966,8 @@ def main() -> int:
     else:
         log.info("[trust] carregado (origin=%s)", is_origin)
 
-    log.info("[wallet] boot sem carteira — GUI tentará abrir carteira salva")
+    log.info("[wallet] boot sem carteira (design v13.9.19) — "
+             "GUI tentará abrir carteira salva")
 
     p2p = None
     if not args.no_p2p:
@@ -2211,6 +2041,19 @@ def main() -> int:
         _start_explorer(chain)
 
     want_gui = (not args.headless) and (not args.no_gui)
+    if want_gui:
+        allow_interactive = not args.no_interactive
+        log.info("[gui] abrindo (interativo=%s)", allow_interactive)
+        if _start_gui(allow_interactive=allow_interactive):
+            return 0
+    else:
+        if args.no_gui:
+            log.info("[gui] desligada por --no-gui")
+        log.info("=" * 64)
+        log.info(" MODO HEADLESS — consulte /health:")
+        log.info("   GET http://%s:%d/health",
+                 os.environ.get("BRN_WEB_HOST", "127.0.0.1"), web_port)
+        log.info("=" * 64)
 
     def _shutdown(*_):
         log.info("[shutdown] encerrando...")
@@ -2238,44 +2081,22 @@ def main() -> int:
     signal.signal(signal.SIGTERM, _shutdown)
 
     log.info("=" * 64)
-    log.info(" NÓ ATIVO")
+    log.info(" NÓ ATIVO — Ctrl+C para encerrar")
     log.info("   API       : http://%s:%d",
              os.environ.get("BRN_WEB_HOST", "127.0.0.1"), web_port)
     log.info("   Wallet    : http://%s:%d/wallet/%s",
              os.environ.get("BRN_WEB_HOST", "127.0.0.1"), web_port, PEER_ID)
+    log.info("   Wallet(/) : http://%s:%d/wallet  (redireciona pro local)",
+             os.environ.get("BRN_WEB_HOST", "127.0.0.1"), web_port)
+    log.info("   Peers     : http://%s:%d/peers",
+             os.environ.get("BRN_WEB_HOST", "127.0.0.1"), web_port)
     log.info("   Health    : http://%s:%d/health",
              os.environ.get("BRN_WEB_HOST", "127.0.0.1"), web_port)
     log.info("   P2P       : :%d", p2p_port)
     log.info("=" * 64)
 
-    # [FIX v13.9.29] GUI falha NÃO mata o nó — cai para headless
-    if want_gui:
-        if _is_headless_environment():
-            log.warning("[gui] sem DISPLAY detectado — forçando MODO HEADLESS")
-            want_gui = False
-        else:
-            allow_interactive = not args.no_interactive
-            log.info("[gui] abrindo (interativo=%s)", allow_interactive)
-            try:
-                gui_ok = _start_gui(allow_interactive=allow_interactive)
-            except Exception as e:
-                log.warning("[gui] _start_gui exception: %s", e)
-                gui_ok = False
-
-            if gui_ok:
-                log.info("[main] janela fechada — encerrando nó")
-                _shutdown()
-                return 0
-            else:
-                log.warning("[gui] falhou — caindo para MODO HEADLESS "
-                            "(nó continua ativo)")
-                want_gui = False
-
-    if args.no_gui:
-        log.info("[gui] desligada por --no-gui")
-    log.info(" MODO HEADLESS — Ctrl+C para encerrar")
     try:
-        while not _stop_bg.is_set():
+        while True:
             time.sleep(1)
     except KeyboardInterrupt:
         _shutdown()
