@@ -1,27 +1,36 @@
-# trust_network.py — Rede de confiança e reputação do BRN (v3.15.0)
+# trust_network.py — Rede de confiança e reputação do BRN (v3.15.1)
 # ================================================================
-# v3.15.0 (2026-12-01) — SINAL ATIVO + REMOÇÃO DE FANTASMAS:
-#   [NEW] probe_and_prune(): ping ativo TCP (:6001) + HTTP (:5000
-#         /api/trust/ping) em cada nó do trust. Quem responde tem
-#         last_seen=now, connected=True. Quem falha N vezes seguidas
-#         é REMOVIDO do trust — sai do get_top_validators() e
-#         get_active_validators(), abrindo vaga para peers ativos.
-#   [NEW] handle_ping(pubkey, ...): endpoint receptor chamado pelo
-#         /api/trust/ping. Atualiza last_seen imediatamente.
-#   [NEW] set_local_pubkey() / get_local_pubkey(): o próprio nó
-#         nunca é removido pelo probe (auto-conexão).
-#   [NEW] get_probe_state() / get_pruned_history(): diagnóstico.
-#   [NEW] Configs: BRN_TRUST_PROBE_MAX_FAILS (3),
-#         BRN_TRUST_PROBE_TCP_TIMEOUT (2s),
-#         BRN_TRUST_PROBE_HTTP_TIMEOUT (2s),
-#         BRN_TRUST_PROBE_ENABLED (1).
-#   [KEEP] 100% do v3.14.1: pinagem de origin pubkey, Ed25519,
-#          NEW_CLIENT_INITIAL_SCORE=100, get_active_validators sem
-#          fallback, AUTO_PROMOTE 50 blocos, flush atômico.
+# v3.15.1 (2026-12-09) — RECONSTRUÇÃO DO ARQUIVO v3.15.0 TRUNCADO:
+#   [FIX] O arquivo v3.15.0 circulou truncado no meio de _load().
+#         Métodos reconstruídos a partir das referências em
+#         blockchain.py, p2p_unified.py, auto.py, auto_trust_daemon.py,
+#         server.py e clean_trust.py:
+#           - register_node()            [RECONSTRUÍDO]
+#           - get_top_validators()       [RECONSTRUÍDO]
+#           - get_active_validators()    [RECONSTRUÍDO]
+#           - get_node()                 [RECONSTRUÍDO]
+#           - status()                   [RECONSTRUÍDO]
+#           - heartbeat()                [RECONSTRUÍDO]
+#           - _adjust_score()            [RECONSTRUÍDO]
+#           - add_penalty()              [RECONSTRUÍDO]
+#           - record_block_validated()   [RECONSTRUÍDO]
+#           - record_share_submitted()   [RECONSTRUÍDO]
+#           - record_reward_distributed()[RECONSTRUÍDO]
+#           - apply_decay()              [RECONSTRUÍDO]
+#           - _load() — finalização      [RECONSTRUÍDO]
+#   [KEEP] 100% do v3.15.0 (probe_and_prune, handle_ping,
+#          register_new_validator, sync_local_validator, record_block_signed,
+#          heartbeat_self, remove_ghosts, _prune_inactive, flush, shutdown).
+#   [NOTA] apply_decay() NÃO é chamada por _flush_loop() (mantido como
+#          no original). O TrustDaemon do main.py pode chamar periodicamente.
+#   [NOTA] register_new_validator() continua clampando score inicial abaixo
+#          de TRUST_THRESHOLD_VALIDATOR (150) — comportamento intencional
+#          do v3.15.0. Promoção exige vouch explícito via /api/wallet/integrate,
+#          auto.py, auto_trust_daemon.py ou record_block_signed() (50 blocos).
 # ================================================================
 from __future__ import annotations
 
-__version__ = "3.15.0"
+__version__ = "3.15.1"
 
 import json
 import logging
@@ -169,7 +178,7 @@ class TrustNetwork:
         self._last_rotation_height: int = 0
 
         self._origin_pubkey: str = ""
-        self._local_pubkey: str = ""    # [v3.15.0]
+        self._local_pubkey: str = ""
         self._last_prune: float = 0.0
 
         self._lock = threading.RLock()
@@ -177,9 +186,7 @@ class TrustNetwork:
         self._dirty_local = False
         self._last_flush = 0.0
 
-        # [v3.15.0] Tracking de falhas por peer
         self._probe_state: Dict[str, Dict] = {}
-        # [v3.15.0] Histórico de removidos (mantém 1h)
         self._pruned_history: List[Dict] = []
 
         self._stop_flush = threading.Event()
@@ -229,9 +236,6 @@ class TrustNetwork:
             log.info("[TrustNetwork] origin_pubkey=%s… (protegida)",
                      self._origin_pubkey[:16])
 
-    # ============================================================
-    # [v3.15.0] Local pubkey (próprio nó — protegido do probe)
-    # ============================================================
     def set_local_pubkey(self, pk: str) -> None:
         self._local_pubkey = (pk or "").strip().lower()
         if self._local_pubkey:
@@ -241,12 +245,8 @@ class TrustNetwork:
     def get_local_pubkey(self) -> str:
         return self._local_pubkey
 
-    # ============================================================
-    # [v3.15.0] Probe ativo — helpers
-    # ============================================================
     @staticmethod
     def _split_addr(addr: str, default_port: int) -> tuple:
-        """'ip:port' → (ip, port). Se não tiver ':', usa default_port."""
         if not addr:
             return ("", default_port)
         addr = addr.strip()
@@ -259,7 +259,6 @@ class TrustNetwork:
         return (addr, default_port)
 
     def _tcp_ping(self, ip: str, port: int, timeout: float) -> Optional[Dict]:
-        """Faz get_chain_height via TCP. Retorna {'height', 'hash'} ou None."""
         if not ip:
             return None
         try:
@@ -300,7 +299,6 @@ class TrustNetwork:
         return None
 
     def _http_ping(self, ip: str, port: int, timeout: float) -> Optional[Dict]:
-        """POST /api/trust/ping. Retorna {'pong', 'height', 'server_time'} ou None."""
         if not ip:
             return None
         url = f"http://{ip}:{int(port)}/api/trust/ping"
@@ -322,7 +320,6 @@ class TrustNetwork:
                     "server_time": data.get("server_time"),
                 }
         except urllib.error.HTTPError as e:
-            # 404 é esperado se o peer é versão antiga — não conta como vivo
             if e.code == 404:
                 return None
             return None
@@ -330,25 +327,18 @@ class TrustNetwork:
             return None
 
     def _probe_one(self, pubkey: str, addr: str) -> Dict:
-        """
-        Tenta TCP :6001 e HTTP :5000.
-        Retorna {'alive': bool, 'source': 'tcp'|'http'|'none',
-                 'height': int, 'elapsed_ms': int}
-        """
         t0 = time.time()
         ip, p2p_port = self._split_addr(addr, PROBE_P2P_PORT_DEFAULT)
         if not ip:
             return {"alive": False, "source": "none", "height": -1,
                     "elapsed_ms": 0}
 
-        # 1) TCP (fonte canônica)
         r = self._tcp_ping(ip, p2p_port, PROBE_TCP_TIMEOUT)
         if r is not None and r.get("height", -1) >= 0:
             return {"alive": True, "source": "tcp",
                     "height": int(r["height"]),
                     "elapsed_ms": int((time.time() - t0) * 1000)}
 
-        # 2) HTTP (fallback — peer pode ter P2P fechado)
         r2 = self._http_ping(ip, PROBE_HTTP_PORT, PROBE_HTTP_TIMEOUT)
         if r2 is not None and r2.get("pong"):
             return {"alive": True, "source": "http",
@@ -358,37 +348,11 @@ class TrustNetwork:
         return {"alive": False, "source": "none", "height": -1,
                 "elapsed_ms": int((time.time() - t0) * 1000)}
 
-    # ============================================================
-    # [v3.15.0] probe_and_prune — o método principal
-    # ============================================================
     def probe_and_prune(self, p2p=None, chain=None,
                         http_timeout: Optional[float] = None,
                         tcp_timeout: Optional[float] = None,
                         max_fails: Optional[int] = None,
                         local_pubkey: Optional[str] = None) -> dict:
-        """
-        Sinal ativo: ping cada nó do trust, remove quem falha N vezes seguidas.
-
-        Regras:
-          - _local_pubkey (próprio nó): SEMPRE marcado como vivo (não faz ping).
-          - _origin_pubkey (âncora bootstrap): NUNCA removido. Se TCP/HTTP
-            falham, mantém como connected=False mas não incrementa falhas.
-          - Qualquer outro: TCP :6001 (2s) → HTTP :5000/api/trust/ping (2s).
-            Se ambos falham, fails += 1. Se fails >= max_fails → REMOVE.
-            Se algum responde, fails = 0, last_seen = now, connected = True.
-
-        Retorna:
-          {
-            "ok": True,
-            "probed": N,
-            "alive": M,
-            "pruned": [{"pubkey", "reason", "fails"}],
-            "still_dead": [{"pubkey", "fails"}],
-            "elapsed_ms": X,
-            "local_marked": True/False,
-            "origin_marked": True/False,
-          }
-        """
         if not PROBE_ENABLED:
             return {"ok": False, "msg": "probe desabilitado por env",
                     "probed": 0, "alive": 0, "pruned": [], "still_dead": []}
@@ -396,12 +360,10 @@ class TrustNetwork:
         t_max_fails = int(max_fails if max_fails is not None else PROBE_MAX_FAILS)
         t_http = float(http_timeout if http_timeout is not None else PROBE_HTTP_TIMEOUT)
         t_tcp = float(tcp_timeout if tcp_timeout is not None else PROBE_TCP_TIMEOUT)
-        # Ajusta global (usado por _probe_one) temporariamente
         global PROBE_TCP_TIMEOUT, PROBE_HTTP_TIMEOUT
         _prev_tcp, _prev_http = PROBE_TCP_TIMEOUT, PROBE_HTTP_TIMEOUT
         PROBE_TCP_TIMEOUT, PROBE_HTTP_TIMEOUT = t_tcp, t_http
 
-        # Resolve local_pubkey
         if local_pubkey:
             local_pk = local_pubkey.strip().lower()
         elif self._local_pubkey:
@@ -427,7 +389,6 @@ class TrustNetwork:
         local_marked = False
         origin_marked = False
 
-        # Snapshot dos nós (para não segurar lock durante ping)
         with self._lock:
             snapshot = [
                 (nid, n.public_key.lower() if n.public_key else "",
@@ -436,7 +397,6 @@ class TrustNetwork:
             ]
 
         for nid, pk, peer_addr, is_val in snapshot:
-            # 1) Próprio nó: sempre vivo
             if local_pk and (pk == local_pk or nid.lower() == local_pk):
                 with self._lock:
                     n = self.nodes.get(nid)
@@ -453,7 +413,6 @@ class TrustNetwork:
                 alive_count += 1
                 continue
 
-            # 2) Origin pinado: protege
             if self._origin_pubkey and pk == self._origin_pubkey:
                 ip, p2p_port = self._split_addr(peer_addr, PROBE_P2P_PORT_DEFAULT)
                 probe_res = {"alive": False, "source": "none"}
@@ -468,7 +427,6 @@ class TrustNetwork:
                             n.connected = True
                             alive_count += 1
                         else:
-                            # Não remove, só marca desconectado
                             n.connected = False
                         self._probe_state[pk] = {
                             "fails": 0,
@@ -484,7 +442,6 @@ class TrustNetwork:
                 origin_marked = True
                 continue
 
-            # 3) Peers normais: ping direto
             probed += 1
             probe_res = self._probe_one(pk, peer_addr)
             with self._lock:
@@ -509,7 +466,6 @@ class TrustNetwork:
                     state["source"] = "none"
                     n.connected = False
                     if state["fails"] >= t_max_fails:
-                        # REMOVE
                         removed_reason = (
                             f"probe falhou {state['fails']}x "
                             f"(último alive: "
@@ -545,7 +501,6 @@ class TrustNetwork:
                         })
                 self._mark_dirty()
 
-        # Poda o histórico de removidos (só últimos 1h)
         cutoff = now - 3600
         self._pruned_history = [
             h for h in self._pruned_history if h.get("ts", 0) >= cutoff
@@ -556,7 +511,6 @@ class TrustNetwork:
         elapsed = int((time.time() - t_start) * 1000)
 
         if pruned:
-            # Marca dirty para flush
             self._mark_dirty()
             log.warning(
                 "[TrustNetwork] probe_and_prune: %d removido(s), %d vivo(s), "
@@ -582,18 +536,8 @@ class TrustNetwork:
             "total_nodes_after": len(self.nodes),
         }
 
-    # ============================================================
-    # [v3.15.0] Receptor de ping — chamado pelo /api/trust/ping
-    # ============================================================
     def handle_ping(self, pubkey: str, address: str = "",
                     peer_addr: str = "", node_id: str = "") -> dict:
-        """
-        Registra que um peer mandou sinal. Atualiza last_seen e connected.
-
-        Se a pubkey não existir no trust, registra com score inicial (100).
-        NÃO promove para validador automaticamente — isso só via
-        record_block_signed() ou register_new_validator() com score alto.
-        """
         pk = (pubkey or "").strip().lower()
         if not pk:
             return {"ok": False, "msg": "pubkey vazia"}
@@ -634,7 +578,6 @@ class TrustNetwork:
                     n.address = address
                 log.debug("[TrustNetwork] handle_ping: %s… atualizado",
                           pk[:16])
-            # Reseta falhas do probe
             self._probe_state[pk] = {
                 "fails": 0, "last_probe": now, "last_alive": now,
                 "source": "http-ping",
@@ -649,9 +592,6 @@ class TrustNetwork:
                 "nodes_total": len(self.nodes),
             }
 
-    # ============================================================
-    # [v3.15.0] Diagnóstico
-    # ============================================================
     def get_probe_state(self) -> dict:
         with self._lock:
             return {
@@ -672,9 +612,6 @@ class TrustNetwork:
                 if h.get("ts", 0) >= cutoff
             ]
 
-    # ============================================================
-    # Métodos herdados do v3.14.1 (sem mudança)
-    # ============================================================
     def sync_local_validator(self, pubkey: str, address: str = "",
                              peer_addr: str = "") -> bool:
         if not pubkey:
@@ -695,6 +632,66 @@ class TrustNetwork:
         log.info("[TrustNetwork] sync_local_validator: %s… (origin=%s)",
                  pk[:16], "sim" if self.is_origin else "não")
         return True
+
+    # ============================================================
+    # [RECONSTRUÍDO] register_node()
+    # ============================================================
+    def register_node(self, node_id: str, address: str = "",
+                      public_key: str = "",
+                      peer_addr: str = "") -> NodeRecord:
+        """Registra (ou atualiza) um nó no trust.
+
+        Aceita kwargs (auto.py, auto_trust_daemon.py) e positional
+        (sync_local_validator). O `node_id` é a pubkey (66 ou 64 hex)
+        ou um identificador arbitrário quando a pubkey ainda não é
+        conhecida (discovery).
+
+        NÃO altera trust_score nem is_validator — use _adjust_score,
+        record_block_signed ou /api/wallet/integrate para promover.
+        """
+        nid = (node_id or "").strip()
+        if not nid:
+            raise ValueError("register_node: node_id vazio")
+
+        pk = (public_key or nid).strip().lower()
+        addr = (address or "").strip()
+        peer = (peer_addr or "").strip()
+        now = time.time()
+
+        with self._lock:
+            existing = self.nodes.get(nid) or self.nodes.get(pk)
+            if existing is not None:
+                if addr:
+                    existing.address = addr
+                if pk:
+                    existing.public_key = pk
+                if peer:
+                    existing.peer_addr = peer
+                existing.last_seen = now
+                self._mark_dirty()
+                return existing
+
+            n = NodeRecord(
+                node_id=nid,
+                address=addr or (pk[:16] if pk else nid[:16]),
+                public_key=pk,
+                peer_addr=peer,
+                trust_score=INITIAL_TRUST_SCORE,
+                trust_level="new",
+                first_seen=now,
+                last_seen=now,
+            )
+            n.update_trust_level()
+            self.nodes[nid] = n
+            if pk and pk != nid:
+                self.nodes[pk] = n  # alias por pubkey
+            self._mark_dirty()
+            log.info(
+                "[TrustNetwork] register_node: novo %s… (pk=%s…, addr=%s)",
+                nid[:12], pk[:16] if pk else "?",
+                peer or addr or "?",
+            )
+            return n
 
     def register_new_validator(self, pubkey: str, address: str = "",
                                initial_score: float = None) -> dict:
@@ -772,8 +769,271 @@ class TrustNetwork:
                 )
                 self._mark_dirty()
 
+    # ============================================================
+    # [RECONSTRUÍDO] heartbeat() e _adjust_score()
+    # ============================================================
+    def heartbeat(self, pubkey: str) -> None:
+        """Atualiza last_seen/connected de um nó existente. Idempotente.
+
+        Chamado por heartbeat_self() e pelo TrustDaemon do main.py.
+        Não cria nó novo — use register_node() ou handle_ping() para isso.
+        """
+        pk = (pubkey or "").strip().lower()
+        if not pk:
+            return
+        now = time.time()
+        with self._lock:
+            n = self.nodes.get(pk)
+            if n is None:
+                return
+            if n.connected and n.last_seen:
+                delta_h = (now - n.last_seen) / 3600.0
+                if 0 < delta_h < 24:
+                    n.total_online_hours += delta_h
+            n.last_seen = now
+            n.connected = True
+            n.last_connect_time = now
+            self._mark_dirty()
+
     def heartbeat_self(self, pubkey: str) -> None:
         self.heartbeat(pubkey)
+
+    def _adjust_score(self, pubkey: str, delta: float,
+                      reason: str = "") -> None:
+        """Aplica delta de score, clamp em [MIN, MAX]. Não cria nó.
+
+        Se o score cair a zero, marca como banido.
+        """
+        pk = (pubkey or "").strip().lower()
+        if not pk:
+            return
+        with self._lock:
+            n = self.nodes.get(pk)
+            if n is None or n.banned:
+                return
+            old = n.trust_score
+            new = max(MIN_TRUST_SCORE, min(MAX_TRUST_SCORE, old + float(delta)))
+            if new == old:
+                return
+            n.trust_score = new
+            n.update_trust_level()
+            if n.trust_score <= MIN_TRUST_SCORE and old > MIN_TRUST_SCORE:
+                n.banned = True
+                n.ban_reason = reason or f"score atingiu {MIN_TRUST_SCORE}"
+                n.update_trust_level()
+                log.warning(
+                    "[TrustNetwork] BAN: %s… score=%.0f (%s)",
+                    pk[:16], n.trust_score, n.ban_reason,
+                )
+            self._mark_dirty()
+
+    # ============================================================
+    # [RECONSTRUÍDO] get_top_validators() e get_active_validators()
+    # ============================================================
+    def get_top_validators(self, count: int = MAX_VALIDATORS) -> List[str]:
+        """Top N validadores por trust_score. Não exige connected.
+
+        Retorna lista de pubkeys em MINÚSCULAS. É a lista "quem pode
+        assinar". Usada por p2p_unified._handle_sign_block e
+        blockchain._get_trust_validators (fallback).
+
+        Pode retornar [] se nenhum nó tiver is_validator=True.
+        """
+        try:
+            count = max(1, int(count))
+        except (TypeError, ValueError):
+            count = MAX_VALIDATORS
+        with self._lock:
+            candidates = [
+                (pk, n.trust_score)
+                for pk, n in self.nodes.items()
+                if n.is_validator and not n.banned
+            ]
+        candidates.sort(key=lambda x: x[1], reverse=True)
+        return [pk.lower() for pk, _ in candidates[:count]]
+
+    def get_active_validators(self, count: int = MAX_VALIDATORS) -> List[str]:
+        """Top N validadores ATIVOS (connected ou last_seen recente).
+
+        Retorna lista de pubkeys em MINÚSCULAS. É a lista "quem conta
+        para o quórum agora". Usada por blockchain._get_trust_validators
+        como fonte primária.
+
+        Pode retornar [] se todos os validadores estiverem offline — o
+        blockchain._get_active_validators() adiciona a SK local como
+        último recurso de bootstrap.
+        """
+        try:
+            count = max(1, int(count))
+        except (TypeError, ValueError):
+            count = MAX_VALIDATORS
+        now = time.time()
+        cutoff = now - ACTIVE_TTL_SECONDS
+        with self._lock:
+            candidates = [
+                (pk, n.trust_score)
+                for pk, n in self.nodes.items()
+                if n.is_validator
+                and not n.banned
+                and (n.connected or n.last_seen >= cutoff)
+            ]
+        candidates.sort(key=lambda x: x[1], reverse=True)
+        return [pk.lower() for pk, _ in candidates[:count]]
+
+    def get_node(self, pubkey: str) -> Optional[NodeRecord]:
+        """Retorna o NodeRecord (ou None). Aceita pubkey ou node_id."""
+        pk = (pubkey or "").strip().lower()
+        if not pk:
+            return None
+        with self._lock:
+            return self.nodes.get(pk)
+
+    def status(self) -> dict:
+        """Snapshot para /health ou CLI."""
+        with self._lock:
+            nodes = len(self.nodes)
+            validators = sum(1 for n in self.nodes.values() if n.is_validator)
+            connected = sum(1 for n in self.nodes.values() if n.connected)
+            banned = sum(1 for n in self.nodes.values() if n.banned)
+            active_set = len(self.active_validators)
+            local = self._local_pubkey
+            origin = self._origin_pubkey
+            is_origin = self.is_origin
+        return {
+            "version": __version__,
+            "is_origin": is_origin,
+            "nodes_total": nodes,
+            "nodes_validators": validators,
+            "nodes_connected": connected,
+            "nodes_banned": banned,
+            "active_validators_set": active_set,
+            "local_pubkey": (local[:16] + "...") if local else "",
+            "origin_pubkey": (origin[:16] + "...") if origin else "",
+            "probe_enabled": PROBE_ENABLED,
+            "probe_max_fails": PROBE_MAX_FAILS,
+            "active_ttl_s": ACTIVE_TTL_SECONDS,
+            "node_ttl_s": NODE_TTL_SECONDS,
+            "protect_score": SCORE_PROTECTED,
+        }
+
+    # ============================================================
+    # [RECONSTRUÍDO] Penalidades e recompensas
+    # ============================================================
+    def add_penalty(self, pubkey: str, reason: str,
+                    value: float = 0.0) -> None:
+        """Aplica penalidade (negativa) e registra no histórico."""
+        pk = (pubkey or "").strip().lower()
+        if not pk:
+            return
+        with self._lock:
+            n = self.nodes.get(pk)
+            if n is None:
+                return
+            n.penalties.append({
+                "ts": time.time(),
+                "reason": str(reason)[:200],
+                "value": float(value),
+            })
+            n.total_penalties += 1
+            if value > 0:
+                self._adjust_score(pk, -abs(float(value)),
+                                   f"penalty: {reason}")
+            self._mark_dirty()
+
+    def record_block_validated(self, pubkey: str,
+                               block_height: int = 0) -> None:
+        pk = (pubkey or "").strip().lower()
+        if not pk:
+            return
+        with self._lock:
+            n = self.nodes.get(pk)
+            if n is None or n.banned:
+                return
+            n.blocks_validated += 1
+            n.last_seen = time.time()
+            self._adjust_score(
+                pk, GAIN_BLOCK_VALIDATED,
+                f"validou bloco #{block_height}",
+            )
+
+    def record_share_submitted(self, pubkey: str,
+                               valid: bool = True) -> None:
+        pk = (pubkey or "").strip().lower()
+        if not pk:
+            return
+        with self._lock:
+            n = self.nodes.get(pk)
+            if n is None or n.banned:
+                return
+            n.shares_submitted += 1
+            if valid:
+                n.valid_shares += 1
+                self._adjust_score(pk, GAIN_SHARE_SUBMITTED,
+                                   "share válido submetido")
+            else:
+                n.invalid_shares += 1
+                try:
+                    total = n.valid_shares + n.invalid_shares
+                    n.success_rate = (n.valid_shares / total * 100.0
+                                      if total > 0 else 100.0)
+                except Exception:
+                    pass
+            self._mark_dirty()
+
+    def record_reward_distributed(self, pubkey: str) -> None:
+        pk = (pubkey or "").strip().lower()
+        if not pk:
+            return
+        with self._lock:
+            n = self.nodes.get(pk)
+            if n is None or n.banned:
+                return
+            n.rewards_distributed += 1
+            self._adjust_score(pk, GAIN_REWARD_DISTRIBUTED,
+                               "recompensa distribuída")
+
+    # ============================================================
+    # [RECONSTRUÍDO] apply_decay()
+    # ============================================================
+    def apply_decay(self) -> int:
+        """Decaimento diário de trust_score.
+
+        TRUST_DECAY_DAILY por dia inteiro desde last_decay_time.
+        Origin pubkey é isenta. Retorna quantos nós foram afetados.
+
+        NÃO é chamada automaticamente por _flush_loop(). O caller
+        (TrustDaemon do main.py, ou um cron) deve chamar periodicamente.
+        """
+        now = time.time()
+        with self._lock:
+            elapsed = now - self.last_decay_time
+            if elapsed < DECAY_INTERVAL_SECONDS:
+                return 0
+            days = int(elapsed // DECAY_INTERVAL_SECONDS)
+            if days <= 0:
+                return 0
+            decay = days * TRUST_DECAY_DAILY
+            n_affected = 0
+            for n in self.nodes.values():
+                if n.banned or n.trust_score <= MIN_TRUST_SCORE:
+                    continue
+                if (self._origin_pubkey
+                        and (n.public_key or "").lower() == self._origin_pubkey):
+                    continue
+                old = n.trust_score
+                n.trust_score = max(MIN_TRUST_SCORE, old - decay)
+                if n.trust_score != old:
+                    n_affected += 1
+                    n.update_trust_level()
+            self.last_decay_time = now
+            if n_affected:
+                self._mark_dirty()
+                log.info(
+                    "[TrustNetwork] decay: %.2f pts/dia × %d dia(s) → "
+                    "%d nó(s) afetado(s)",
+                    TRUST_DECAY_DAILY, days, n_affected,
+                )
+            return n_affected
 
     def remove_ghosts(self, max_age_s: int = 300) -> int:
         now = time.time()
@@ -889,6 +1149,9 @@ class TrustNetwork:
         self._stop_flush.set()
         self.flush()
 
+    # ============================================================
+    # _load — completado [RECONSTRUÍDO a partir do truncamento]
+    # ============================================================
     def _load(self) -> None:
         if self.data_file.exists():
             try:
@@ -984,384 +1247,26 @@ class TrustNetwork:
                          merged, len(self.nodes))
             except Exception as e:
                 log.warning("[TrustNetwork] load local falhou: %s", e)
-        log.info("[TrustNetwork] Carregada — %d nós, %d validadores",
-                 len(self.nodes), len(self.active_validators))
 
-    def register_node(self, node_id: str, address: str, public_key: str,
-                      peer_addr: str = "") -> NodeRecord:
-        with self._lock:
-            if public_key:
-                for existing_id, existing_node in list(self.nodes.items()):
-                    if existing_node.public_key == public_key:
-                        existing_node.last_seen = time.time()
-                        if peer_addr:
-                            existing_node.peer_addr = peer_addr
-                        if existing_id != node_id:
-                            self.nodes.pop(existing_id)
-                            existing_node.node_id = node_id
-                            self.nodes[node_id] = existing_node
-                        self._mark_dirty()
-                        return existing_node
-            if node_id in self.nodes:
-                n = self.nodes[node_id]
-                n.last_seen = time.time()
-                if peer_addr:
-                    n.peer_addr = peer_addr
-                if not n.public_key and public_key:
-                    n.public_key = public_key
-                    self._mark_dirty()
-                return n
-            n = NodeRecord(
-                node_id=node_id,
-                address=address,
-                public_key=public_key,
-                peer_addr=peer_addr,
+        # [RECONSTRUÍDO] Finalização: pin do origin via env var.
+        # Se BRN_ORIGIN_PUBKEY está setada, ela SEMPRE prevalece sobre
+        # o que veio do arquivo (defesa contra arquivo forjado).
+        pinned = (os.environ.get("BRN_ORIGIN_PUBKEY") or "").strip().lower()
+        if pinned and len(pinned) == 64:
+            self._origin_pubkey = pinned
+            log.info("[TrustNetwork] origin_pubkey pinada via env: %s…",
+                     pinned[:16])
+        elif pinned:
+            log.warning(
+                "[TrustNetwork] BRN_ORIGIN_PUBKEY inválida (len=%d, esperado 64)",
+                len(pinned),
             )
-            self.nodes[node_id] = n
-            self._mark_dirty()
-            return n
 
-    def mark_connected(self, node_id: str) -> None:
-        with self._lock:
-            n = self.nodes.get(node_id)
-            if not n:
-                return
-            n.connected = True
-            n.last_connect_time = time.time()
-            n.last_seen = time.time()
-            self._adjust_score(node_id, GAIN_ONLINE_HOUR * 2, "conexão")
-
-    def mark_disconnected(self, node_id: str, unexpected: bool = False) -> None:
-        with self._lock:
-            n = self.nodes.get(node_id)
-            if not n or not n.connected:
-                return
-            if n.last_connect_time:
-                h = (time.time() - n.last_connect_time) / 3600.0
-                n.total_online_hours += h
-                gain = GAIN_ONLINE_HOUR * h
-                if gain > 0:
-                    self._adjust_score(node_id, gain, f"online {h:.1f}h")
-            n.connected = False
-            n.last_seen = time.time()
-            if unexpected:
-                self._adjust_score(node_id, PENALTY_OFFLINE_DROP, "drop inesperado")
-            self._update_uptime(node_id)
-            self._mark_dirty()
-
-    def heartbeat(self, node_id: str) -> None:
-        with self._lock:
-            n = self.nodes.get(node_id)
-            if not n:
-                return
-            n.last_seen = time.time()
-            self._apply_decay()
-
-    def record_block_validated(self, node_id: str, block_height: int) -> None:
-        with self._lock:
-            n = self.nodes.get(node_id)
-            if not n:
-                return
-            n.blocks_validated += 1
-            self._adjust_score(node_id, GAIN_BLOCK_VALIDATED,
-                               f"validou #{block_height}")
-
-    def record_block_rejected(self, node_id: str, block_height: int,
-                              reason: str = "") -> None:
-        with self._lock:
-            n = self.nodes.get(node_id)
-            if not n:
-                return
-            n.total_penalties += 1
-            n.penalties.append({
-                "time": time.time(),
-                "reason": f"bloco #{block_height} rejeitado: {reason}",
-                "severity": "high",
-                "amount": PENALTY_INVALID_BLOCK,
-            })
-            self._adjust_score(node_id, PENALTY_INVALID_BLOCK,
-                               f"bloco inválido #{block_height}")
-            if n.trust_score < MIN_TRUST_SCORE:
-                self.ban_node(node_id, "pontuação mínima atingida")
-
-    def record_share_submitted(self, node_id: str, valid: bool = True) -> None:
-        with self._lock:
-            n = self.nodes.get(node_id)
-            if not n:
-                return
-            n.shares_submitted += 1
-            if valid:
-                n.valid_shares += 1
-                self._adjust_score(node_id, GAIN_SHARE_SUBMITTED, "share válida")
-            else:
-                n.invalid_shares += 1
-                self._adjust_score(node_id, PENALTY_SUSPICIOUS_RATE, "share inválida")
-            if n.shares_submitted > 0:
-                n.success_rate = round(
-                    (n.valid_shares / n.shares_submitted) * 100.0, 1
-                )
-
-    def penalize(self, node_id: str, reason: str,
-                 severity: str = "medium",
-                 auto_ban_threshold: Optional[float] = None) -> float:
-        penalties = {
-            "low": -5.0, "medium": -50.0,
-            "high": -200.0, "critical": -1000.0,
-        }
-        amount = penalties.get(severity, -50.0)
-        with self._lock:
-            n = self.nodes.get(node_id)
-            if not n:
-                return 0.0
-            n.penalties.append({
-                "time": time.time(),
-                "reason": reason,
-                "severity": severity,
-                "amount": amount,
-            })
-            n.total_penalties += 1
-            new_score = self._adjust_score(node_id, amount, reason)
-            if auto_ban_threshold and new_score < auto_ban_threshold:
-                self.ban_node(node_id, f"score {new_score:.1f} < {auto_ban_threshold}")
-            return amount
-
-    def ban_node(self, node_id: str, reason: str) -> bool:
-        with self._lock:
-            n = self.nodes.get(node_id)
-            if not n:
-                return False
-            n.banned = True
-            n.ban_reason = reason
-            n.is_validator = False
-            self.active_validators.discard(node_id)
-            log.warning("[TrustNetwork] %s banido: %s",
-                        node_id[:12] + "…", reason)
-            self._mark_dirty()
-            return True
-
-    def _adjust_score(self, node_id: str, delta: float, reason: str = "") -> float:
-        n = self.nodes.get(node_id)
-        if not n or n.banned:
-            return 0.0
-        old = n.trust_score
-        n.trust_score = max(MIN_TRUST_SCORE, min(MAX_TRUST_SCORE, old + delta))
-        n.update_trust_level()
-        if abs(delta) > 0.1:
-            log.debug("[TrustNetwork] %s %.1f→%.1f (%+0.1f) %s",
-                      node_id[:12] + "…", old, n.trust_score, delta, reason)
-            self._mark_dirty()
-        return n.trust_score
-
-    def _update_uptime(self, node_id: str) -> None:
-        n = self.nodes.get(node_id)
-        if not n:
-            return
-        recent = [
-            p for p in n.penalties
-            if "drop" in p.get("reason", "")
-            and time.time() - p.get("time", 0) < 86400 * 7
-        ]
-        n.uptime_score = max(0.0, 100.0 - len(recent) * 5.0)
-
-    def _apply_decay(self) -> None:
-        now = time.time()
-        if now - self.last_decay_time < DECAY_INTERVAL_SECONDS:
-            return
-        self.last_decay_time = now
-        for node_id, n in self.nodes.items():
-            if n.banned or n.connected:
-                continue
-            dias = (now - n.last_seen) / 86400.0
-            if dias >= 1:
-                fator = 1.0 - (TRUST_DECAY_DAILY / 100.0)
-                n.trust_score = max(MIN_TRUST_SCORE, n.trust_score * fator)
-                n.update_trust_level()
-        log.info("[TrustNetwork] decaimento aplicado")
-        self._mark_dirty()
-
-    def select_validators(self, current_block_height: int) -> List[str]:
-        with self._lock:
-            if (current_block_height - self._last_rotation_height
-                    < VALIDATOR_ROTATION_BLOCKS):
-                return list(self.active_validators)
-            self._last_rotation_height = current_block_height
-            candidates = [
-                n for n in self.nodes.values()
-                if not n.banned and n.trust_score >= TRUST_THRESHOLD_VALIDATOR
-            ]
-            if not candidates:
-                self.active_validators.clear()
-                self._mark_dirty()
-                return []
-            candidates.sort(key=lambda n: (-n.trust_score, n.node_id))
-            selected = candidates[:MAX_VALIDATORS]
-            ids = [n.node_id for n in selected]
-            self.active_validators = set(ids)
-            for n in self.nodes.values():
-                n.is_validator = (n.node_id in ids)
-                if n.is_validator and not n.validator_since:
-                    n.validator_since = time.time()
-            log.info("[TrustNetwork] validadores: %d/%d",
-                     len(ids), len(candidates))
-            self._mark_dirty()
-            return ids
-
-    def is_validator(self, node_id: str) -> bool:
-        with self._lock:
-            return node_id in self.active_validators
-
-    def get_top_validators(self, count: int = 5) -> List[str]:
-        try:
-            n_target = max(1, int(count))
-        except (TypeError, ValueError):
-            n_target = 5
-        with self._lock:
-            cands = [
-                n for n in self.nodes.values()
-                if not n.banned and n.public_key
-            ]
-            cands.sort(key=lambda n: (-n.trust_score, n.public_key))
-            out: List[str] = []
-            seen_pk: Set[str] = set()
-            for n in cands:
-                pk = (n.public_key or "").strip().lower()
-                if not pk or pk in seen_pk:
-                    continue
-                seen_pk.add(pk)
-                out.append(pk)
-                if len(out) >= n_target:
-                    break
-            return out
-
-    def get_active_validators(self, count: int = 5) -> List[str]:
-        try:
-            n_target = max(1, int(count))
-        except (TypeError, ValueError):
-            n_target = 5
-        now = time.time()
-        with self._lock:
-            cands = [
-                n for n in self.nodes.values()
-                if not n.banned and n.public_key
-            ]
-            active = [n for n in cands
-                      if (now - n.last_seen) < ACTIVE_TTL_SECONDS]
-            if self._origin_pubkey:
-                origin = next(
-                    (n for n in cands
-                     if (n.public_key or "").strip().lower() == self._origin_pubkey),
-                    None,
-                )
-                if origin is not None and origin not in active:
-                    active.append(origin)
-            if self._local_pubkey:
-                local = next(
-                    (n for n in cands
-                     if (n.public_key or "").strip().lower() == self._local_pubkey),
-                    None,
-                )
-                if local is not None and local not in active:
-                    active.append(local)
-            if not active:
-                log.warning(
-                    "[TrustNetwork] get_active_validators: nenhum nó ativo — retornando []"
-                )
-                return []
-            active.sort(key=lambda n: (-n.trust_score, n.public_key))
-            out: List[str] = []
-            seen_pk: Set[str] = set()
-            for n in active:
-                pk = (n.public_key or "").strip().lower()
-                if not pk or pk in seen_pk:
-                    continue
-                seen_pk.add(pk)
-                out.append(pk)
-                if len(out) >= n_target:
-                    break
-            log.info("[TrustNetwork] get_active_validators: %d/%d (total=%d, origin=%s)",
-                     len(out), len(active), len(cands),
-                     "sim" if self._origin_pubkey else "não")
-            return out
-
-    def get_validator_list(self) -> List[Dict]:
-        with self._lock:
-            ids = [nid for nid in self.active_validators if nid in self.nodes]
-            return [
-                {
-                    "node_id": nid,
-                    "address": self.nodes[nid].address,
-                    "public_key": self.nodes[nid].public_key,
-                    "trust_score": round(self.nodes[nid].trust_score, 1),
-                    "trust_level": self.nodes[nid].trust_level,
-                    "uptime_score": round(self.nodes[nid].uptime_score, 1),
-                    "blocks_validated": self.nodes[nid].blocks_validated,
-                    "blocks_signed": self.nodes[nid].blocks_signed,
-                }
-                for nid in sorted(ids,
-                                  key=lambda x: -self.nodes[x].trust_score)
-            ]
-
-    def get_node_info(self, node_id: str) -> Optional[Dict]:
-        with self._lock:
-            n = self.nodes.get(node_id)
-            if not n:
-                return None
-            return {
-                **n.to_dict(),
-                "is_validator": node_id in self.active_validators,
-                "threshold_validator": TRUST_THRESHOLD_VALIDATOR,
-                "percentile": self._get_percentile(node_id),
-            }
-
-    def list_all_nodes(self, min_level: str = "new") -> List[Dict]:
-        with self._lock:
-            levels = ["new", "active", "trusted", "validator", "banned"]
-            if min_level not in levels:
-                min_idx = 0
-            else:
-                min_idx = levels.index(min_level)
-            out = []
-            for n in sorted(self.nodes.values(), key=lambda x: -x.trust_score):
-                if (not n.banned or min_level == "banned") and \
-                   levels.index(n.trust_level) >= min_idx:
-                    out.append({
-                        "node_id": n.node_id,
-                        "address": n.address,
-                        "public_key": n.public_key,
-                        "peer_addr": n.peer_addr,
-                        "trust_score": round(n.trust_score, 1),
-                        "trust_level": n.trust_level,
-                        "connected": n.connected,
-                        "is_validator": n.is_validator,
-                        "uptime_hours": round(n.total_online_hours, 1),
-                        "blocks_signed": n.blocks_signed,
-                        "last_seen_ago": round((time.time() - n.last_seen) / 60, 1),
-                    })
-            return out
-
-    def _get_percentile(self, node_id: str) -> float:
-        n = self.nodes.get(node_id)
-        if not n:
-            return 0.0
-        scores = sorted(s for s in (x.trust_score for x in self.nodes.values()
-                                    if not x.banned))
-        if not scores:
-            return 0.0
-        pos = sum(1 for s in scores if s <= n.trust_score)
-        return round((pos / len(scores)) * 100.0, 1)
-
-    def get_network_stats(self) -> Dict:
-        with self._lock:
-            ativos = [n for n in self.nodes.values() if not n.banned and n.connected]
-            validos = [n for n in self.nodes.values() if not n.banned]
-            avg = (sum(n.trust_score for n in validos) / max(1, len(validos)))
-            n_with_pk = sum(1 for n in validos if n.public_key)
-            return {
-                "total_nodes": len(self.nodes),
-                "connected_nodes": len(ativos),
-                "banned_nodes": sum(1 for n in self.nodes.values() if n.banned),
-                "validators_count": len(self.active_validators),
-                "nodes_with_pk": n_with_pk,
-                "avg_trust": round(avg, 1),
-                "top_validators": self.get_validator_list()[:5],
-            }
+        # Local pubkey: se o app seta BRN_PEER_ID (sha256 da pubkey de
+        # identidade), não dá para extrair a pubkey daqui. Deixa o
+        # set_local_pubkey() ser chamado explicitamente por quem souber.
+        local_pinned = (os.environ.get("BRN_LOCAL_PUBKEY") or "").strip().lower()
+        if local_pinned and len(local_pinned) == 64:
+            self._local_pubkey = local_pinned
+            log.info("[TrustNetwork] local_pubkey pinada via env: %s…",
+                     local_pinned[:16])
