@@ -1,10 +1,10 @@
 @echo off
 setlocal EnableDelayedExpansion
 cd /d "%~dp0"
-title BRN Wallet Node v5 (FIX Tee)
+title BRN Wallet Node v5.1 (FIX Mineração)
 
 echo ============================================================
-echo   INICIANDO BRN NODE - CLIENTE (v5)
+echo   INICIANDO BRN NODE - CLIENTE (v5.1)
 echo ============================================================
 echo.
 
@@ -54,6 +54,12 @@ set "BRN_AUTO_WIRE=1"
 
 REM --- Multi-sig ---
 set "BRN_STRICT_MULTISIG=0"
+
+REM --- [FIX] DESTRAVAR MINERAÇÃO (Gates) ---
+REM BRN_FAST_SYNC_UNTIL=0 remove a trava que bloqueia a mineração no bloco 4084.
+REM BRN_WALLET_SK_OVERWRITE=1 permite que a nova carteira assuma a assinatura (SK-Guard).
+set "BRN_FAST_SYNC_UNTIL=0"
+set "BRN_WALLET_SK_OVERWRITE=1"
 
 REM --- Fast-sync ---
 set "BRN_ASSUME_VALID_UNTIL=0"
@@ -152,7 +158,7 @@ echo [4/9] PRE-FLIGHT: arquivos, carteira, SK...
 echo.
 
 echo   --- Arquivos criticos ---
-for %%F in (blockchain.py main.py server.py db.py wallet.py crypto.py auto_wire.py secure_store.py) do (
+for %%F in (blockchain.py main.py server.py db.py wallet.py crypto.py auto_wire.py secure_store.py trust_network.py) do (
     if exist "%%F" (
         echo   [ok] %%F
     ) else (
@@ -166,6 +172,16 @@ echo   --- Versao do blockchain.py ---
 python -c "import blockchain; print('  blockchain.py v' + getattr(blockchain, '__version__', '?'))" 2>nul
 if errorlevel 1 (
     echo   [X] Nao consegui importar blockchain.py
+    pause
+    exit /b 1
+)
+echo.
+
+echo   --- Testando import do trust_network.py ---
+python -c "import trust_network; print('  [ok] trust_network.py carregado (v' + getattr(trust_network, '__version__', '?') + ')')" 2>nul
+if errorlevel 1 (
+    echo   [X] ERRO FATAL NO trust_network.py! O erro do 'global' ainda esta la.
+    echo       Baixe o arquivo trust_network.py v3.15.2 corrigido.
     pause
     exit /b 1
 )
@@ -264,8 +280,6 @@ echo.
 
 REM ============================================================
 REM  [8/9] LOG TAIL (segundo terminal)
-REM  [CORRIGIDO] Sem cmd /k aninhado, sem label :wait, sem \" quebrados.
-REM  PowerShell aguarda o arquivo existir e depois faz tail -f nativo.
 REM ============================================================
 echo [8/9] Abrindo terminal de log em tempo real...
 start "BRN-Log-Tail" powershell -NoProfile -Command "while(-not (Test-Path '%LOG_FILE%')){Start-Sleep -Milliseconds 500}; Get-Content -Path '%LOG_FILE%' -Wait -Tail 50"
@@ -273,11 +287,7 @@ echo [ok] terminal de log aberto (outra janela)
 echo.
 
 REM ============================================================
-REM  [9/9] INICIA NO COM REDIRECIONAMENTO CMD (sem PowerShell Tee)
-REM  [CORRIGIDO] Sem `cmd /c "..."` — o redirecionamento e feito
-REM  diretamente pelo proprio .bat. O escape \" nao existe em cmd:
-REM  ele fecha a string e o resto vira argumentos soltos
-REM  (era o bug "A sintaxe do nome do arquivo...").
+REM  [9/9] INICIA NO COM REDIRECIONAMENTO CMD
 REM ============================================================
 echo [9/9] Iniciando no (Ctrl+C para parar)...
 echo ============================================================
@@ -294,9 +304,6 @@ if not errorlevel 1 set "MAIN_ARGS=--skip-verify"
 echo [bat] python main.py %MAIN_ARGS%
 echo.
 
-REM [CORRIGIDO] Redirecionamento nativo do cmd.exe (sem cmd /c,
-REM sem \" — aspas normais em volta do path ja protegem espacos).
-REM Captura o ERRORLEVEL imediatamente apos o python sair.
 python main.py %MAIN_ARGS% > "%LOG_FILE%" 2>&1
 set "RC=%ERRORLEVEL%"
 
