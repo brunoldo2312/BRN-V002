@@ -1,28 +1,11 @@
-"""app_wallet_v3.py — WalletApi (pywebview) + CLI (v2.0.1)
+"""app_wallet_v3.py — WalletApi (pywebview) + CLI (v2.1.1)
 ================================================================
-v2.0.1 (2026-11-29) — VERIFICAÇÃO REAL DE INSTALAÇÃO DA SK:
-  [FIX CRÍTICO] _install_sk_on_chain() agora checa chain._local_validator_sk
-        após set_local_validator_sk(). blockchain.py::set_local_validator_sk
-        NÃO levanta exceção quando wallet.py falha ou hex é degenerado —
-        ele só loga e zera _local_validator_sk. Sem a verificação, o
-        WalletApi retornava sk_installed=True falso positivo, o
-        main._auto_unlock_gui() marcava "carteira aberta com SK" e o
-        _auto_mine_loop travava no Gate 1 (waiting_sk) sem diagnóstico.
-        Sintoma: PoolClient falhava em loop, log mostrava "SK não instalada"
-        mas o unlock dizia OK.
-v2.0.0 (2026-11-29) — STORAGE UNIFICADO COM SERVER.PY:
-  [FIX CRÍTICO] save/load delegam para secure_store (current_wallet.json).
-        Antes, o pywebview.js_api gravava num storage próprio e o
-        navegador em current_wallet.json — carteira salva num modo
-        não aparecia no outro. Sintoma: "no nativo não salva nem abre".
-  [FIX] unlock_wallet() retorna 'sk_installed' real, mais 'warnings' e
-        'errors' — o main._auto_unlock_gui() agora consegue diagnosticar
-        (sk não instalada, address≠derivado, etc.) sem adivinhar.
-  [NEW] _discover_chain(): se main.py não injetar via set_chain(),
-        descobre via `import server; server._chain`.
-  [NEW] CLI `--verify-sk` (o main.py sugere rodar esse comando nas
-        mensagens de diagnóstico do HTTP-SYNC).
-  [NEW] lock_wallet(), generate_wallet(), get_balance(), get_peer_id().
+v2.1.1 (2026-12-10) — RESTAURAÇÃO DOS MÉTODOS DE EXPLORADOR:
+  [FIX] Reintegrados os métodos get_network_status() e get_recent_blocks()
+        que estavam na v2.1.0, mas sumiram na v2.0.1.
+  [KEEP] v2.0.1: _install_sk_on_chain() verifica o _local_validator_sk
+        para evitar falso positivo do sk_installed=True.
+  [KEEP] v2.0.0: storage unificado com server.py via secure_store.
 ================================================================
 """
 from __future__ import annotations
@@ -41,7 +24,6 @@ log = logging.getLogger("app_wallet_v3")
 BASE_DIR = Path(__file__).resolve().parent
 
 # Chain global — pode ser injetada por main.py:set_chain(chain)
-# ou descoberta via `import server; server._chain`
 _chain = None
 
 # Carteira ativa em memória (após unlock bem-sucedido)
@@ -63,7 +45,7 @@ def _discover_chain():
     if _chain is not None:
         return _chain
     try:
-        import server as srv  # importado por _start_web_server() antes
+        import server as srv
         c = getattr(srv, "_chain", None)
         if c is not None:
             _chain = c
@@ -74,14 +56,7 @@ def _discover_chain():
 
 
 def _install_sk_on_chain(sk_hex: str) -> tuple:
-    """Instala a SK no chain. Retorna (ok, err_msg).
-
-    [v2.0.1] Verifica _local_validator_sk após set_local_validator_sk().
-    blockchain.py::set_local_validator_sk engole exceções internas
-    (ImportError de wallet.py, hex inválido) e deixa _local_validator_sk
-    = None SEM levantar — sem essa verificação, o chamador recebia
-    True, "" e o main.py acreditava que a carteira estava pronta.
-    """
+    """Instala a SK no chain. Retorna (ok, err_msg)."""
     chain = _discover_chain()
     if chain is None:
         return False, "chain não injetada (rode via main.py)"
@@ -118,9 +93,7 @@ def _derive_pubkey_and_address(sk_hex: str) -> tuple:
 # ============================================================
 class WalletApi:
     """API JS exposta via pywebview.js_api.
-
-    TODOS os métodos que tocam em disco delegam para secure_store,
-    garantindo o MESMO current_wallet.json do server.py (HTTP).
+    TODOS os métodos que tocam em disco delegam para secure_store.
     """
 
     def __init__(self, chain=None):
@@ -286,16 +259,7 @@ class WalletApi:
         }
 
     def unlock_wallet(self, password: str) -> dict:
-        """Desbloqueia carteira de current_wallet.json via secure_store.
-
-        Chamado por main._auto_unlock_gui():
-          r = api.unlock_wallet(pw)
-          if r.get("ok"):
-              addr = r.get("address", "")
-              if r.get("sk_installed"): ...
-              for w in (r.get("warnings") or []): ...
-              for e in (r.get("errors") or []): ...
-        """
+        """Desbloqueia carteira de current_wallet.json via secure_store."""
         warnings: list = []
         errors: list = []
 
@@ -389,6 +353,66 @@ class WalletApi:
                 return {"success": False, "error": str(e)}
         return {"success": False, "error": "sem chain e sem HTTP"}
 
+    # ============================================================
+    # ABA EXPLORAR — Métodos restaurados da v2.1.0
+    # ============================================================
+    def get_network_status(self) -> dict:
+        """Retorna altura, work, dificuldade e status da rede."""
+        port = os.environ.get("BRN_WEB_PORT") or os.environ.get("PORT") or "5000"
+        try:
+            url = f"http://127.0.0.1:{port}/api/chain-info"
+            with urllib.request.urlopen(url, timeout=5) as r:
+                return json.loads(r.read())
+        except Exception as e:
+            log.debug("[WalletApi] get_network_status HTTP falhou: %s", e)
+
+        chain = _discover_chain()
+        if chain is not None:
+            try:
+                return {
+                    "height": chain.db.height(),
+                    "tip_hash": chain.db.tip_hash(),
+                    "cumulative_work": getattr(chain, "cumulative_work", lambda: "N/A")(),
+                    "difficulty": getattr(chain.db, "get_difficulty", lambda h: "N/A")(chain.db.height()),
+                    "decentralized": getattr(chain, "rede_descentralizada", False),
+                }
+            except Exception as e:
+                return {"error": str(e)}
+        return {"error": "sem conexão com a rede"}
+
+    def get_recent_blocks(self, limite: int = 10) -> dict:
+        """Retorna os últimos N blocos da cadeia."""
+        port = os.environ.get("BRN_WEB_PORT") or os.environ.get("PORT") or "5000"
+        try:
+            url = f"http://127.0.0.1:{port}/api/recent-blocks?limit={limite}"
+            with urllib.request.urlopen(url, timeout=5) as r:
+                return {"success": True, "blocks": json.loads(r.read())}
+        except Exception as e:
+            log.debug("[WalletApi] get_recent_blocks HTTP falhou: %s", e)
+
+        chain = _discover_chain()
+        if chain is not None:
+            try:
+                h = chain.db.height()
+                blocos = []
+                inicio = max(0, h - limite + 1) if h >= limite else 0
+                for i in range(inicio, h + 1):
+                    b = chain.db.get_block(i)
+                    if b:
+                        blocos.append({
+                            "height": b.get("height"),
+                            "hash": b.get("hash"),
+                            "timestamp": b.get("timestamp"),
+                            "difficulty": b.get("difficulty"),
+                            "txs": len(b.get("transactions", [])),
+                            "validators_sig": b.get("validators_sig", [])
+                        })
+                blocos.reverse()
+                return {"success": True, "blocks": blocos}
+            except Exception as e:
+                return {"success": False, "error": str(e)}
+        return {"success": False, "error": "sem chain e sem HTTP"}
+
     # ---------------- utilitários ----------------
     def get_peer_id(self) -> str:
         return os.environ.get("BRN_PEER_ID", "")
@@ -396,7 +420,7 @@ class WalletApi:
     def get_version(self) -> dict:
         return {
             "app": "app_wallet_v3",
-            "version": "2.0.1",
+            "version": "2.1.1",
             "storage": "current_wallet.json (secure_store)",
             "chain_injected": _discover_chain() is not None,
         }
@@ -406,11 +430,7 @@ class WalletApi:
 # CLI: --verify-sk
 # ============================================================
 def _cli_verify_sk() -> int:
-    """Diagnóstico da SK em current_wallet.json e .validator_sk.
-
-    Sugerido nas mensagens de erro do main.py:
-        python3 app_wallet_v3.py --verify-sk
-    """
+    """Diagnóstico da SK em current_wallet.json e .validator_sk."""
     print("=" * 64)
     print(" BRN — verificação de SK")
     print("=" * 64)
