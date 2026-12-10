@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ============================================================
-#  iniciar_cliente.sh — BRN Node Linux/Ubuntu (v5)
+#  iniciar_cliente.sh — BRN Node Linux/Ubuntu (v5.1 - FIX)
 #  Equivalente ao iniciar_cliente.bat do Windows
 # ============================================================
 set -euo pipefail
@@ -8,7 +8,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 echo "============================================================"
-echo "  INICIANDO BRN NODE - CLIENTE (v5 - Linux)"
+echo "  INICIANDO BRN NODE - CLIENTE (v5.1 - Linux)"
 echo "============================================================"
 echo
 
@@ -25,7 +25,8 @@ export BRN_MIN_DIFFICULTY=3
 export BRN_MAX_DIFFICULTY=6
 export BRN_DIFF_INTERVAL=6
 export BRN_P2P_PORT=6001
-export BRN_SEU_ENDERECO="100.111.253.8:6001"
+# [FIX] O endereco do proprio no (ajuste para o IP Tailscale desta maquina Ubuntu se necessario)
+export BRN_SEU_ENDERECO="100.111.253.8:6001" 
 export BRN_SKIP_TAILSCALE=0
 export BRN_UVICORN_WORKERS=1
 export ANYIO_THREAD_LIMIT=200
@@ -37,9 +38,9 @@ export BRN_CHECKPOINT_INTERVAL=100
 export BRN_ORIGIN_PUBKEY="03c0f4604d5264b5eda409eac8212267bd76ff46973bb14e01a16c290f437e0e6e"
 export BRN_TCP_TIMEOUT=30.0
 
-# --- Bootstrap: Windows (seu IP Tailscale) ---
-export BRN_BOOTSTRAP_PEERS="100.84.11.48:6001,100.70.107.15:6001"
-export BRN_POOL_URL="http://100.84.11.48:5000"
+# --- [FIX] Bootstrap apontando para o Origin (100.111.253.8) ---
+export BRN_BOOTSTRAP_PEERS="100.111.253.8:6001,100.84.11.48:6001,100.70.107.15:6001"
+export BRN_POOL_URL="http://100.111.253.8:5000"
 
 # --- Este no e CLIENTE ---
 export BRN_IS_ORIGIN=0
@@ -58,6 +59,11 @@ export BRN_AUTO_WIRE=1
 
 # --- Multi-sig ---
 export BRN_STRICT_MULTISIG=0
+
+# --- [FIX] DESTRAVAR MINERAÇÃO (Gates) ---
+# Desliga o bloqueio do fast-sync e permite assumir a nova carteira
+export BRN_FAST_SYNC_UNTIL=0
+export BRN_WALLET_SK_OVERWRITE=1
 
 # --- Fast-sync ---
 export BRN_ASSUME_VALID_UNTIL=0
@@ -146,7 +152,7 @@ echo "[4/9] PRE-FLIGHT: arquivos, carteira, SK..."
 echo
 
 echo "  --- Arquivos criticos ---"
-for F in blockchain.py main.py server.py db.py wallet.py crypto.py auto_wire.py secure_store.py; do
+for F in blockchain.py main.py server.py db.py wallet.py crypto.py auto_wire.py secure_store.py trust_network.py; do
     if [ -f "$F" ]; then
         echo "  [ok] $F"
     else
@@ -159,6 +165,15 @@ echo
 echo "  --- Versao do blockchain.py ---"
 $PY -c "import blockchain; print('  blockchain.py v' + getattr(blockchain, '__version__', '?'))" 2>/dev/null || {
     echo "  [X] Nao consegui importar blockchain.py"
+    exit 1
+}
+echo
+
+# [FIX] Verifica se o trust_network.py foi corrigido
+echo "  --- Testando import do trust_network.py ---"
+$PY -c "import trust_network; print('  [ok] trust_network.py carregado com sucesso (v' + getattr(trust_network, '__version__', '?') + ')')" 2>/dev/null || {
+    echo "  [X] ERRO FATAL NO trust_network.py (O erro do 'global' ainda esta la?)"
+    echo "  [X] Baixe o arquivo v3.15.2 corrigido antes de continuar."
     exit 1
 }
 echo
@@ -243,7 +258,7 @@ echo
 
 # --- Conectividade ---
 echo "  --- Conectividade dos peers ---"
-for PEER in 100.84.11.48:6001 100.70.107.15:6001; do
+for PEER in 100.111.253.8:6001 100.84.11.48:6001 100.70.107.15:6001; do
     IP="${PEER%:*}"
     PORT="${PEER#*:}"
     if timeout 2 bash -c "cat < /dev/null > /dev/tcp/$IP/$PORT" 2>/dev/null; then
