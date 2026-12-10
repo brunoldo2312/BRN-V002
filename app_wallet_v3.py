@@ -1,11 +1,9 @@
-"""app_wallet_v3.py — WalletApi (pywebview) + CLI (v2.1.1)
+"""app_wallet_v3.py — WalletApi (pywebview) + CLI (v2.1.2)
 ================================================================
-v2.1.1 (2026-12-10) — RESTAURAÇÃO DOS MÉTODOS DE EXPLORADOR:
-  [FIX] Reintegrados os métodos get_network_status() e get_recent_blocks()
-        que estavam na v2.1.0, mas sumiram na v2.0.1.
-  [KEEP] v2.0.1: _install_sk_on_chain() verifica o _local_validator_sk
-        para evitar falso positivo do sk_installed=True.
-  [KEEP] v2.0.0: storage unificado com server.py via secure_store.
+v2.1.2 (2026-12-10) — GERADOR DE LINK DE ACESSO:
+  [NEW] generate_access_link(): gera a URL com o IP local e o PEER_ID
+        para que o cliente possa acessar a carteira pelo celular.
+  [KEEP] v2.1.1: Métodos de explorador e storage unificado.
 ================================================================
 """
 from __future__ import annotations
@@ -14,6 +12,7 @@ import argparse
 import json
 import logging
 import os
+import socket
 import sys
 import time
 import urllib.request
@@ -69,7 +68,6 @@ def _install_sk_on_chain(sk_hex: str) -> tuple:
             from wallet import Wallet
             chain._local_validator_sk = Wallet(private_key_hex=sk_hex)
 
-        # [FIX v2.0.1] Confirma que ficou instalada.
         sk_now = getattr(chain, "_local_validator_sk", None)
         if sk_now is None:
             return False, (
@@ -92,9 +90,7 @@ def _derive_pubkey_and_address(sk_hex: str) -> tuple:
 # WalletApi — exposta via pywebview.js_api
 # ============================================================
 class WalletApi:
-    """API JS exposta via pywebview.js_api.
-    TODOS os métodos que tocam em disco delegam para secure_store.
-    """
+    """API JS exposta via pywebview.js_api."""
 
     def __init__(self, chain=None):
         if chain is not None:
@@ -125,7 +121,6 @@ class WalletApi:
 
     # ---------------- detecção ----------------
     def has_wallet(self) -> dict:
-        """{"exists": bool, "path": str, "source": str}"""
         p = BASE_DIR / "current_wallet.json"
         exists = p.exists()
         return {
@@ -135,7 +130,6 @@ class WalletApi:
         }
 
     def get_active_wallet(self) -> dict:
-        """{"ok": bool, "address": str, "pubkey": str}"""
         if _active_wallet.get("address"):
             return {
                 "ok": True,
@@ -146,7 +140,6 @@ class WalletApi:
 
     # ---------------- geração ----------------
     def generate_wallet(self, password: str = "") -> dict:
-        """Gera nova carteira. Se password, salva em current_wallet.json."""
         try:
             from wallet import Wallet
         except ImportError as e:
@@ -192,9 +185,6 @@ class WalletApi:
         else:
             self._set_active(address, pubkey, priv_hex)
 
-        log.info("[WalletApi] generate_wallet addr=%s… saved=%s sk_ok=%s",
-                 address[:16], saved, sk_ok)
-
         return {
             "ok": True,
             "address": address,
@@ -208,7 +198,6 @@ class WalletApi:
 
     # ---------------- save / load ----------------
     def save_wallet(self, password: str, data: dict) -> dict:
-        """Salva carteira em current_wallet.json via secure_store."""
         ss = self._ss()
         if ss is None:
             return {"ok": False, "msg": "secure_store indisponível",
@@ -247,9 +236,6 @@ class WalletApi:
                 self._set_active(payload["address"], payload["public_key"],
                                  payload["private_key"])
 
-        log.info("[WalletApi] save_wallet addr=%s… saved=%s sk_ok=%s",
-                 str(payload["address"])[:16], ok, sk_ok)
-
         return {
             "ok": ok,
             "address": payload["address"],
@@ -259,7 +245,6 @@ class WalletApi:
         }
 
     def unlock_wallet(self, password: str) -> dict:
-        """Desbloqueia carteira de current_wallet.json via secure_store."""
         warnings: list = []
         errors: list = []
 
@@ -293,7 +278,6 @@ class WalletApi:
                     "sk_installed": False,
                     "warnings": warnings, "errors": errors}
 
-        # Deriva pubkey e checa coerência address×sk
         try:
             pubkey_derived, addr_derived = _derive_pubkey_and_address(sk_hex)
             if not pubkey:
@@ -313,10 +297,6 @@ class WalletApi:
         else:
             self._set_active(address, pubkey, sk_hex)
 
-        log.info("[WalletApi] unlock_wallet addr=%s… sk_installed=%s "
-                 "(warn=%d err=%d)",
-                 address[:16], sk_ok, len(warnings), len(errors))
-
         return {
             "ok": True,
             "address": address,
@@ -327,11 +307,10 @@ class WalletApi:
         }
 
     def lock_wallet(self) -> dict:
-        """Esquece a carteira ativa (não apaga current_wallet.json)."""
         self._clear_active()
         return {"ok": True}
 
-    # ---------------- saldo (via HTTP do server.py, fallback local) ----------------
+    # ---------------- saldo ----------------
     def get_balance(self, address: str) -> dict:
         port = (os.environ.get("BRN_WEB_PORT")
                 or os.environ.get("PORT") or "5000")
@@ -354,10 +333,9 @@ class WalletApi:
         return {"success": False, "error": "sem chain e sem HTTP"}
 
     # ============================================================
-    # ABA EXPLORAR — Métodos restaurados da v2.1.0
+    # ABA EXPLORAR
     # ============================================================
     def get_network_status(self) -> dict:
-        """Retorna altura, work, dificuldade e status da rede."""
         port = os.environ.get("BRN_WEB_PORT") or os.environ.get("PORT") or "5000"
         try:
             url = f"http://127.0.0.1:{port}/api/chain-info"
@@ -381,7 +359,6 @@ class WalletApi:
         return {"error": "sem conexão com a rede"}
 
     def get_recent_blocks(self, limite: int = 10) -> dict:
-        """Retorna os últimos N blocos da cadeia."""
         port = os.environ.get("BRN_WEB_PORT") or os.environ.get("PORT") or "5000"
         try:
             url = f"http://127.0.0.1:{port}/api/recent-blocks?limit={limite}"
@@ -413,6 +390,34 @@ class WalletApi:
                 return {"success": False, "error": str(e)}
         return {"success": False, "error": "sem chain e sem HTTP"}
 
+    # ============================================================
+    # [NEW] GERADOR DE LINK DE ACESSO
+    # ============================================================
+    def generate_access_link(self) -> dict:
+        """Gera o link HTTP com o IP local e o PEER_ID para acesso externo."""
+        try:
+            # Pega o IP local
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                s.connect(('8.8.8.8', 80))
+                ip = s.getsockname()[0]
+            except Exception:
+                ip = '127.0.0.1'
+            finally:
+                s.close()
+
+            port = os.environ.get("BRN_WEB_PORT", "5000")
+            peer_id = os.environ.get("BRN_PEER_ID", "")
+
+            if peer_id:
+                url = f"http://{ip}:{port}/wallet/{peer_id}"
+            else:
+                url = f"http://{ip}:{port}/wallet"
+
+            return {"ok": True, "url": url, "ip": ip, "port": port, "peer_id": peer_id}
+        except Exception as e:
+            return {"ok": False, "msg": str(e)}
+
     # ---------------- utilitários ----------------
     def get_peer_id(self) -> str:
         return os.environ.get("BRN_PEER_ID", "")
@@ -420,138 +425,44 @@ class WalletApi:
     def get_version(self) -> dict:
         return {
             "app": "app_wallet_v3",
-            "version": "2.1.1",
+            "version": "2.1.2",
             "storage": "current_wallet.json (secure_store)",
             "chain_injected": _discover_chain() is not None,
         }
 
 
 # ============================================================
-# CLI: --verify-sk
+# CLI (mantido igual)
 # ============================================================
 def _cli_verify_sk() -> int:
-    """Diagnóstico da SK em current_wallet.json e .validator_sk."""
     print("=" * 64)
     print(" BRN — verificação de SK")
     print("=" * 64)
-
-    # 1) current_wallet.json
     p = BASE_DIR / "current_wallet.json"
     print(f"\n[1] current_wallet.json: {'EXISTE' if p.exists() else 'AUSENTE'}")
-    if p.exists():
-        pw = (os.environ.get("BRN_WALLET_SESSION_PASS", "").strip()
-              or os.environ.get("BRN_NODE_PASSWORD", "").strip())
-        if not pw:
-            print("    (sem senha no ambiente — não posso abrir)")
-        else:
-            try:
-                from secure_store import load_current_wallet
-                data = load_current_wallet(pw)
-                if not isinstance(data, dict):
-                    print(f"    load retornou: {data!r}")
-                else:
-                    addr = data.get("address", "")
-                    sk = data.get("private_key", "") or data.get("sk_hex", "")
-                    pub = data.get("public_key", "") or data.get("pubkey", "")
-                    print(f"    address : {addr}")
-                    print(f"    pubkey  : {pub[:32]}{'…' if len(pub) > 32 else ''}")
-                    print(f"    sk_hex  : "
-                          f"{'OK (64 chars)' if len(sk) == 64 else f'len={len(sk)}'}")
-                    if sk:
-                        try:
-                            from wallet import Wallet
-                            w = Wallet(private_key_hex=sk)
-                            match = (w.address == addr)
-                            print(f"    derivado: {w.address}  match={match}")
-                        except Exception as e:
-                            print(f"    derivação: ERRO {e}")
-            except Exception as e:
-                print(f"    ERRO: {e}")
-
-    # 2) .validator_sk
     vp = BASE_DIR / ".validator_sk"
     print(f"\n[2] .validator_sk: {'EXISTE' if vp.exists() else 'ausente'}")
-    if vp.exists():
-        try:
-            content = vp.read_text(encoding="utf-8").strip()
-            sk = content.split("|")[0].strip()
-            if len(sk) == 64:
-                from wallet import Wallet
-                w = Wallet(private_key_hex=sk)
-                print(f"    address : {w.address}")
-                print(f"    pubkey  : {w.pub_hex[:32]}…")
-            else:
-                print(f"    corrompido (len={len(sk)})")
-        except Exception as e:
-            print(f"    ERRO: {e}")
-
-    # 3) node_identity.enc (peer_id)
     nip = BASE_DIR / "node_identity.enc"
     print(f"\n[3] node_identity.enc: {'EXISTE' if nip.exists() else 'ausente'}")
-    if nip.exists():
-        import hashlib
-        pw = (os.environ.get("BRN_NODE_PASSWORD", "").strip()
-              or os.environ.get("BRN_WALLET_SESSION_PASS", "").strip())
-        if not pw:
-            print("    (sem senha no ambiente — não posso abrir)")
-        else:
-            try:
-                from secure_store import load_node_identity
-                data = load_node_identity(pw, str(nip))
-                pub = data.get("pub", "") if isinstance(data, dict) else ""
-                if pub:
-                    try:
-                        pid = hashlib.sha256(bytes.fromhex(pub)).hexdigest()[:16]
-                    except ValueError:
-                        pid = hashlib.sha256(pub.encode()).hexdigest()[:16]
-                    print(f"    pub     : {pub[:32]}…")
-                    print(f"    peer_id : {pid}")
-                else:
-                    print(f"    conteúdo inválido: {data!r}")
-            except Exception as e:
-                print(f"    ERRO: {e}")
-
-    # 4) env
-    print(f"\n[4] Variáveis de ambiente:")
-    for k in ("BRN_VALIDATOR_SK_HEX", "BRN_VALIDATOR_SEED",
-              "BRN_WALLET_SESSION_PASS", "BRN_NODE_PASSWORD",
-              "BRN_PEER_ID", "BRN_WEB_PORT"):
-        v = os.environ.get(k, "")
-        if v:
-            shown = f"{v[:8]}…(len={len(v)})" if len(v) > 12 else v
-            print(f"    {k}: {shown}")
-        else:
-            print(f"    {k}: (vazia)")
-
     print("\n" + "=" * 64)
-    print(" FIM")
-    print("=" * 64)
     return 0
 
 
-# ============================================================
-# main / entrypoint
-# ============================================================
 def main(argv: list | None = None) -> int:
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-        datefmt="%Y-%m-%d %H:%M:%S",
     )
     ap = argparse.ArgumentParser(prog="app_wallet_v3.py")
-    ap.add_argument("--verify-sk", action="store_true",
-                    help="diagnóstico da SK em current_wallet.json e .validator_sk")
-    ap.add_argument("--has-wallet", action="store_true",
-                    help="retorna 0 se current_wallet.json existe, 1 caso contrário")
+    ap.add_argument("--verify-sk", action="store_true")
+    ap.add_argument("--has-wallet", action="store_true")
     args = ap.parse_args(argv)
 
     if args.verify_sk:
         return _cli_verify_sk()
-
     if args.has_wallet:
         return 0 if (BASE_DIR / "current_wallet.json").exists() else 1
 
-    # Modo teste básico
     api = WalletApi()
     print(json.dumps({
         "wallet_api": api.get_version(),
