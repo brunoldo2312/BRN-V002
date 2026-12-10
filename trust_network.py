@@ -1,36 +1,18 @@
-# trust_network.py — Rede de confiança e reputação do BRN (v3.15.1)
+# trust_network.py — Rede de confiança e reputação do BRN (v3.15.2)
 # ================================================================
-# v3.15.1 (2026-12-09) — RECONSTRUÇÃO DO ARQUIVO v3.15.0 TRUNCADO:
-#   [FIX] O arquivo v3.15.0 circulou truncado no meio de _load().
-#         Métodos reconstruídos a partir das referências em
-#         blockchain.py, p2p_unified.py, auto.py, auto_trust_daemon.py,
-#         server.py e clean_trust.py:
-#           - register_node()            [RECONSTRUÍDO]
-#           - get_top_validators()       [RECONSTRUÍDO]
-#           - get_active_validators()    [RECONSTRUÍDO]
-#           - get_node()                 [RECONSTRUÍDO]
-#           - status()                   [RECONSTRUÍDO]
-#           - heartbeat()                [RECONSTRUÍDO]
-#           - _adjust_score()            [RECONSTRUÍDO]
-#           - add_penalty()              [RECONSTRUÍDO]
-#           - record_block_validated()   [RECONSTRUÍDO]
-#           - record_share_submitted()   [RECONSTRUÍDO]
-#           - record_reward_distributed()[RECONSTRUÍDO]
-#           - apply_decay()              [RECONSTRUÍDO]
-#           - _load() — finalização      [RECONSTRUÍDO]
-#   [KEEP] 100% do v3.15.0 (probe_and_prune, handle_ping,
-#          register_new_validator, sync_local_validator, record_block_signed,
-#          heartbeat_self, remove_ghosts, _prune_inactive, flush, shutdown).
-#   [NOTA] apply_decay() NÃO é chamada por _flush_loop() (mantido como
-#          no original). O TrustDaemon do main.py pode chamar periodicamente.
-#   [NOTA] register_new_validator() continua clampando score inicial abaixo
-#          de TRUST_THRESHOLD_VALIDATOR (150) — comportamento intencional
-#          do v3.15.0. Promoção exige vouch explícito via /api/wallet/integrate,
-#          auto.py, auto_trust_daemon.py ou record_block_signed() (50 blocos).
+# v3.15.2 (2026-12-10) — FIX CRÍTICO DE SINTAXE:
+#   [FIX] A função probe_and_prune() declarava `global PROBE_TCP_TIMEOUT,
+#         PROBE_HTTP_TIMEOUT` DEPOIS de já ter usado os nomes.
+#         O Python levanta SyntaxError no import do módulo:
+#         "name 'PROBE_TCP_TIMEOUT' is used prior to global declaration".
+#         Resultado: TrustNetwork nunca carregava -> trust=None ->
+#         validators=0 -> Mineração e Consenso falhavam.
+#         Fix: mover o `global` para a primeira linha da função.
+#   [KEEP] 100% do v3.15.1 (reconstrução dos métodos truncados).
 # ================================================================
 from __future__ import annotations
 
-__version__ = "3.15.1"
+__version__ = "3.15.2"
 
 import json
 import logging
@@ -353,6 +335,10 @@ class TrustNetwork:
                         tcp_timeout: Optional[float] = None,
                         max_fails: Optional[int] = None,
                         local_pubkey: Optional[str] = None) -> dict:
+        
+        # [FIX v3.15.2] O global DEVE ser a primeira coisa da função!
+        global PROBE_TCP_TIMEOUT, PROBE_HTTP_TIMEOUT
+
         if not PROBE_ENABLED:
             return {"ok": False, "msg": "probe desabilitado por env",
                     "probed": 0, "alive": 0, "pruned": [], "still_dead": []}
@@ -360,7 +346,7 @@ class TrustNetwork:
         t_max_fails = int(max_fails if max_fails is not None else PROBE_MAX_FAILS)
         t_http = float(http_timeout if http_timeout is not None else PROBE_HTTP_TIMEOUT)
         t_tcp = float(tcp_timeout if tcp_timeout is not None else PROBE_TCP_TIMEOUT)
-        global PROBE_TCP_TIMEOUT, PROBE_HTTP_TIMEOUT
+        
         _prev_tcp, _prev_http = PROBE_TCP_TIMEOUT, PROBE_HTTP_TIMEOUT
         PROBE_TCP_TIMEOUT, PROBE_HTTP_TIMEOUT = t_tcp, t_http
 
@@ -633,19 +619,16 @@ class TrustNetwork:
                  pk[:16], "sim" if self.is_origin else "não")
         return True
 
-    # ============================================================
-    # [RECONSTRUÍDO] register_node()
-    # ============================================================
     def register_node(self, node_id: str, address: str = "",
                       public_key: str = "",
                       peer_addr: str = "") -> NodeRecord:
         """Registra (ou atualiza) um nó no trust.
-
+        
         Aceita kwargs (auto.py, auto_trust_daemon.py) e positional
         (sync_local_validator). O `node_id` é a pubkey (66 ou 64 hex)
         ou um identificador arbitrário quando a pubkey ainda não é
         conhecida (discovery).
-
+        
         NÃO altera trust_score nem is_validator — use _adjust_score,
         record_block_signed ou /api/wallet/integrate para promover.
         """
@@ -769,12 +752,9 @@ class TrustNetwork:
                 )
                 self._mark_dirty()
 
-    # ============================================================
-    # [RECONSTRUÍDO] heartbeat() e _adjust_score()
-    # ============================================================
     def heartbeat(self, pubkey: str) -> None:
         """Atualiza last_seen/connected de um nó existente. Idempotente.
-
+        
         Chamado por heartbeat_self() e pelo TrustDaemon do main.py.
         Não cria nó novo — use register_node() ou handle_ping() para isso.
         """
@@ -801,7 +781,7 @@ class TrustNetwork:
     def _adjust_score(self, pubkey: str, delta: float,
                       reason: str = "") -> None:
         """Aplica delta de score, clamp em [MIN, MAX]. Não cria nó.
-
+        
         Se o score cair a zero, marca como banido.
         """
         pk = (pubkey or "").strip().lower()
@@ -827,16 +807,13 @@ class TrustNetwork:
                 )
             self._mark_dirty()
 
-    # ============================================================
-    # [RECONSTRUÍDO] get_top_validators() e get_active_validators()
-    # ============================================================
     def get_top_validators(self, count: int = MAX_VALIDATORS) -> List[str]:
         """Top N validadores por trust_score. Não exige connected.
-
+        
         Retorna lista de pubkeys em MINÚSCULAS. É a lista "quem pode
         assinar". Usada por p2p_unified._handle_sign_block e
         blockchain._get_trust_validators (fallback).
-
+        
         Pode retornar [] se nenhum nó tiver is_validator=True.
         """
         try:
@@ -854,11 +831,11 @@ class TrustNetwork:
 
     def get_active_validators(self, count: int = MAX_VALIDATORS) -> List[str]:
         """Top N validadores ATIVOS (connected ou last_seen recente).
-
+        
         Retorna lista de pubkeys em MINÚSCULAS. É a lista "quem conta
         para o quórum agora". Usada por blockchain._get_trust_validators
         como fonte primária.
-
+        
         Pode retornar [] se todos os validadores estiverem offline — o
         blockchain._get_active_validators() adiciona a SK local como
         último recurso de bootstrap.
@@ -916,9 +893,6 @@ class TrustNetwork:
             "protect_score": SCORE_PROTECTED,
         }
 
-    # ============================================================
-    # [RECONSTRUÍDO] Penalidades e recompensas
-    # ============================================================
     def add_penalty(self, pubkey: str, reason: str,
                     value: float = 0.0) -> None:
         """Aplica penalidade (negativa) e registra no histórico."""
@@ -992,15 +966,12 @@ class TrustNetwork:
             self._adjust_score(pk, GAIN_REWARD_DISTRIBUTED,
                                "recompensa distribuída")
 
-    # ============================================================
-    # [RECONSTRUÍDO] apply_decay()
-    # ============================================================
     def apply_decay(self) -> int:
         """Decaimento diário de trust_score.
-
+        
         TRUST_DECAY_DAILY por dia inteiro desde last_decay_time.
         Origin pubkey é isenta. Retorna quantos nós foram afetados.
-
+        
         NÃO é chamada automaticamente por _flush_loop(). O caller
         (TrustDaemon do main.py, ou um cron) deve chamar periodicamente.
         """
@@ -1149,9 +1120,6 @@ class TrustNetwork:
         self._stop_flush.set()
         self.flush()
 
-    # ============================================================
-    # _load — completado [RECONSTRUÍDO a partir do truncamento]
-    # ============================================================
     def _load(self) -> None:
         if self.data_file.exists():
             try:
@@ -1248,9 +1216,7 @@ class TrustNetwork:
             except Exception as e:
                 log.warning("[TrustNetwork] load local falhou: %s", e)
 
-        # [RECONSTRUÍDO] Finalização: pin do origin via env var.
-        # Se BRN_ORIGIN_PUBKEY está setada, ela SEMPRE prevalece sobre
-        # o que veio do arquivo (defesa contra arquivo forjado).
+        # Finalização: pin do origin via env var.
         pinned = (os.environ.get("BRN_ORIGIN_PUBKEY") or "").strip().lower()
         if pinned and len(pinned) == 64:
             self._origin_pubkey = pinned
@@ -1262,9 +1228,6 @@ class TrustNetwork:
                 len(pinned),
             )
 
-        # Local pubkey: se o app seta BRN_PEER_ID (sha256 da pubkey de
-        # identidade), não dá para extrair a pubkey daqui. Deixa o
-        # set_local_pubkey() ser chamado explicitamente por quem souber.
         local_pinned = (os.environ.get("BRN_LOCAL_PUBKEY") or "").strip().lower()
         if local_pinned and len(local_pinned) == 64:
             self._local_pubkey = local_pinned
