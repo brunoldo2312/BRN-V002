@@ -1101,8 +1101,7 @@ def api_trust_stats():
 
 
 # ============================================================
-# [4.b] [v13.9.28] /api/wallet/integrate — o endpoint que o
-#       wallet_integrator dos peers chama e tomava HTTP 404.
+# [4.b] [v13.9.28] /api/wallet/integrate
 # ============================================================
 @app.route("/api/wallet/integrate", methods=["POST"])
 def api_wallet_integrate():
@@ -1111,33 +1110,6 @@ def api_wallet_integrate():
     É chamado por `wallet_integrator.integrate_and_propagate()` no nó
     PEER. Antes de v13.9.28 esse endpoint não existia — o peer recebia
     HTTP 404 e o broadcast silenciosamente falhava.
-
-    Body:
-      {
-        "pubkey": "02abc…",       # obrigatório (66 hex comprimido ou 64)
-        "address": "brn1…",       # opcional
-        "node_id": "abc…",        # opcional
-        "peer_addr": "ip:port",   # opcional
-        "trust_score": 500,       # opcional, default 500
-        "broadcast": true         # opcional, default true
-      }
-
-    Retorna:
-      {
-        "ok": true,
-        "refreshed": true,
-        "peers": 3,
-        "multisig_ready": true,
-        "in_trust": true,
-        "in_top5": true,
-        "pubkey": "02abc…",
-        "trust": {"total": 3, "validators": 2, "connected": 2},
-        "via_trust": "add_or_update_node",
-        "via_broadcast": "broadcast_trust_update",
-        "existing": false,
-        "already_was_validator": false,
-        "version": "13.9.29"
-      }
     """
     if _chain is None:
         return jsonify({"ok": False, "msg": "chain nao injetada",
@@ -1194,7 +1166,6 @@ def api_wallet_integrate():
                 "in_trust": False, "in_top5": False,
             }), 503
 
-        # Já era validador antes?
         already_was_validator = False
         try:
             nodes = getattr(trust, "nodes", {}) or {}
@@ -1205,7 +1176,6 @@ def api_wallet_integrate():
         except Exception:
             pass
 
-        # Adicionar/atualizar no trust
         add_res = _add_validator_to_trust(
             trust, pubkey,
             address=address, trust_score=trust_score,
@@ -1225,7 +1195,6 @@ def api_wallet_integrate():
                 "via_trust": add_res["via"],
             }), 500
 
-        # Persistir em disco
         persisted = _persist_trust(trust)
         if not persisted:
             log.warning(
@@ -1234,7 +1203,6 @@ def api_wallet_integrate():
                 "até o próximo restart."
             )
 
-        # Broadcast via P2P para os outros peers
         bcast_res = {"ok": False, "sent": 0, "via": "", "msg": ""}
         if do_broadcast:
             bcast_res = _broadcast_trust_update(
@@ -1242,7 +1210,6 @@ def api_wallet_integrate():
                 trust_score=trust_score, peer_addr=peer_addr,
             )
 
-        # Snapshot e verificação final
         snap = _trust_snapshot(trust)
         in_trust = False
         in_top5 = False
@@ -1340,7 +1307,6 @@ def api_wallet_set_validator_sk():
             return jsonify({"ok": False, "msg": f"SK inválida: {e}",
                             "sk_installed": False}), 400
 
-        # [v13.9.28] Guarda de conflito — mesma lógica do api_nova_carteira
         guard = _install_sk_with_guard(
             _chain, wobj, source="set_validator_sk"
         )
@@ -1362,7 +1328,6 @@ def api_wallet_set_validator_sk():
         warnings = []
         errors = []
 
-        # Propagação via wallet_integrator (agora vai achar o endpoint)
         try:
             from wallet_integrator import integrate as _wi_integrate
             r = _wi_integrate(
@@ -1424,13 +1389,6 @@ def api_wallet_set_validator_sk():
 def api_nova_carteira():
     """[v13.9.28] Cria carteira nova. NÃO sobrescreve SK de assinatura
     já instalada (protege o .validator_sk do auto_config).
-
-    Comportamento:
-      - Sem carteira anterior: instala a nova SK como signer
-      - Carteira igual: idempotente
-      - Carteira diferente + BRN_WALLET_SK_OVERWRITE=0 (default):
-        NÃO sobrescreve — wallet serve só para receber
-      - BRN_WALLET_SK_OVERWRITE=1: sobrescreve (comportamento antigo)
     """
     try:
         from wallet import Wallet
@@ -1443,7 +1401,6 @@ def api_nova_carteira():
             "warning": "Guarde a chave privada em local seguro.",
         }
 
-        # 1) Salvar em current_wallet.json (mesmo storage da GUI)
         try:
             pw = (os.environ.get("BRN_WALLET_SESSION_PASS", "").strip()
                   or os.environ.get("BRN_NODE_PASSWORD", "").strip())
@@ -1460,7 +1417,6 @@ def api_nova_carteira():
             data["wallet_saved"] = False
             data["wallet_saved_error"] = str(e)
 
-        # 2) [v13.9.28] Instalar SK com GUARDA de conflito
         guard = _install_sk_with_guard(
             _chain, w, source="nova_carteira"
         )
@@ -1874,7 +1830,6 @@ def api_miner_start():
     if _chain is None:
         return jsonify({"ok": False, "msg": "chain nao injetada"}), 503
     try:
-        # [v13.9.29] Gate manual — 3 peers EXATOS, sem fallback isolado
         gate = _manual_mining_gate_payload()
         if not gate.get("mining_allowed"):
             return jsonify(gate), 409
@@ -1995,10 +1950,6 @@ def api_pool_start_local():
     try:
         data = request.get_json(silent=True) or {}
 
-        # [v13.9.29] Distinguir auto-mine (main.py _auto_mine_loop) do
-        # clique manual. Auto-mine só é aceito de localhost e mantém o
-        # comportamento antigo (já tem seus próprios gates em
-        # _get_network_max_height / _verify_validators_synced).
         remote_addr = request.remote_addr or ""
         is_local = remote_addr in ("127.0.0.1", "::1", "localhost")
         auto_mine = bool(data.get("auto_mine", False)) and is_local
@@ -2012,9 +1963,6 @@ def api_pool_start_local():
                     "mining_allowed": False,
                     "gate": {"reason": reason, "detail": detail},
                 }), 409
-            # Sinaliza ao core que esta sessão é auto-mineração e NÃO
-            # deve ser bloqueada pelo gate manual (ver
-            # Blockchain.mine_block_interruptible manual=True).
             try:
                 _chain._auto_mining_active = True
             except Exception:
@@ -2089,9 +2037,6 @@ def api_pool_stop_local():
     if pc is None:
         return jsonify({"ok": False, "msg": "PoolClient nao injetado"}), 503
     try:
-        # [v13.9.29] Encerra a sessão auto-mining no core. Próximo
-        # start_local(auto_mine=False) do usuário voltará a passar
-        # pelo gate manual.
         if _chain is not None:
             try:
                 _chain._auto_mining_active = False
