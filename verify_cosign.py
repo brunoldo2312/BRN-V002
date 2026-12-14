@@ -161,22 +161,33 @@ def main():
     print(f"\n{C.CYAN}{'=' * 80}{C.RESET}")
     print(f"{C.BOLD}▶ VEREDITO FINAL{C.RESET}")
     
-    taxa_sucesso = (blocos_ok / (blocos_ok + blocos_falha)) * 100 if (blocos_ok + blocos_falha) > 0 else 0
+    total_blocos = blocos_ok + blocos_falha
+    taxa_sucesso = (blocos_ok / total_blocos) * 100 if total_blocos > 0 else 0
     
-    print(f"  Blocos analisados : {blocos_ok + blocos_falha}")
+    print(f"  Blocos analisados : {total_blocos}")
     print(f"  Blocos com quórum : {C.GREEN}{blocos_ok}{C.RESET}")
     print(f"  Blocos sem quórum : {C.RED}{blocos_falha}{C.RESET}")
     print(f"  Taxa de sucesso   : {C.BOLD}{taxa_sucesso:.1f}%{C.RESET}")
     print(f"  Total de assinaturas válidas: {total_sigs_validas}")
     
-    print(f"\n{C.BOLD}  -> {C.GREEN}REDE SEGURA (MULTI-SIG ATIVO){C.RESET}" if blocos_falha == 0 and required > 0 else f"\n{C.BOLD}  -> {C.RED}ATENÇÃO (QUÓRUM NÃO ATINGIDO){C.RESET}")
-    
+    if total_blocos == 0:
+        print(f"\n{C.BOLD}  -> {C.GRAY}NENHUM BLOCO ENCONTRADO NO PERÍODO{C.RESET}")
+        sys.exit(0)
+    elif blocos_falha == 0 and required > 0:
+        print(f"\n{C.BOLD}  -> {C.GREEN}REDE SEGURA (MULTI-SIG ATIVO){C.RESET}")
+        sys.exit(0)
+    elif required == 0:
+        print(f"\n{C.BOLD}  -> {C.YELLOW}MODO BOOTSTRAP (SEM QUÓRUM){C.RESET}")
+        sys.exit(0)
+    else:
+        print(f"\n{C.BOLD}  -> {C.RED}ATENÇÃO (QUÓRUM NÃO ATINGIDO){C.RESET}")
+        sys.exit(1)
+
     print(f"{C.CYAN}{'=' * 80}{C.RESET}")
 
-    try:
-        bc.db.close()
-    except Exception:
-        pass
-
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        print(f"\n{C.YELLOW}[!] Cancelado.{C.RESET}")
+        sys.exit(130)
