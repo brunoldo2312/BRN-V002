@@ -1,919 +1,2143 @@
-"""app_wallet_v3.py — WalletApi (pywebview) + CLI (v2.4.0)
-================================================================
-v2.4.0 (2026-12-14) — RESTAURAÇÃO TOTAL E COMPATIBILIDADE:
-  [NEW] __version__ = "2.4.0" no topo (para o check funcionar)
-  [NEW] import_wallet(): importa chave privada existente
-  [NEW] launch_gui(): restaurado (pywebview)
-  [NEW] has_wallet(): verifica .enc E .json; retorna source correto
-  [NEW] generate_access_link(): suporta BRN_PUBLIC_URL (túnel 3G)
-  [NEW] Todos os métodos de envio/histórico/UTXO/fee/explorador
-  [FIX] generate_wallet(): ok=False se secure_store falhar
-  [FIX] _build_and_submit_tx_local(): recalcula txid APÓS assinar
-  [FIX] get_receive_address(): indentação correta
-================================================================
-"""
-from __future__ import annotations
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>BRN Wallet v3.23 (Web)</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: #0d1117; color: #e6edf3; padding: 16px; font-size: 14px;
+    line-height: 1.5;
+  }
+  .wrap { max-width: 980px; margin: 0 auto; }
 
-__version__ = "2.4.0"
+  header {
+    display: flex; justify-content: space-between; align-items: flex-start;
+    padding-bottom: 12px; border-bottom: 1px solid #30363d; margin-bottom: 14px;
+    flex-wrap: wrap; gap: 12px;
+  }
+  h1 { font-size: 1.25rem; }
+  h1 span { color: #58a6ff; }
 
-import argparse
-import hashlib
-import json
-import logging
-import os
-import socket
-import sys
-import time
-import urllib.error
-import urllib.request
-from pathlib import Path
+  .topbar {
+    display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
+    font-size: .82rem;
+  }
+  .topbar-item { display: flex; align-items: center; gap: 6px; }
+  .topbar-label { color: #8b949e; }
+  .topbar-strong { font-weight: 600; }
 
-log = logging.getLogger("app_wallet_v3")
+  .dot { display:inline-block; width:9px; height:9px; border-radius:50%;
+background:#8b949e; transition: background .3s; }
+  .dot.on  { background:#3fb950; animation: pulse 2s infinite; }
+  .dot.off { background:#f85149; }
+  .dot.fork { background:#f85149; animation: pulse 1s infinite; }
+  .dot.sync { background:#d29922; animation: pulse 1.5s infinite; }
+  @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:.35} }
 
-BASE_DIR = Path(__file__).resolve().parent
-_chain = None
-_active_wallet: dict = {}
+  .sync-bar {
+    width: 110px; height: 8px; background: #21262d; border-radius: 4px;
+    overflow: hidden;
+  }
+  .sync-bar > div {
+    height: 100%; width: 100%; background: #3fb950;
+    transition: width .4s, background .4s;
+  }
 
+  .mode-badge {
+    display: inline-block; padding: 2px 8px; border-radius: 10px;
+    font-size: .68rem; font-weight: 700; text-transform: uppercase;
+    letter-spacing: .05em;
+  }
+  .mode-badge.origin { background:#1f2d1f; color:#7ee787; border:1px solid #238636; }
+  .mode-badge.client { background:#2d2200; color:#e3b341; border:1px solid #9e6a03; }
+  .mode-badge.unknown { background:#21262d; color:#8b949e; }
 
-# ============================================================
-# Injeção / descoberta de chain
-# ============================================================
-def set_chain(chain) -> None:
-    global _chain
-    _chain = chain
+  .gate-badge {
+display: inline-block; padding: 2px 8px; border-radius: 10px;
+    font-size: .68rem; font-weight: 700; text-transform: uppercase;
+    letter-spacing: .05em;
+  }
+  .gate-badge.ok    { background:#0d2818; color:#7ee787; border:1px solid #238636; }
+  .gate-badge.block { background:#2d1416; color:#ffa198; border:1px solid #8b2424; }
 
+  .fork-banner {
+    display: none; padding: 12px 16px; margin-bottom: 14px;
+    background: linear-gradient(90deg, #8b2424 0%, #a52a2a 100%);
+    border: 2px solid #f85149; border-radius: 8px;
+    font-size: .9rem; font-weight: 600; color: #fff;
+    animation: pulse 1.5s infinite;
+  }
+  .fork-banner.show { display: block; }
 
-def _discover_chain():
-    global _chain
-    if _chain is not None:
-        return _chain
-    try:
-        import server as srv
-        c = getattr(srv, "_chain", None)
-        if c is not None:
-            _chain = c
-            return c
-    except Exception:
-        pass
-    return None
+  .web-banner {
+    display: block; padding: 10px 14px; margin-bottom: 14px;
+    background: #0d1d2f; border: 1px solid #1f6feb; border-radius: 6px;
+    font-size: .82rem; color: #79c0ff;
+  }
+  .web-banner b { color: #58a6ff; }
 
+  .tabs { display:flex; gap:4px; margin-bottom:14px;
+          border-bottom:1px solid #30363d; flex-wrap: wrap; }
+.tab { background:transparent; border:none; color:#8b949e; padding:8px 14px;
+         cursor:pointer; font-family:inherit; font-size:.9rem;
+         border-bottom:2px solid transparent; }
+  .tab:hover { color:#e6edf3; }
+  .tab.active { color:#58a6ff; border-bottom-color:#58a6ff; }
 
-def _install_sk_on_chain(sk_hex: str) -> tuple:
-    chain = _discover_chain()
-    if chain is None:
-        return False, "chain não injetada (rode via main.py)"
-    if not sk_hex or len(sk_hex) != 64:
-        return False, f"sk_hex inválida (len={len(sk_hex) if sk_hex else 0})"
-    try:
-        if hasattr(chain, "set_local_validator_sk"):
-            chain.set_local_validator_sk(sk_hex)
-        else:
-            from wallet import Wallet
-            chain._local_validator_sk = Wallet(private_key_hex=sk_hex)
-        sk_now = getattr(chain, "_local_validator_sk", None)
-        if sk_now is None:
-            return False, (
-                "set_local_validator_sk retornou sem instalar "
-                "(wallet.py ausente? hex degenerado?)")
-        return True, ""
-    except Exception as e:
-        return False, str(e)
+  .panel { display:none; }
+  .panel.active { display:block; }
 
+  .card { background:#161b22; border:1px solid #30363d; border-radius:8px;
+          padding:16px; margin-bottom:12px; }
+  .card h2 { font-size:.82rem; color:#8b949e; text-transform:uppercase;
+             letter-spacing:.05em; margin-bottom:10px;
+             display: flex; justify-content: space-between; align-items: center; }
 
-def _derive_pubkey_and_address(sk_hex: str) -> tuple:
-    from wallet import Wallet
-    w = Wallet(private_key_hex=sk_hex)
-    return w.pub_hex, w.address
+  .grid3 { display:grid; grid-template-columns:repeat(3,1fr); gap:10px; }
+  @media (max-width: 640px) { .grid3 { grid-template-columns:1fr; } }
+  .stat { background:#0d1117; border:1px solid #21262d; border-radius:6px;
+          padding:10px 12px; }
+  .stat .lbl { font-size:.7rem; color:#8b949e; text-transform:uppercase; }
+.stat .val { font-size:1.15rem; font-weight:600; color:#58a6ff; margin-top:2px;
+               word-break:break-all; }
 
+  label { display:block; font-size:.8rem; color:#8b949e; margin:8px 0 4px; }
+  input, select {
+    width:100%; background:#0d1117; border:1px solid #30363d; border-radius:6px;
+    color:#e6edf3; padding:8px 10px; font-family:inherit; font-size:.88rem;
+  }
+  input:focus, select:focus { outline:none; border-color:#58a6ff; }
 
-def _web_port() -> str:
-    return (os.environ.get("BRN_WEB_PORT")
-            or os.environ.get("PORT") or "5000")
+  .row { display:flex; gap:8px; margin-top:12px; flex-wrap:wrap; }
 
+  .btn { background:#21262d; color:#e6edf3; border:1px solid #30363d;
+         padding:8px 14px; border-radius:6px; cursor:pointer; font-family:inherit;
+         font-size:.85rem; }
+  .btn:hover { background:#30363d; }
+  .btn:disabled { opacity:.5; cursor:not-allowed; }
+  .btn.p { background:#238636; border-color:#2ea043; color:#fff; }
+  .btn.p:hover { background:#2ea043; }
+  .btn.danger { background:#8b2424; border-color:#a52a2a; color:#fff; }
+  .btn.danger:hover { background:#a52a2a; }
+.btn.big { font-size:1rem; padding:12px 24px; font-weight:600; }
+  .btn.sm { padding: 4px 10px; font-size: .78rem; }
 
-def _get_local_ip() -> str:
-    try:
-        from auto_discovery import get_tailscale_peers
-        peers = get_tailscale_peers() or []
-        for p in peers:
-            ip = str(p).split(":")[0]
-            if ip and not ip.startswith("127."):
-                return ip
-    except Exception:
-        pass
-    try:
-        ip = socket.gethostbyname(socket.gethostname())
-        if ip and not ip.startswith("127."):
-            return ip
-    except Exception:
-        pass
-    try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        try:
-            s.connect(("8.8.8.8", 80))
-            ip = s.getsockname()[0]
-            if ip and not ip.startswith("127."):
-                return ip
-        finally:
-            s.close()
-    except Exception:
-        pass
-    return "127.0.0.1"
+  .addr { display:block; padding:8px 10px; margin-top:6px;
+          background:#0d1117; border:1px solid #21262d; border-radius:6px;
+          font-family:ui-monospace,Menlo,monospace; font-size:.78rem;
+          color:#79c0ff; word-break:break-all; }
 
+  .msg { margin-top:10px; padding:9px 11px; border-radius:6px;
+         font-size:.83rem; display:none; }
+  .msg.show { display:block; }
+  .msg.ok   { background:#0d2818; border:1px solid #238636; color:#7ee787; }
+  .msg.err  { background:#2d1416; border:1px solid #8b2424; color:#ffa198; }
+  .msg.info { background:#0d1d2f; border:1px solid #1f6feb; color:#79c0ff; }
+  .msg.warn { background:#2d2200; border:1px solid #9e6a03; color:#e3b341; }
 
-def _http_get(path: str, timeout: float = 5.0) -> dict:
-    try:
-        url = f"http://127.0.0.1:{_web_port()}{path}"
-        with urllib.request.urlopen(url, timeout=timeout) as r:
-            return json.loads(r.read())
-    except Exception as e:
-        return {"error": str(e), "_http_failed": True}
+  table { width:100%; border-collapse:collapse; font-size:.82rem; }
+  th, td { padding:7px 8px; text-align:left; border-bottom:1px solid #21262d; }
+  th { color:#8b949e; font-size:.72rem; text-transform:uppercase; font-weight:500; }
+tr:hover { background:#1c2128; }
+  tr.clickable { cursor:pointer; }
+  code { font-family:ui-monospace,Menlo,monospace; font-size:.75rem;
+         background:#0d1117; padding:2px 5px; border-radius:4px; color:#79c0ff; }
 
+  .footer { text-align:center; margin-top:20px; padding-top:12px;
+            border-top:1px solid #30363d; color:#8b949e; font-size:.75rem; }
 
-def _http_post(path: str, payload: dict, timeout: float = 10.0) -> dict:
-    try:
-        url = f"http://127.0.0.1:{_web_port()}{path}"
-        data = json.dumps(payload).encode()
-        req = urllib.request.Request(
-            url, data=data,
-            headers={"Content-Type": "application/json"}, method="POST")
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return json.loads(r.read())
-    except urllib.error.HTTPError as e:
-        try:
-            body = json.loads(e.read())
-        except Exception:
-            body = f"HTTP {e.code}"
-        return {"error": body, "status": e.code, "_http_failed": True}
-    except Exception as e:
-        return {"error": str(e), "_http_failed": True}
+  .spin { display:inline-block; width:11px; height:11px;
+          border:2px solid #30363d; border-top-color:#58a6ff; border-radius:50%;
+          animation:sp .8s linear infinite; margin-right:6px; vertical-align:middle; }
+  @keyframes sp { to { transform:rotate(360deg) } }
 
+  .mining-box {
+    display:none; margin-top:10px; padding:10px;
+    background:#0d2818; border:1px solid #238636; border-radius:6px;
+    font-size:.82rem; color:#7ee787;
+  }
+  .mining-box.show { display:block; }
 
-# ============================================================
-# Launcher da GUI nativa (pywebview)
-# ============================================================
-def launch_gui(chain=None, url: str | None = None,
-               title: str = "BRN Wallet",
-               width: int = 1280, height: int = 860) -> bool:
-    try:
-        import webview  # type: ignore
-    except ImportError:
-        log.error("[launch_gui] pywebview não instalado "
-                  "(pip install pywebview)")
-        return False
+  .badge { display:inline-block; padding:2px 8px; border-radius:10px;
+           font-size:.72rem; font-weight:600; }
+  .badge.sent     { background:#2d1416; color:#ffa198; border:1px solid #8b2424; }
+.badge.received { background:#0d2818; color:#7ee787; border:1px solid #238636; }
+  .badge.self     { background:#2d2200; color:#e3b341; border:1px solid #9e6a03; }
+  .badge.pending  { background:#2d2200; color:#e3b341; border:1px solid #9e6a03; }
+  .badge.confirmed{ background:#0d2818; color:#7ee787; border:1px solid #238636; }
+  .badge.behind   { background:#2d2200; color:#e3b341; border:1px solid #9e6a03; }
+  .badge.trusted  { background:#1f2d1f; color:#7ee787; border:1px solid #238636; }
+  .badge.banned   { background:#2d1416; color:#ffa198; border:1px solid #8b2424; }
 
-    if chain is not None:
-        set_chain(chain)
+  .sync-card {
+    background: linear-gradient(135deg, #0d1d2f 0%, #161b22 100%);
+    border: 2px solid #1f6feb;
+    border-radius: 8px;
+    padding: 18px;
+    margin-bottom: 14px;
+  }
+  .sync-card h2 {
+    font-size: .9rem; color: #58a6ff; text-transform: uppercase;
+    letter-spacing: .05em; margin-bottom: 14px;
+  }
+  .sync-actions { display: flex; gap: 10px; flex-wrap: wrap; }
+  .sync-progress { margin-top: 16px; display: none; }
+.sync-progress.show { display: block; }
+  .sync-stats {
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px;
+  }
+  @media (max-width: 640px) { .sync-stats { grid-template-columns: 1fr; } }
+  .sync-stat {
+    background: #0d1117; border: 1px solid #21262d;
+    border-radius: 6px; padding: 10px 12px;
+  }
+  .sync-stat .lbl { font-size: .7rem; color: #8b949e; text-transform: uppercase; }
+  .sync-stat .val { font-size: 1.15rem; font-weight: 600;
+                    color: #58a6ff; margin-top: 2px; }
+  .sync-bar-big {
+    margin-top: 16px; height: 18px;
+    background: #21262d; border-radius: 9px; overflow: hidden;
+  }
+  .sync-bar-big > div {
+    height: 100%; width: 0%; background: #58a6ff;
+    transition: width .4s, background .4s;
+  }
+  .sync-status-line {
+    text-align: center; margin-top: 10px;
+    font-size: .9rem; color: #8b949e;
+  }
+  .sync-status-line b { color: #58a6ff; }
 
-    api = WalletApi()
-    gui_url = url or f"http://127.0.0.1:{_web_port()}/wallet"
-    log.info("[launch_gui] abrindo %s", gui_url)
-    try:
-        webview.create_window(title, gui_url,
-                              js_api=api, width=width, height=height)
-        webview.start()
-        return True
-    except Exception as e:
-        log.error("[launch_gui] falhou: %s", e)
-        return False
+  .sync-badge-ok {
+    display: none;
+    margin-top: 16px; padding: 20px;
+    background: linear-gradient(135deg, #0d2818 0%, #0d1d0f 100%);
+border: 3px solid #238636;
+    border-radius: 10px; text-align: center;
+    animation: badgeAppear .6s ease-out;
+  }
+  .sync-badge-ok.show { display: block; }
+  @keyframes badgeAppear {
+    0% { opacity: 0; transform: scale(0.9); }
+    100% { opacity: 1; transform: scale(1); }
+  }
+  .sync-badge-ok .icon { font-size: 2.5rem; }
+  .sync-badge-ok .title {
+    color: #7ee787; font-size: 1.3rem;
+    font-weight: 700; margin-top: 8px;
+    letter-spacing: .05em;
+  }
+  .sync-badge-ok .info {
+    color: #8b949e; font-size: .85rem; margin-top: 8px;
+  }
 
+  .peers-summary {
+    display: flex; gap: 6px; align-items: center;
+    font-size: .75rem; color: #8b949e;
+  }
+  .peers-summary .pill {
+    padding: 1px 6px; border-radius: 8px;
+    background: #21262d;
+  }
+  .peers-summary .pill.warn { background: #2d2200; color: #e3b341; }
+  .peers-summary .pill.err { background: #2d1416; color: #ffa198; }
 
-# ============================================================
-# WalletApi — exposta via pywebview.js_api
-# ============================================================
-class WalletApi:
-    def __init__(self, chain=None):
-        if chain is not None:
-            set_chain(chain)
-        self.chain = _discover_chain()
-        log.info("[WalletApi] instanciada (chain=%s)",
-                 "OK" if self.chain is not None else "ausente")
+  .wallet-hint {
+    font-size: .72rem; color: #8b949e; margin-top: 4px;
+    font-style: italic;
+  }
+.unavailable {
+    background: #2d1416; border: 1px solid #8b2424; color: #ffa198;
+    padding: 10px 14px; border-radius: 6px; font-size: .85rem;
+    margin-top: 10px;
+  }
 
-    # ---------------- helpers internos ----------------
-    def _ss(self):
-        try:
-            import secure_store
-            return secure_store
-        except ImportError:
-            return None
+  .miner-target {
+    font-size:.78rem; transition: color .2s;
+  }
+  .miner-target.idle  { color: #8b949e; }
+  .miner-target.solo  { color: #7ee787; }
+  .miner-target.pool  { color: #79c0ff; }
 
-    def _set_active(self, address: str, pubkey: str, priv_hex: str = "") -> None:
-        global _active_wallet
-        _active_wallet = {
-            "address": address,
-            "pubkey": pubkey,
-            "priv_hex": priv_hex,
+  /* gate info box */
+  .gate-info {
+    background:#0d1117; border:1px solid #21262d; border-radius:6px;
+    padding:10px 12px; margin-top:10px; font-size:.78rem;
+  }
+  .gate-info .gl { color:#8b949e; }
+  .gate-info .gv { color:#e6edf3; font-weight:600; }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <div class="web-banner">
+    🌐 <b>Versão Web</b> · A carteira fica apenas no seu navegador (criptografada).
+    A SK nunca é armazenada no servidor. Faça backup em <b>💾 Arquivo</b>.
+  </div>
+
+  <div id="forkBanner" class="fork-banner">
+    ⚠️ FORK DETECTADO — o nó está em reorg. Miner pausado até sincronizar.
+  </div>
+
+  <header>
+<h1>🔷 <span>BRN</span> Wallet <span style="font-size:.7rem;color:#8b949e;">v3.23 web</span></h1>
+    <div class="topbar">
+      <div class="topbar-item">
+        <span class="dot" id="dot"></span>
+        <span id="statusTxt">Conectando…</span>
+      </div>
+      <div class="topbar-item">
+        <span class="mode-badge unknown" id="modeBadge">—</span>
+      </div>
+      <div class="topbar-item" title="Gate de mineração do servidor">
+        <span class="topbar-label">Miner:</span>
+        <span class="gate-badge block" id="gateBadge">—</span>
+      </div>
+      <div class="topbar-item">
+        <span class="topbar-label">Sync:</span>
+        <div class="sync-bar"><div id="syncBar"></div></div>
+        <span class="topbar-strong" id="syncPct" style="color:#3fb950;">100%</span>
+      </div>
+      <div class="topbar-item">
+        <span class="topbar-label">Peers:</span>
+        <span class="topbar-strong" id="peerCount">0</span>
+        <span id="peerScoreSummary" class="peers-summary"></span>
+</div>
+      <div class="topbar-item" title="BTC → BRN (onramp)">
+        <span class="topbar-label">BTC→BRN</span>
+        <span id="brOnramp">⚪</span>
+      </div>
+      <div class="topbar-item" title="BRN → BTC (offramp)">
+        <span class="topbar-label">BRN→BTC</span>
+        <span id="brOfframp">⚪</span>
+      </div>
+    </div>
+  </header>
+
+  <div class="tabs">
+    <button class="tab" data-tab="explorer">🔍 Explorador</button>
+    <button class="tab" data-tab="carteira">💼 Carteira</button>
+    <button class="tab" data-tab="enviar">📤 Enviar</button>
+    <button class="tab" data-tab="verificar">🔎 Verificar</button>
+    <button class="tab" data-tab="bridge">🌉 Bridge</button>
+    <button class="tab" data-tab="arquivo">💾 Arquivo</button>
+  </div>
+
+  <!-- ============ EXPLORADOR ============ -->
+  <div class="panel active" id="p-explorer">
+
+    <div class="sync-card">
+      <h2>🔄 Sincronização da Blockchain</h2>
+
+      <div class="sync-actions">
+        <button class="btn" id="bSyncCheck">🔍 Verificar Conexão</button>
+<button class="btn p big" id="bSyncStart">▶️ Iniciar Sincronização</button>
+        <button class="btn danger" id="bSyncStop" style="display:none;">⏹️ Parar</button>
+      </div>
+
+      <div class="msg" id="mSync"></div>
+
+      <div class="sync-progress" id="syncProgress">
+        <div class="sync-stats">
+          <div class="sync-stat">
+            <div class="lbl">Blocos baixados</div>
+            <div class="val" id="syncHeight">0</div>
+          </div>
+          <div class="sync-stat">
+            <div class="lbl">Alvo (peer)</div>
+            <div class="val" id="syncTarget">0</div>
+          </div>
+          <div class="sync-stat">
+            <div class="lbl">Peers</div>
+            <div class="val" id="syncPeers">0</div>
+          </div>
+        </div>
+
+        <div class="sync-bar-big">
+          <div id="syncProgressBar"></div>
+        </div>
+        <div class="sync-status-line">
+          <b id="syncPercent">0%</b>
+          <span id="syncStatusText" style="margin-left:10px;">—</span>
+</div>
+
+        <div class="sync-badge-ok" id="syncBadgeOk">
+          <div class="icon">✅</div>
+          <div class="title">BLOCKCHAIN SINCRONIZADA</div>
+          <div class="info" id="syncCompleteInfo">—</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Estado do nó</h2>
+      <div class="grid3">
+        <div class="stat"><div class="lbl">Altura</div><div class="val" id="eHeight">—</div></div>
+        <div class="stat"><div class="lbl">Mempool</div><div class="val" id="eMempool">—</div></div>
+        <div class="stat"><div class="lbl">Dificuldade</div><div class="val" id="eDiff">—</div></div>
+        <div class="stat"><div class="lbl">UTXOs</div><div class="val" id="eUtxos">—</div></div>
+        <div class="stat"><div class="lbl">Recompensa</div><div class="val" id="eReward">—</div></div>
+        <div class="stat"><div class="lbl">Peers</div><div class="val" id="ePeers">—</div></div>
+      </div>
+      <div class="gate-info" id="gateInfo" style="display:none;">
+<div><span class="gl">Mineração liberada:</span> <span class="gv" id="giAllowed">—</span></div>
+        <div><span class="gl">Motivo:</span> <span class="gv" id="giReason">—</span></div>
+        <div><span class="gl">Fila bootstrap:</span> <span class="gv" id="giQueue">—</span></div>
+      </div>
+      <div class="row">
+        <button class="btn p" id="bRefreshExp">🔄 Atualizar</button>
+      </div>
+      <div class="msg" id="mExp"></div>
+    </div>
+
+    <div class="card" id="peersCard" style="display:none;">
+      <h2>
+        👥 Peers conhecidos (<span id="peersTableCount">0</span>)
+        <button class="btn sm" id="bRefreshPeers">🔄</button>
+      </h2>
+      <table>
+        <thead>
+          <tr>
+            <th>Endereço</th>
+            <th>Altura</th>
+            <th>Δ local</th>
+            <th>Última vez</th>
+          </tr>
+        </thead>
+        <tbody id="tbodyPeers">
+          <tr><td colspan="4" style="color:#8b949e;">—</td></tr>
+        </tbody>
+      </table>
+</div>
+
+    <div class="card">
+      <h2>Últimos blocos (clique para detalhar)</h2>
+      <table>
+        <thead>
+          <tr><th>#</th><th>Hash</th><th>Timestamp</th><th>Txs</th><th>Dif.</th></tr>
+        </thead>
+        <tbody id="tbodyBlocks">
+          <tr><td colspan="5" style="color:#8b949e;font-style:italic;">Carregando…</td></tr>
+        </tbody>
+      </table>
+      <div id="divBtnsBlocos" class="row" style="margin-top:10px;">
+        <button class="btn" id="bVerMaisBlocos">⬇ Carregar mais 50 blocos</button>
+        <button class="btn p" id="bVerTodosBlocos">Carregar TODOS os blocos</button>
+      </div>
+    </div>
+
+    <div class="card" id="cardDetail" style="display:none;">
+      <h2>Detalhes do bloco <span id="dHeight" style="color:#58a6ff;">#</span></h2>
+      <div class="grid3">
+        <div class="stat"><div class="lbl">Hash</div><div class="val" id="dHash" style="font-size:.75rem;"></div></div>
+        <div class="stat"><div class="lbl">Prev hash</div><div class="val" id="dPrev" style="font-size:.75rem;"></div></div>
+<div class="stat"><div class="lbl">Merkle</div><div class="val" id="dMerkle" style="font-size:.75rem;"></div></div>
+        <div class="stat"><div class="lbl">Nonce</div><div class="val" id="dNonce">—</div></div>
+        <div class="stat"><div class="lbl">Dificuldade</div><div class="val" id="dDiff">—</div></div>
+        <div class="stat"><div class="lbl">Txs</div><div class="val" id="dTxs">—</div></div>
+      </div>
+      <h2 style="margin-top:14px;">Transações</h2>
+      <table>
+        <thead><tr><th>TXID</th><th>Outputs</th></tr></thead>
+        <tbody id="tbodyTxs"><tr><td colspan="2" style="color:#8b949e;">—</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- ============ CARTEIRA ============ -->
+  <div class="panel" id="p-carteira">
+    <div class="card">
+      <h2>Minha carteira</h2>
+      <div class="row">
+        <button class="btn p" id="bGerar">🎲 Gerar nova</button>
+        <button class="btn" id="bAtualizar">🔄 Atualizar saldo</button>
+      </div>
+
+      <div id="walletBox" style="display:none;">
+<label>Endereço</label>
+        <span class="addr" id="wAddr">—</span>
+
+        <label>Saldo</label>
+        <div class="stat" style="margin-top:4px;">
+          <div class="val" id="wSaldo">— BRN</div>
+        </div>
+
+        <label>Chave privada (clique para revelar)</label>
+        <span class="addr" id="wPriv" style="cursor:pointer;filter:blur(4px);">—</span>
+
+        <label>Chave pública</label>
+        <span class="addr" id="wPub">—</span>
+
+        <div class="stat" style="margin-top:12px;border-color:#238636;">
+          <div class="lbl">⛏️ Minerando para</div>
+          <div class="val miner-target idle" id="minerTarget">— (parado)</div>
+        </div>
+      </div>
+
+      <div class="msg" id="mCart"></div>
+    </div>
+
+    <div class="card">
+      <h2>
+        Minhas transações
+        <span style="display:flex;gap:6px;">
+          <button class="btn sm" id="bMyTxs50">50</button>
+          <button class="btn sm" id="bMyTxs200">200</button>
+          <button class="btn sm" id="bMyTxs500">500</button>
+</span>
+      </h2>
+      <table>
+        <thead>
+          <tr>
+            <th>Direção</th>
+            <th>TXID</th>
+            <th>Valor (BRN)</th>
+            <th>Status</th>
+            <th>Bloco</th>
+          </tr>
+        </thead>
+        <tbody id="tbodyMyTxs">
+          <tr><td colspan="5" style="color:#8b949e;">—</td></tr>
+        </tbody>
+      </table>
+      <div class="row"><button class="btn" id="bMyTxs">🔄 Atualizar</button></div>
+    </div>
+  </div>
+
+  <!-- ============ ENVIAR ============ -->
+  <div class="panel" id="p-enviar">
+    <div class="card">
+      <h2>Enviar BRN</h2>
+      <label>De</label>
+      <input id="txFrom" readonly placeholder="brn1...">
+      <label>Para</label>
+      <input id="txTo" placeholder="brn1...">
+      <label>Valor (BRN) — até 8 casas decimais (ex: 0.29)</label>
+      <input id="txAmount" type="text"
+             inputmode="decimal"
+             placeholder="1.5"
+             autocomplete="off">
+      <div class="row">
+        <button class="btn p" id="bEnviar">📤 Enviar</button>
+</div>
+      <div class="msg" id="mEnviar"></div>
+    </div>
+
+    <div class="card">
+      <h2>Mineração</h2>
+      <div class="row">
+        <button class="btn p" id="bMinerar">⛏️ Minerar Local</button>
+        <button class="btn p" id="bMinerarPool" style="background:#1f6feb;border-color:#388bfd;">🌐 Minerar Pool</button>
+      </div>
+
+      <div class="mining-box" id="miningInfo">
+        <div>⛏️ <b>Minerando LOCAL</b> para <code id="miningAddr" style="font-size:.72rem;"></code></div>
+        <div style="margin-top:4px;">
+          Blocos minerados: <b id="miningCount">0</b> ·
+          Último: <b id="miningLast">—</b> ·
+          Tempo: <b id="miningUptime">0s</b> ·
+          <span style="color:#7ee787">⚡ <b id="miningHashrate">0.00</b> kH/s</span>
+        </div>
+      </div>
+
+      <div class="mining-box" id="poolInfo" style="background:#0d1d2f;border-color:#1f6feb;color:#79c0ff;">
+        <div>🌐 <b>Minerando no POOL</b> (<span id="poolUrl">—</span>)</div>
+        <div style="margin-top:4px;">
+Miner ID: <code id="poolMinerId" style="font-size:.72rem;">—</code> ·
+          Job: <b id="poolJobH">—</b>
+        </div>
+        <div style="margin-top:4px;">
+          Shares: <b style="color:#7ee787"><span id="poolSharesOk">0</span>/<span id="poolSharesTotal">0</span></b> ·
+          Blocks: <b id="poolBlocks">0</b> ·
+          <span style="color:#7ee787">⚡ <b id="poolHashrate">0.00</b> kH/s</span>
+        </div>
+        <div style="margin-top:4px;border-top:1px solid #21262d;padding-top:4px;font-size:0.75rem;">
+          Dificuldade do Share (Vardiff): <b id="poolShareDiff" style="color:#e3b341;">—</b>
+        </div>
+      </div>
+
+      <div class="msg" id="mMine"></div>
+      <div class="msg" id="mPool"></div>
+    </div>
+  </div>
+
+  <!-- ============ VERIFICAR ============ -->
+  <div class="panel" id="p-verificar">
+    <div class="card">
+      <h2>🔎 Verificar se uma transação chegou</h2>
+      <p style="color:#8b949e;font-size:.82rem;margin-bottom:8px;">
+        Cole o TXID e o endereço de destino para confirmar se a transação chegou.
+</p>
+
+      <label>TXID da transação</label>
+      <input id="verTxid" placeholder="ex: 3f4a5b6c7d8e...">
+
+      <label>Endereço BRN de destino</label>
+      <input id="verAddr" placeholder="brn1...">
+
+      <div class="row">
+        <button class="btn p" id="bVerificar">🔎 Verificar</button>
+        <button class="btn" id="bVerificarMeu">👤 Usar meu endereço</button>
+        <button class="btn" id="bVerificarUltimo">📋 Último TX enviado</button>
+      </div>
+
+      <div class="msg" id="mVerificar"></div>
+
+      <div id="verResult" style="display:none;margin-top:14px;">
+        <div class="grid3">
+          <div class="stat"><div class="lbl">Chegou?</div><div class="val" id="vrChegou">—</div></div>
+          <div class="stat"><div class="lbl">Status</div><div class="val" id="vrStatus">—</div></div>
+          <div class="stat"><div class="lbl">Valor</div><div class="val" id="vrValor">—</div></div>
+          <div class="stat"><div class="lbl">Confirmações</div><div class="val" id="vrConf">—</div></div>
+<div class="stat"><div class="lbl">Bloco</div><div class="val" id="vrBloco">—</div></div>
+          <div class="stat"><div class="lbl">Detalhe</div><div class="val" id="vrMsg" style="font-size:.75rem;">—</div></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Consultar status por TXID</h2>
+      <label>TXID</label>
+      <input id="txStatusId" placeholder="Cole o TXID para ver pending/confirmed">
+      <div class="row">
+        <button class="btn" id="bTxStatus">🔍 Consultar status</button>
+      </div>
+      <div class="msg" id="mTxStatus"></div>
+    </div>
+  </div>
+
+  <!-- ============ BRIDGE ============ -->
+  <div class="panel" id="p-bridge">
+    <div class="card">
+      <h2>Status da bridge BTC ↔ BRN</h2>
+      <div class="grid3">
+        <div class="stat"><div class="lbl">Onramp (BTC→BRN)</div><div class="val" id="brOnState">—</div></div>
+        <div class="stat"><div class="lbl">Offramp (BRN→BTC)</div><div class="val" id="brOffState">—</div></div>
+<div class="stat"><div class="lbl">Taxa</div><div class="val" id="brRate">—</div></div>
+        <div class="stat"><div class="lbl">Cofre BTC</div><div class="val" id="brCofreBtc" style="font-size:.75rem;">—</div></div>
+        <div class="stat"><div class="lbl">Processados</div><div class="val" id="brProc">—</div></div>
+        <div class="stat"><div class="lbl">Última sync</div><div class="val" id="brSync" style="font-size:.8rem;">—</div></div>
+      </div>
+      <div class="row">
+        <button class="btn p" id="bBridgeRefresh">🔄 Atualizar</button>
+      </div>
+      <div class="msg" id="mBridge"></div>
+    </div>
+
+    <div class="card">
+      <h2>Conversão BTC ↔ BRN</h2>
+      <div class="unavailable" style="background:#0d1d2f;border-color:#1f6feb;color:#79c0ff;">
+        ℹ️ Este nó <b>não expõe</b> os endpoints <code>/api/l2/quote</code> nem
+        <code>/api/l2/list</code>. A bridge BTC→BRN está disponível somente
+        via <b>GUI desktop</b> (<code>main.py</code>) ou via <code>bridge_manager.py</code>
+embarcado no Origin. O status acima (onramp/offramp/taxa) é lido de
+        <code>/api/sync-info</code>.
+      </div>
+    </div>
+  </div>
+
+  <!-- ============ ARQUIVO ============ -->
+  <div class="panel" id="p-arquivo">
+    <div class="card">
+      <h2>💾 Salvar na sessão (localStorage)</h2>
+      <p style="color:#8b949e;font-size:.82rem;margin-bottom:8px;">
+        Criptografa a carteira com sua senha e guarda no navegador.
+        <b>Não sincroniza entre navegadores.</b> Para backup portátil, use .json abaixo.
+      </p>
+      <label>Nome</label>
+      <input id="svName" placeholder="minha_carteira">
+      <label>Senha (mín. 8 caracteres)</label>
+      <input id="svPass" type="password" placeholder="••••••••">
+      <div class="row"><button class="btn p" id="bSalvar">💾 Salvar</button></div>
+      <div class="msg" id="mSalvar"></div>
+    </div>
+
+    <div class="card">
+      <h2>📂 Carregar da sessão</h2>
+      <label>Arquivos salvos</label>
+      <select id="ldList"><option value="">— carregando —</option></select>
+<div class="wallet-hint">Ou digite o nome abaixo</div>
+      <label>Nome</label>
+      <input id="ldName" placeholder="minha_carteira">
+      <label>Senha</label>
+      <input id="ldPass" type="password" placeholder="••••••••">
+      <div class="row">
+        <button class="btn" id="bListar">🔄 Listar</button>
+        <button class="btn p" id="bCarregar">📂 Carregar</button>
+      </div>
+      <div class="msg" id="mCarregar"></div>
+    </div>
+
+    <div class="card">
+      <h2>📥 Backup em arquivo .json</h2>
+      <p style="color:#8b949e;font-size:.82rem;margin-bottom:8px;">
+        Baixe um arquivo criptografado. Use em qualquer navegador/máquina
+        com a mesma senha. <b>Guarde bem</b> — sem ele, você perde a carteira
+        se o navegador for limpo.
+      </p>
+      <div class="row">
+        <button class="btn" id="bDownload">⬇️ Baixar .json</button>
+        <button class="btn" id="bImportBtn">⬆️ Importar .json</button>
+        <input type="file" id="bImportFile" accept=".json,application/json" style="display:none;">
+</div>
+      <div class="msg" id="mBackup"></div>
+    </div>
+  </div>
+
+  <div class="footer">BRN Wallet v3.23 (web) · <span id="apiLbl">—</span></div>
+</div>
+
+<script>
+"use strict";
+
+// ============================================================
+// ESTADO GLOBAL
+// ============================================================
+let wallet = { address:"", private_key:"", public_key:"" };
+let miningRunning = false;
+let miningBusy = false;
+let lastSentTxid = "";
+let syncTimer = null;
+let syncMode = "idle";
+let myTxsLimit = 50;
+
+let _blockCursor = null;
+let _allBlocksLoaded = false;
+let _blocksLoading = false;
+
+const TAB_KEY = "brn_wallet_last_tab";
+const DEFAULT_TAB = "explorer";
+const LS_LIST_KEY = "brn_wallet_list_v1";
+const LS_WALLET_PREFIX = "brn_wallet_v1_";
+
+// ============================================================
+// HELPERS
+// ============================================================
+const $ = id => document.getElementById(id);
+
+function msg(id, text, type = "info", autoHideMs = 0) {
+const el = $(id);
+  if (!el) return;
+  el.textContent = text;
+  el.className = "msg show " + type;
+  if (autoHideMs) setTimeout(() => { el.className = "msg"; }, autoHideMs);
+}
+function clearMsg(id) { const el = $(id); if (el) el.className = "msg"; }
+
+function fmtBRN(v) {
+  const n = Number(v) || 0;
+  return n.toFixed(8).replace(/\.?0+$/, "") + " BRN";
+}
+function shortHash(h, n = 14) { return (h || "").slice(0, n) + "…"; }
+function fmtUptime(sec) {
+  sec = Number(sec) || 0;
+  if (sec < 60)   return sec + "s";
+  if (sec < 3600) return Math.floor(sec / 60) + "m " + (sec % 60) + "s";
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  return h + "h " + m + "m";
+}
+function fmtAgo(ts) {
+  if (!ts) return "—";
+  const diff = Math.max(0, Date.now() / 1000 - ts);
+  if (diff < 60) return Math.floor(diff) + "s";
+  if (diff < 3600) return Math.floor(diff / 60) + "m";
+  if (diff < 86400) return Math.floor(diff / 3600) + "h";
+  return Math.floor(diff / 86400) + "d";
+}
+function esc(s) {
+if (s == null) return "";
+  return String(s).replace(/[&<>"']/g, c => ({
+    "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;"
+  }[c]));
+}
+
+// ============================================================
+// HTTP HELPERS
+// ============================================================
+async function _getJSONOnce(url, timeoutMs) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const r = await fetch(url, {signal: ctrl.signal});
+    if (!r.ok) {
+      let errMsg = `HTTP ${r.status}`;
+      try {
+        const e = await r.json();
+        if (e.msg) errMsg = e.msg;
+        else if (e.error) errMsg = e.error;
+      } catch (_) {}
+      throw new Error(errMsg);
+    }
+    return await r.json();
+  } finally { clearTimeout(timer); }
+}
+
+async function _postJSONOnce(url, body, timeoutMs) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const r = await fetch(url, {
+method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(body || {}),
+      signal: ctrl.signal,
+    });
+    let data;
+    try { data = await r.json(); } catch { data = {}; }
+    if (!r.ok) {
+      throw new Error(data.msg || data.error || `HTTP ${r.status}`);
+    }
+    return data;
+  } finally { clearTimeout(timer); }
+}
+
+async function getJSON(url, timeoutMs = 8000) {
+  return _getJSONOnce(url, timeoutMs);
+}
+async function postJSON(url, body, timeoutMs = 20000) {
+  return _postJSONOnce(url, body, timeoutMs);
+}
+
+// ============================================================
+// CRIPTOGRAFIA (Web Crypto API)
+// ============================================================
+async function _deriveKey(password, salt) {
+  const enc = new TextEncoder();
+  const keyMaterial = await crypto.subtle.importKey(
+    "raw", enc.encode(password), "PBKDF2", false, ["deriveKey"]
+  );
+  return await crypto.subtle.deriveKey(
+    {name: "PBKDF2", salt, iterations: 200000, hash: "SHA-256"},
+keyMaterial,
+    {name: "AES-GCM", length: 256},
+    false,
+    ["encrypt", "decrypt"]
+  );
+}
+
+async function encryptWallet(data, password) {
+  const enc = new TextEncoder();
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const key = await _deriveKey(password, salt);
+  const ct = await crypto.subtle.encrypt(
+    {name: "AES-GCM", iv}, key, enc.encode(JSON.stringify(data))
+  );
+  return {
+    v: 1,
+    algo: "AES-256-GCM/PBKDF2-SHA256",
+    salt: _b64(salt),
+    iv: _b64(iv),
+    ct: _b64(new Uint8Array(ct)),
+  };
+}
+
+async function decryptWallet(encrypted, password) {
+  if (encrypted.v !== 1) throw new Error("Formato desconhecido (v" + encrypted.v + ")");
+  const salt = _unb64(encrypted.salt);
+  const iv = _unb64(encrypted.iv);
+  const ct = _unb64(encrypted.ct);
+  const key = await _deriveKey(password, salt);
+  const pt = await crypto.subtle.decrypt({name: "AES-GCM", iv}, key, ct);
+  return JSON.parse(new TextDecoder().decode(pt));
+}
+
+function _b64(u8) {
+  let s = "";
+  for (let i = 0; i < u8.length; i++) s += String.fromCharCode(u8[i]);
+  return btoa(s);
+}
+function _unb64(s) {
+  const bin = atob(s);
+  const u8 = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+  return u8;
+}
+
+// ============================================================
+// LOCALSTORAGE WALLET MANAGEMENT
+// ============================================================
+function listWalletsLocal() {
+  try {
+    const arr = JSON.parse(localStorage.getItem(LS_LIST_KEY) || "[]");
+    return Array.isArray(arr) ? arr.map(n => ({name: n})) : [];
+  } catch { return []; }
+}
+
+function _saveWalletListLocal(names) {
+  localStorage.setItem(LS_LIST_KEY, JSON.stringify(Array.from(new Set(names))));
+}
+
+async function saveWalletLocal(name, password, data) {
+  if (!name || !password) return {ok: false, msg: "Nome/senha vazios"};
+  if (password.length < 8) return {ok: false, msg: "Senha muito curta (min 8)"};
+  try {
+    const enc = await encryptWallet(data, password);
+localStorage.setItem(LS_WALLET_PREFIX + name, JSON.stringify(enc));
+    const list = listWalletsLocal().map(w => w.name);
+    if (!list.includes(name)) {
+      list.push(name);
+      _saveWalletListLocal(list);
+    }
+    return {ok: true, name, msg: "Salvo localmente"};
+  } catch (e) {
+    return {ok: false, msg: "Erro ao criptografar: " + e.message};
+  }
+}
+
+async function loadWalletLocal(name, password) {
+  const raw = localStorage.getItem(LS_WALLET_PREFIX + name);
+  if (!raw) return {ok: false, msg: "Carteira '" + name + "' não encontrada"};
+  try {
+    const enc = JSON.parse(raw);
+    const data = await decryptWallet(enc, password);
+    return {ok: true, address: data.address, private_key: data.private_key, public_key: data.public_key};
+  } catch (e) {
+    return {ok: false, msg: "Senha incorreta ou dados corrompidos"};
+  }
+}
+
+// ============================================================
+// SHIM — mapeia métodos para endpoints REAIS (testados 2026-11-22)
+// ============================================================
+async function api(method, ...args) {
+  try {
+    switch (method) {
+      case "get_experiment_variant": return {variant: "A"};
+      case "log_exposure": return {ok: true};
+
+      case "node_status": {
+        const r = await getJSON("/api/status");
+        // server.py retorna {difficulty, fast_sync_active, ..., mining_allowed}
+        // NÃO retorna `success`, então ok baseado em campos presentes
+        const ok = typeof r.height === "number";
+        return {...r, ok};
+      }
+
+      case "health":
+        return await getJSON("/health");
+
+      case "sync_info":
+        return await getJSON("/api/sync-info");
+
+      case "sync_status":
+        return await getJSON("/api/sync/status");
+
+      case "mine_gate":
+        return await getJSON("/api/mine/gate");
+
+      // [FIX v3.23] /api/peers retorna {ok, count, active, peers:[...]}
+      case "peers_list":
+        return await getJSON("/api/peers");
+
+      case "generate_wallet": {
+        const r = await postJSON("/api/nova-carteira", {});
+if (r.success) {
+          return {ok: true, address: r.address, private_key: r.private_key, public_key: r.public_key};
         }
+        return {ok: false, erro: r.error || "falha"};
+      }
 
-    def _clear_active(self) -> None:
-        global _active_wallet
-        _active_wallet = {}
+      case "portfolio": {
+        const r = await getJSON("/api/portfolio/" + encodeURIComponent(args[0]));
+        const p = r.portfolio || {};
+        return {ok: true, BRN: p.BRN || 0, KYC: p.KYC || 0};
+      }
 
-    def _require_unlocked(self) -> dict | None:
-        if not _active_wallet.get("address"):
-            return {"ok": False, "msg": "carteira bloqueada — desbloqueie primeiro"}
-        if not _active_wallet.get("priv_hex"):
-            return {"ok": False,
-                    "msg": "SK não disponível em memória — re-desbloqueie"}
-        return None
+      case "minhas_txs": {
+        const limit = args[1] || 50;
+        return await getJSON("/api/minhas-txs/" + encodeURIComponent(args[0]) + "?limit=" + limit);
+      }
 
-    def _backup_current_wallet(self) -> str:
-        p = BASE_DIR / "current_wallet.json"
-        if not p.exists():
-            return ""
-        try:
-            bak = BASE_DIR / f"current_wallet.json.bak.{int(time.time())}"
-            bak.write_bytes(p.read_bytes())
-            return str(bak)
-        except Exception as e:
-            log.warning("[WalletApi] backup falhou: %s", e)
-            return ""
+      case "transfer": {
+        return await postJSON("/api/transfer", {
+          from: args[0],
+          to: args[1],
+          asset_id: args[2] || "BRN",
+          amount: args[3],
+          private_key: args[4],
+          public_key: args[5] || "",
+        });
+      }
 
-    # ---------------- detecção (vê .enc E .json) ----------------
-    def has_wallet(self) -> dict:
-        enc_file = BASE_DIR / "current_wallet.enc"
-        json_file = BASE_DIR / "current_wallet.json"
-        if enc_file.exists():
-            return {"exists": True, "path": str(enc_file),
-                    "source": "current_wallet.enc"}
-        if json_file.exists():
-            return {"exists": True, "path": str(json_file),
-                    "source": "current_wallet.json"}
-        return {"exists": False, "path": "", "source": "none"}
+      case "mining_status":
+        return await getJSON("/api/miner/status");
 
-    def get_active_wallet(self) -> dict:
-        if _active_wallet.get("address"):
-            return {"ok": True, "address": _active_wallet["address"],
-                    "pubkey": _active_wallet.get("pubkey", "")}
-        return {"ok": False, "address": "", "pubkey": ""}
+      case "start_mining": {
+        return await postJSON("/api/miner/start", {
+validator_address: args[0],
+          address: args[0],
+          miner_pubkey: args[1],
+        });
+      }
 
-    # ---------------- geração ----------------
-    def generate_wallet(self, password: str = "") -> dict:
-        try:
-            from wallet import Wallet
-        except ImportError as e:
-            return {"ok": False, "msg": f"wallet indisponível: {e}",
-                    "saved": False, "sk_installed": False,
-                    "warnings": [], "errors": []}
+      case "stop_mining":
+        return await postJSON("/api/miner/stop", {});
 
-        warnings: list = []
-        errors: list = []
+      // Pool local (cliente embutido)
+      case "pool_status": {
+        return await getJSON("/api/pool/local_status");
+      }
 
-        backup_path = self._backup_current_wallet()
-        if backup_path:
-            warnings.append(f"carteira anterior salva em {backup_path}")
+      case "pool_start_mining": {
+        return await postJSON("/api/pool/start_local", {
+          address: args[0],
+          pubkey: args[1],
+        });
+      }
 
-        w = Wallet()
-        address = w.address
-        priv_hex = w.priv_hex
-        pubkey = w.pub_hex
-        saved = False
+      case "pool_stop_mining": {
+        return await postJSON("/api/pool/stop_local", {});
+      }
 
-        if password:
-            ss = self._ss()
-            if ss is None:
-                warnings.append("secure_store indisponível — carteira NÃO salva")
-            else:
-                try:
-                    r = ss.save_current_wallet(password, {
-                        "address": address,
-                        "private_key": priv_hex,
-                        "public_key": pubkey,
-                    })
-                    ok_saved = ((r is None) or
-                                (isinstance(r, dict) and r.get("ok", False)))
-                    if ok_saved:
-                        saved = True
-                    else:
-                        warnings.append(f"save_current_wallet: {r}")
-                except Exception as e:
-                    warnings.append(f"save_current_wallet exception: {e}")
-        else:
-            warnings.append("sem senha — carteira volátil (não salva em disco)")
+      case "verificar_recebimento": {
+        const [addr, txid] = args;
+        return await getJSON("/api/verificar-recebimento/"
+          + encodeURIComponent(addr) + "/" + encodeURIComponent(txid));
+      }
 
-        sk_ok, sk_err = _install_sk_on_chain(priv_hex)
-        if not sk_ok:
-            errors.append(f"sk_install: {sk_err}")
-        else:
-            self._set_active(address, pubkey, priv_hex)
+      case "tx_status":
+        return await getJSON("/api/tx-status/" + encodeURIComponent(args[0]));
 
-        is_success = saved if password else True
-        log.info("[WalletApi] generate_wallet addr=%s… saved=%s sk_ok=%s",
-                 address[:16], saved, sk_ok)
+      case "save_wallet":
+        return await saveWalletLocal(args[0], args[1], {
+address: args[2], private_key: args[3], public_key: args[4],
+        });
 
-        return {
-            "ok": is_success,
-            "address": address,
-            "private_key": priv_hex,
-            "public_key": pubkey,
-            "saved": saved,
-            "sk_installed": sk_ok,
-            "msg": ("Carteira salva com sucesso." if saved
-                    else (warnings[0] if warnings else "Erro ao salvar")),
-            "warnings": warnings,
-            "errors": errors,
-        }
+      case "load_wallet":
+        return await loadWalletLocal(args[0], args[1]);
 
-    # ---------------- importação ----------------
-    def import_wallet(self, password: str, private_key_hex: str) -> dict:
-        if not password or len(password) < 8:
-            return {"ok": False,
-                    "msg": "A senha deve ter pelo menos 8 caracteres."}
-        sk_hex = (private_key_hex or "").strip()
-        if not sk_hex or len(sk_hex) != 64:
-            return {"ok": False,
-                    "msg": "Chave privada inválida (deve ter 64 caracteres hex)."}
-        try:
-            int(sk_hex, 16)
-        except ValueError:
-            return {"ok": False,
-                    "msg": "A chave privada contém caracteres não-hexadecimais."}
+      case "list_wallets":
+        return listWalletsLocal();
 
-        try:
-            from wallet import Wallet
-            w = Wallet(private_key_hex=sk_hex)
-            address = w.address
-            pubkey = w.pub_hex
-        except Exception as e:
-            return {"ok": False,
-                    "msg": f"Erro ao derivar endereço da chave: {e}"}
+      // [CONFIRMADO 200] /api/blocks?start=&limit=
+      case "list_blocks":
+        return await getJSON("/api/blocks?start=" + args[0] + "&limit=" + args[1]);
 
-        ss = self._ss()
-        if ss is None:
-            return {"ok": False, "msg": "secure_store indisponível"}
+      // [CONFIRMADO 200] /api/block/<h>
+      case "get_block": {
+        const r = await getJSON("/api/block/" + args[0]);
+        return {ok: true, block: r};
+      }
 
-        try:
-            r = ss.save_current_wallet(password, {
-                "address": address, "private_key": sk_hex,
-                "public_key": pubkey,
-            })
-            if r is None or (isinstance(r, dict) and r.get("ok", False)):
-                sk_ok, _ = _install_sk_on_chain(sk_hex)
-                if sk_ok:
-                    self._set_active(address, pubkey, sk_hex)
-                return {"ok": True, "address": address,
-                        "sk_installed": sk_ok,
-                        "msg": "Carteira importada e salva com sucesso!"}
-            return {"ok": False, "msg": f"Falha ao salvar: {r}"}
-        except Exception as e:
-            return {"ok": False, "msg": f"Erro ao salvar: {e}"}
+      // [CONFIRMADO 200] /api/latest (array de blocos)
+      case "latest_blocks":
+        return await getJSON("/api/latest");
 
-    def save_wallet(self, password: str, data: dict) -> dict:
-        return self.import_wallet(password, (data or {}).get("private_key", ""))
+      default:
+        return {ok: false, msg: "Método não mapeado: " + method};
+    }
+  } catch (e) {
+    return {ok: false, msg: e.message, erro: e.message};
+  }
+}
 
-    def unlock_wallet(self, password: str) -> dict:
-        warnings: list = []
-        errors: list = []
+// ============================================================
+// STATUS DO NÓ
+// ============================================================
+function setDotState(cls) { $("dot").className = "dot " + cls; }
 
-        ss = self._ss()
-        if ss is None:
-            return {"ok": False, "address": "", "sk_installed": False,
-                    "warnings": ["secure_store indisponível"], "errors": []}
-        if not password:
-            return {"ok": False, "address": "", "sk_installed": False,
-                    "warnings": ["senha vazia"], "errors": []}
+function _setGateBadge(allowed, reason) {
+  const el = $("gateBadge");
+  if (!el) return;
+  if (allowed) {
+    el.className = "gate-badge ok";
+    el.textContent = "OK";
+    el.title = "Mineração liberada";
+  } else {
+    el.className = "gate-badge block";
+    el.textContent = "BLOCK";
+    el.title = reason || "Mineração bloqueada";
+  }
+}
 
-        try:
-            data = ss.load_current_wallet(password)
-        except Exception as e:
-            return {"ok": False, "address": "", "sk_installed": False,
-                    "warnings": [], "errors": [f"load exception: {e}"]}
+async function refreshStatus() {
+  try {
+    const s = await api("node_status");
+    if (!s.ok) throw new Error("offline");
 
-        if not isinstance(data, dict) or not data.get("address"):
-            return {"ok": False, "address": "", "sk_installed": False,
-                    "warnings": ["carteira não encontrada ou senha incorreta"],
-                    "errors": []}
+    // Mode badge
+    const badge = $("modeBadge");
+    if (s.rede_descentralizada === true) {
+      badge.className = "mode-badge origin";
+      badge.textContent = "DESCENTRALIZADA";
+    } else if (s.fila_tamanho > 0) {
+      badge.className = "mode-badge origin";
+      badge.textContent = "BOOTSTRAP (" + s.fila_tamanho + "/20)";
+    } else {
+      badge.className = "mode-badge client";
+      badge.textContent = "CLIENTE";
+    }
 
-        address = data["address"]
-        sk_hex = (data.get("private_key", "") or data.get("sk_hex", "")).strip()
-        pubkey = (data.get("public_key", "") or data.get("pubkey", "")).strip()
+    $("eHeight").textContent  = s.height != null ? s.height : "—";
+$("eMempool").textContent = s.mempool != null ? s.mempool : "—";
+    $("eDiff").textContent    = s.difficulty != null ? s.difficulty : "—";
+    $("eUtxos").textContent   = s.utxos != null ? s.utxos : "—";
+    $("ePeers").textContent   = s.peers != null ? s.peers : "—";
+    $("eReward").textContent  = s.reward ? fmtBRN(s.reward / 1e8) : "—";
 
-        if not sk_hex:
-            errors.append("arquivo current_wallet sem private_key")
-            return {"ok": True, "address": address, "pubkey": pubkey,
-                    "sk_installed": False,
-                    "warnings": warnings, "errors": errors}
+    // Gate info
+    _setGateBadge(!!s.mining_allowed, s.mining_gate_reason);
+    const gi = $("gateInfo");
+    if (gi) {
+      gi.style.display = "block";
+      $("giAllowed").textContent = s.mining_allowed ? "✅ SIM" : "❌ NÃO";
+      $("giAllowed").style.color = s.mining_allowed ? "#7ee787" : "#ffa198";
+      $("giReason").textContent = s.mining_gate_reason || "—";
+      $("giQueue").textContent = (s.fila_tamanho || 0) + "/20" +
+        (s.rede_descentralizada ? " (descentralizada)" : " (bootstrap)");
+    }
 
-        try:
-            pubkey_derived, addr_derived = _derive_pubkey_and_address(sk_hex)
-            if not pubkey:
-                pubkey = pubkey_derived
-            if addr_derived != address:
-                errors.append(
-                    f"address no arquivo ({address[:16]}…) "
-                    f"≠ derivado da SK ({addr_derived[:16]}…) — "
-                    f"current_wallet corrompido ou senha errada")
-        except Exception as e:
-            errors.append(f"derivação de pubkey/address: {e}")
+    setDotState("on");
+    $("statusTxt").textContent = "Nó online";
+  } catch (e) {
+    setDotState("off");
+    $("statusTxt").textContent = "Nó offline";
+}
+}
 
-        sk_ok, sk_err = _install_sk_on_chain(sk_hex)
-        if not sk_ok:
-            errors.append(f"sk_install: {sk_err}")
-        else:
-            self._set_active(address, pubkey, sk_hex)
+// ============================================================
+// SYNC INFO
+// ============================================================
+async function refreshSyncInfo() {
+  try {
+    const d = await api("sync_info");
+    if (d.erro) throw new Error(d.erro);
 
-        try:
-            chain = _discover_chain()
-            if chain is not None:
-                utxos = chain.db.get_utxos(address) or []
-                if not utxos:
-                    warnings.append(
-                        "esta carteira não tem UTXOs — saldo 0 até receber BRN")
-        except Exception:
-            pass
+    const sync = d.sync || {};
+    const pct = Number(sync.percent != null ? sync.percent : 100);
+    const peers = sync.peers || 0;
 
-        log.info("[WalletApi] unlock_wallet addr=%s… sk_installed=%s",
-                 address[:16], sk_ok)
-        return {"ok": True, "address": address, "pubkey": pubkey,
-                "sk_installed": sk_ok, "warnings": warnings,
-                "errors": errors}
+    $("syncBar").style.width = pct + "%";
+    $("syncPct").textContent = pct.toFixed(2) + "%";
+    let cor = "#3fb950";
+    if (pct < 99) cor = "#d29922";
+    if (pct < 50) cor = "#f95249";
+    $("syncBar").style.background = cor;
+    $("syncPct").style.color = cor;
 
-    def lock_wallet(self) -> dict:
-        self._clear_active()
-        return {"ok": True}
+    $("peerCount").textContent = peers;
 
-    # ---------------- saldo / UTXOs ----------------
-    def get_balance(self, address: str = "") -> dict:
-        if not address:
-            address = _active_wallet.get("address", "")
-        if not address:
-            return {"success": False, "error": "sem address"}
-        r = _http_get(f"/api/saldo/{address}")
-        if not r.get("_http_failed"):
-            return r
-        chain = _discover_chain()
-        if chain is not None:
-            try:
-                utxos = chain.db.get_utxos(address)
-                total = sum(int(u.get("amount", 0) or 0) for u in utxos)
-                return {"success": True, "address": address,
-                        "balance_sats": total, "balance_brn": total / 1e8}
-            except Exception as e:
-                return {"success": False, "error": str(e)}
-        return {"success": False, "error": "sem chain e sem HTTP"}
+    const onramp  = d.bridge && d.bridge.onramp_ativo;
+    const offramp = d.bridge && d.bridge.offramp_ativo;
+    $("brOnramp").textContent  = onramp  ? "🟢" : "🔴";
+    $("brOfframp").textContent = offramp ? "🟢" : "🔴";
 
-    def get_utxos(self, address: str = "") -> dict:
-        if not address:
-            address = _active_wallet.get("address", "")
-        if not address:
-            return {"ok": False, "msg": "sem address", "utxos": []}
-        chain = _discover_chain()
-        if chain is None:
-            return {"ok": False, "msg": "sem chain", "utxos": []}
-        try:
-            utxos = chain.db.get_utxos(address) or []
-            spent: set = set()
-            try:
-                spent = chain.db.utxos_gastos_na_mempool()
-            except Exception:
-                pass
-            out = []
-            total_spendable = 0
-            total_all = 0
-            for u in utxos:
-                key = (u.get("txid"), int(u.get("vout", 0)))
-                is_spendable = key not in spent
-                amount = int(u.get("amount", 0) or 0)
-                total_all += amount
-                if is_spendable:
-                    total_spendable += amount
-                out.append({**u, "spendable": is_spendable})
-            return {"ok": True, "address": address, "utxos": out,
-                    "total_sats": total_all,
-                    "total_spendable_sats": total_spendable}
-        except Exception as e:
-            return {"ok": False, "msg": str(e), "utxos": []}
+    if ($("brOnState")) {
+      $("brOnState").textContent  = onramp  ? "🟢 Ativo"  : "🔴 Inativo";
+$("brOffState").textContent = offramp ? "🟢 Ativo"  : "🔴 Falta WIF";
+      $("brRate").textContent     = ((d.bridge && d.bridge.taxa) || 0).toLocaleString("pt-BR");
+      $("brCofreBtc").textContent = d.bridge && d.bridge.btc_cofre
+        ? d.bridge.btc_cofre.slice(0,20) + "…" : "—";
+      $("brProc").textContent     = (d.bridge_onramp && d.bridge_onramp.processados) || 0;
+      $("brSync").textContent     = (d.bridge_onramp && d.bridge_onramp.ultima_sync) || "—";
+    }
+  } catch (e) { /* silencioso */ }
+}
 
-    def estimate_fee(self) -> dict:
-        count = 0
-        chain = _discover_chain()
-        if chain is not None:
-            try:
-                count = chain.db.mempool_count()
-            except Exception:
-                pass
-        else:
-            r = _http_get("/api/status")
-            if not r.get("_http_failed"):
-                count = int(r.get("mempool_size") or r.get("mempool") or 0)
-        if count < 10:
-            fee = 1000
-        elif count < 50:
-            fee = 2000
-        elif count < 200:
-            fee = 5000
-        else:
-            fee = 10000
-        return {"ok": True, "fee_sats": fee, "mempool_size": count}
+// ============================================================
+// PEERS  [FIX v3.23] usa /api/peers diretamente
+// ============================================================
+async function refreshPeers() {
+  try {
+    const s = await api("peers_list");
+    const peers = (s && Array.isArray(s.peers)) ? s.peers : [];
+    const active = s && s.active != null ? s.active : peers.length;
 
-    def get_mempool_size(self) -> dict:
-        chain = _discover_chain()
-        if chain is not None:
-            try:
-                return {"ok": True, "size": chain.db.mempool_count()}
-            except Exception as e:
-                return {"ok": False, "msg": str(e)}
-        r = _http_get("/api/status")
-        if not r.get("_http_failed"):
-            return {"ok": True,
-                    "size": int(r.get("mempool_size") or r.get("mempool") or 0)}
-        return {"ok": False, "msg": "sem chain e sem HTTP"}
+    const summary = $("peerScoreSummary");
+    if (summary) {
+      summary.innerHTML = `<span class="pill">${active}/${peers.length}</span>`;
+}
 
-    def get_peers_count(self) -> dict:
-        chain = _discover_chain()
-        if chain is not None:
-            try:
-                return {"ok": True,
-                        "active": chain.db.contar_peers(apenas_ativos=True),
-                        "total": chain.db.contar_peers(apenas_ativos=False)}
-            except Exception as e:
-                return {"ok": False, "msg": str(e)}
-        r = _http_get("/api/status")
-        if not r.get("_http_failed"):
-            return {"ok": True,
-                    "active": int(r.get("peers") or 0),
-                    "total": int(r.get("peers_total") or r.get("peers") or 0)}
-        return {"ok": False, "msg": "sem chain e sem HTTP"}
+    const card = $("peersCard");
+    const tbody = $("tbodyPeers");
+    $("peersTableCount").textContent = peers.length;
 
-    # ---------------- envio ----------------
-    def send_transaction(self, to_address: str, amount_sats: int,
-                          fee_sats: int = 0) -> dict:
-        err = self._require_unlocked()
-        if err:
-            return err
-        if not self.validate_address(to_address).get("valid"):
-            return {"ok": False, "msg": f"endereço inválido: {to_address}"}
-        try:
-            amount_sats = int(amount_sats)
-        except (ValueError, TypeError):
-            return {"ok": False, "msg": "amount inválido"}
-        if amount_sats <= 0:
-            return {"ok": False, "msg": "amount deve ser > 0"}
+    if (peers.length === 0) { card.style.display = "none"; return; }
 
-        if not fee_sats:
-            fee_sats = self.estimate_fee().get("fee_sats", 1000)
-        try:
-            fee_sats = int(fee_sats)
-        except (ValueError, TypeError):
-            fee_sats = 1000
+    const localH = parseInt($("eHeight").textContent, 10) || 0;
+    tbody.innerHTML = "";
+    for (const p of peers.slice(0, 100)) {
+      const tr = document.createElement("tr");
+      const addr = p.address || p.ip || "?";
+      const ph = p.height != null ? p.height : 0;
+      const delta = ph - localH;
+      let deltaTxt = "0", deltaColor = "#8b949e";
+      if (delta > 0) { deltaTxt = "+" + delta; deltaColor = "#79c0ff"; }
+      else if (delta < 0) { deltaTxt = String(delta); deltaColor = "#e3b341"; }
+      tr.innerHTML = `
+        <td><code>${esc(addr)}</code></td>
+        <td>${ph}</td>
+        <td style="color:${deltaColor}"><b>${deltaTxt}</b></td>
+        <td>${fmtAgo(p.last_seen)}</td>
+      `;
+      tbody.appendChild(tr);
+    }
+    card.style.display = "block";
+  } catch (e) {
+    $("peersCard").style.display = "none";
+}
+}
 
-        from_addr = _active_wallet["address"]
+// ============================================================
+// SINCRONIZAÇÃO MANUAL
+// ============================================================
+async function syncCheckConnection() {
+  syncMode = "checking";
+  msg("mSync", "🔍 Verificando conexão com o nó...", "info");
+  try {
+    const s = await api("node_status");
+    if (!s.ok) throw new Error("nó offline");
+    const peers = s.peers || 0;
+    const height = s.height || 0;
+    if (peers === 0) {
+      msg("mSync", "⚠️ Nó online, mas sem peers.", "warn", 6000);
+      syncMode = "error";
+      return false;
+    }
+    msg("mSync", "✅ Nó online | altura=" + height + " | peers=" + peers, "ok", 5000);
+    syncMode = "idle";
+    return true;
+  } catch (e) {
+    msg("mSync", "❌ " + e.message, "err");
+    syncMode = "error";
+    return false;
+  }
+}
 
-        bal = self.get_balance(from_addr)
-        available = (int(bal.get("balance_sats") or
-                         bal.get("balance_brn", 0) * 1e8)
-                     if bal.get("success") else 0)
-        if available and available < (amount_sats + fee_sats):
-            return {"ok": False,
-                    "msg": f"saldo insuficiente: {available} sats "
-                           f"< {amount_sats + fee_sats} sats (amount+fee)"}
+async function syncStart() {
+  syncMode = "syncing";
+  $("syncProgress").classList.add("show");
+  $("syncBadgeOk").classList.remove("show");
+  $("bSyncStop").style.display = "inline-block";
+msg("mSync", "🔄 Verificando conexão com o nó...", "info");
+  const connected = await syncCheckConnection();
+  if (!connected) {
+    $("syncStatusText").textContent = "Falha na conexão";
+    $("syncProgressBar").style.background = "#f85149";
+    $("bSyncStop").style.display = "none";
+    return;
+  }
+  if (syncTimer) clearInterval(syncTimer);
+  syncTimer = setInterval(syncUpdateProgress, 3000);
+  await syncUpdateProgress();
+}
 
-        payload = {"from": from_addr, "to": to_address,
-                   "amount": amount_sats, "fee": fee_sats}
-        r = _http_post("/api/transfer", payload, timeout=15.0)
-        if not r.get("_http_failed"):
-            if r.get("ok") or r.get("success") or r.get("txid"):
-                return {"ok": True, "txid": r.get("txid", ""),
-                        "from": from_addr, "to": to_address,
-                        "amount_sats": amount_sats, "fee_sats": fee_sats,
-                        "raw": r}
-            return {"ok": False,
-                    "msg": r.get("error") or r.get("msg") or "recusado",
-                    "raw": r}
+async function syncUpdateProgress() {
+  try {
+    const d = await api("sync_status");
+    if (!d.ok) throw new Error(d.msg || "sync_status falhou");
+    const height = d.local_height || 0;
+    const target = d.target_height || 0;
+    const percent = d.progress || 0;
+    const peers = d.peers_known || 0;
 
-        chain = _discover_chain()
-        if chain is not None and hasattr(chain, "create_transfer"):
-            try:
-                res = chain.create_transfer(from_addr, to_address,
-                                            amount_sats, fee_sats)
-                if isinstance(res, dict) and (res.get("ok") or res.get("txid")):
-                    return {"ok": True, "txid": res.get("txid", ""),
-                            "from": from_addr, "to": to_address,
-                            "amount_sats": amount_sats, "fee_sats": fee_sats,
-                            "raw": res}
-                return {"ok": False, "msg": str(res)}
-            except Exception as e:
-                log.warning("[WalletApi] create_transfer falhou: %s", e)
+    $("syncHeight").textContent = height;
+    $("syncTarget").textContent = target;
+    $("syncPeers").textContent  = peers;
 
-        return self._build_and_submit_tx_local(from_addr, to_address,
-                                                amount_sats, fee_sats)
+    const bar = $("syncProgressBar");
+    const pctEl = $("syncPercent");
+    const statusEl = $("syncStatusText");
+    let statusText = "", barColor = "#58a6ff";
+if (d.forking) {
+      statusText = "⚠️ Fork detectado — reorg em andamento";
+      barColor = "#f85149";
+    } else if (d.synced || height >= target) {
+      statusText = "✅ Sincronizado";
+      barColor = "#3fb950";
+      bar.style.width = "100%";
+      pctEl.textContent = "100%";
+      if (syncMode !== "synced") {
+        syncMode = "synced";
+        $("syncBadgeOk").classList.add("show");
+        $("syncCompleteInfo").textContent = "Altura: " + height + " · " + peers + " peer(s)";
+        msg("mSync", "✅ Blockchain sincronizada!", "ok", 8000);
+        if (syncTimer) { clearInterval(syncTimer); syncTimer = null; }
+      }
+    } else {
+      const falta = target - height;
+      statusText = "📥 Sincronizando... faltam " + falta + " blocos";
+      barColor = "#58a6ff";
+      bar.style.width = percent + "%";
+      pctEl.textContent = percent.toFixed(2) + "%";
+    }
 
-    def _build_and_submit_tx_local(self, from_addr: str, to_addr: str,
-                                    amount_sats: int, fee_sats: int) -> dict:
-        chain = _discover_chain()
-        if chain is None:
-            return {"ok": False, "msg": "sem chain e sem HTTP"}
-        try:
-            utxos = chain.db.get_utxos(from_addr) or []
-            spent = set()
-            try:
-                spent = chain.db.utxos_gastos_na_mempool()
-            except Exception:
-                pass
-            selected = []
-            total = 0
-            target = amount_sats + fee_sats
-            for u in utxos:
-                key = (u.get("txid"), int(u.get("vout", 0)))
-                if key in spent:
-                    continue
-                selected.append(u)
-                total += int(u.get("amount", 0) or 0)
-                if total >= target:
-                    break
-            if total < target:
-                return {"ok": False,
-                        "msg": f"UTXOs insuficientes: {total} < {target}"}
-            inputs = [{"txid": u["txid"], "vout": int(u["vout"]),
-                       "pubkey": u.get("pubkey", "")} for u in selected]
-            outputs = [{"address": to_addr, "amount": amount_sats,
-                        "pubkey": ""}]
-            change = total - target
-            if change > 0:
-                outputs.append({"address": from_addr, "amount": change,
-                                "pubkey": _active_wallet.get("pubkey", "")})
-            tx = {"inputs": inputs, "outputs": outputs,
-                  "timestamp": int(time.time())}
-            signed_ok = False
-            try:
-                from wallet import Wallet
-                w = Wallet(private_key_hex=_active_wallet["priv_hex"])
-                for sign_name in ("sign_transaction", "sign_tx", "sign"):
-                    if hasattr(w, sign_name):
-                        signed = getattr(w, sign_name)(tx)
-                        if isinstance(signed, dict):
-                            tx = signed
-                            signed_ok = True
-                        break
-            except Exception as e:
-                log.debug("[WalletApi] assinatura local: %s", e)
-            if "txid" not in tx or not tx.get("txid"):
-                tx["txid"] = hashlib.sha256(
-                    json.dumps(tx, sort_keys=True).encode()).hexdigest()
-            if hasattr(chain, "add_mempool"):
-                chain.add_mempool(tx, fee_sats)
-                return {"ok": True, "txid": tx["txid"],
-                        "from": from_addr, "to": to_addr,
-                        "amount_sats": amount_sats, "fee_sats": fee_sats,
-                        "signed": signed_ok,
-                        "note": "submetido localmente (sem server HTTP)"}
-            return {"ok": False,
-                    "msg": "chain sem add_mempool e server offline"}
-        except Exception as e:
-            return {"ok": False, "msg": f"build tx falhou: {e}"}
+    bar.style.background = barColor;
+    pctEl.style.color = barColor;
+    statusEl.textContent = statusText;
 
-    # ---------------- histórico ----------------
-    def get_transactions(self, address: str = "", limit: int = 100) -> dict:
-        if not address:
-            address = _active_wallet.get("address", "")
-        if not address:
-            return {"ok": False, "msg": "sem address", "txs": []}
-        chain = _discover_chain()
-        if chain is not None:
-            try:
-                txs = chain.db.get_txs_for_address(address, limit=int(limit))
-                enriched = []
-                for item in txs:
-                    tx = item.get("tx", {})
-                    direction = "desconhecida"
-                    net = 0
-                    for o in (tx.get("outputs") or []):
-                        if o.get("address") == address:
-                            net += int(o.get("amount", 0) or 0)
-                            if direction == "desconhecida":
-                                direction = "recebida"
-                    for inp in (tx.get("inputs") or []):
-                        if inp.get("txid") and inp.get("txid") != "0" * 64:
-                            direction = "enviada"
-                            break
-                    enriched.append({
-                        "txid": tx.get("txid"),
-                        "direction": direction,
-                        "net_sats": net,
-                        "block_height": item.get("block_height"),
-                        "is_mempool": bool(item.get("is_mempool")),
-                        "timestamp": item.get("timestamp", 0),
-                        "inputs": len(tx.get("inputs") or []),
-                        "outputs": len(tx.get("outputs") or []),
-                    })
-                return {"ok": True, "address": address, "txs": enriched}
-            except Exception as e:
-                return {"ok": False, "msg": str(e), "txs": []}
-        r = _http_get(f"/api/minhas-txs?address={address}&limit={limit}")
-        if not r.get("_http_failed"):
-            return {"ok": True, "address": address,
-                    "txs": r.get("txs") or r}
-        return {"ok": False, "msg": "sem chain e sem HTTP", "txs": []}
+    $("syncBar").style.width = percent + "%";
+$("syncBar").style.background = barColor;
+    $("syncPct").textContent = percent.toFixed(2) + "%";
+    $("syncPct").style.color = barColor;
+  } catch (e) {
+    msg("mSync", "❌ " + e.message, "err");
+    syncMode = "error";
+  }
+}
 
-    # ---------------- validação / recebimento ----------------
-    def validate_address(self, address: str) -> dict:
-        if not address or not isinstance(address, str):
-            return {"valid": False, "reason": "vazio ou tipo inválido"}
-        addr = address.strip()
-        if len(addr) < 20 or len(addr) > 90:
-            return {"valid": False, "reason": f"tamanho inválido ({len(addr)})"}
-        if not addr.lower().startswith("brn"):
-            return {"valid": False, "reason": "prefixo não é 'brn'"}
-        try:
-            import bech32  # type: ignore
-        except ImportError:
-            return {"valid": True, "reason": "módulo bech32 ausente"}
-        for fn_name in ("decode", "decode_address", "bech32_decode"):
-            fn = getattr(bech32, fn_name, None)
-            if not callable(fn):
-                continue
-            try:
-                out = fn(addr)
-                if isinstance(out, tuple) and len(out) == 2:
-                    hrp, data = out
-                    if hrp is not None and data is not None:
-                        return {"valid": True, "hrp": hrp}
-            except Exception:
-                continue
-        fn = getattr(bech32, "decode", None)
-        if callable(fn):
-            try:
-                out = fn("brn", addr)
-                if isinstance(out, tuple) and len(out) == 2:
-                    hrp, data = out
-                    if hrp is not None and data is not None:
-                        return {"valid": True, "hrp": hrp}
-            except Exception:
-                pass
-        return {"valid": True, "reason": "verificação bech32 indisponível"}
+function syncStop() {
+  if (syncTimer) { clearInterval(syncTimer); syncTimer = null; }
+  syncMode = "idle";
+  $("bSyncStop").style.display = "none";
+  msg("mSync", "⏹️ Monitoramento parado.", "info", 3000);
+}
 
-    def get_receive_address(self) -> dict:
-        if not _active_wallet.get("address"):
-            p = BASE_DIR / "current_wallet.json"
-            if p.exists():
-                return {"ok": False,
-                        "msg": "carteira existe mas está bloqueada — desbloqueie",
-                        "address": "", "qr_payload": ""}
-            return {"ok": False, "msg": "nenhuma carteira ativa",
-                    "address": "", "qr_payload": ""}
-        addr = _active_wallet["address"]
-        return {"ok": True, "address": addr,
-                "qr_payload": f"brn:{addr}", "network": "brn"}
+// ============================================================
+// EXPLORADOR — blocos paginados
+// ============================================================
+async function carregarBlocos(reset) {
+  if (_blocksLoading) return;
+  _blocksLoading = true;
+  const tb = $("tbodyBlocks");
+  if (reset) {
+    tb.innerHTML = '<tr><td colspan="5" style="color:#8b949e;">Carregando…</td></tr>';
+    _blockCursor = null;
+    _allBlocksLoaded = false;
+  }
+  try {
+    const _st = await api("node_status");
+    if (!_st.ok) throw new Error("node offline");
+    const _currentHeight = _st.height;
+let _start, _end;
+    if (reset || _blockCursor === null) {
+      _end = _currentHeight + 1;
+      _start = Math.max(0, _end - 50);
+    } else {
+      _end = _blockCursor;
+      _start = Math.max(0, _end - 50);
+    }
+    if (_start >= _end) {
+      _allBlocksLoaded = true;
+      _renderBlockButtons();
+      _blocksLoading = false;
+      return;
+    }
+    const r = await api("list_blocks", _start, _end - _start);
+    if (r.erro) throw new Error(r.erro);
+    const blocos = (r.blocks || []).slice().sort((a,b) => b.height - a.height);
+    if (reset) tb.innerHTML = "";
+    if (!blocos.length && reset) {
+      tb.innerHTML = '<tr><td colspan="5" style="color:#8b949e;">Sem blocos</td></tr>';
+      _blocksLoading = false;
+      return;
+    }
+    for (const b of blocos) {
+      const tr = document.createElement("tr");
+      tr.className = "clickable";
+      const ts = b.timestamp ? new Date(b.timestamp * 1000).toLocaleString("pt-BR") : "—";
+      const txs = Array.isArray(b.transactions) ? b.transactions.length : (b.txs || 0);
+tr.innerHTML = '<td><b>' + b.height + '</b></td>' +
+                     '<td><code>' + shortHash(b.hash, 16) + '</code></td>' +
+                     '<td>' + ts + '</td>' +
+                     '<td>' + txs + '</td>' +
+                     '<td>' + (b.difficulty != null ? b.difficulty : "—") + '</td>';
+      tr.onclick = function() { detalharBloco(b.height); };
+      tb.appendChild(tr);
+    }
+    _blockCursor = _start;
+    if (_start === 0) _allBlocksLoaded = true;
+    _renderBlockButtons();
+    clearMsg("mExp");
+  } catch (e) {
+    if (reset) {
+      tb.innerHTML = '<tr><td colspan="5" style="color:#ffa198;">' + esc(e.message) + '</td></tr>';
+    }
+  } finally {
+    _blocksLoading = false;
+  }
+}
 
-    def get_status(self) -> dict:
-        return {
-            "network": self.get_network_status(),
-            "peers": self.get_peers_count(),
-            "mempool": self.get_mempool_size(),
-            "balance": self.get_balance(),
-            "active": self.get_active_wallet(),
-            "version": self.get_version(),
-        }
+function _renderBlockButtons() {
+  const bm = document.getElementById("bVerMaisBlocos");
+  const ba = document.getElementById("bVerTodosBlocos");
+  if (!bm || !ba) return;
+  if (_allBlocksLoaded) {
+    bm.disabled = true; bm.textContent = "Todos carregados";
+    ba.disabled = true; ba.textContent = "Todos carregados";
+} else {
+    bm.disabled = false; bm.textContent = "⬇ Carregar mais 50 blocos";
+    ba.disabled = false; ba.textContent = "Carregar TODOS os blocos";
+  }
+}
 
-    # ---------------- explorador ----------------
-    def get_network_status(self) -> dict:
-        r = _http_get("/api/chain-info")
-        if not r.get("_http_failed"):
-            return r
-        chain = _discover_chain()
-        if chain is None:
-            return {"error": "sem conexão com a rede"}
-        try:
-            h = chain.db.height()
-            last = chain.db.get_last_block() if h >= 0 else None
-            return {
-                "height": h,
-                "tip_hash": chain.db.tip_hash(),
-                "difficulty": last.get("difficulty", "N/A") if last else "N/A",
-                "cumulative_work": last.get("cumulative_work", 0) if last else 0,
-                "decentralized": getattr(chain, "rede_descentralizada", False),
-            }
-        except Exception as e:
-            return {"error": str(e)}
+async function carregarTodosBlocos() {
+  const tb = $("tbodyBlocks");
+  const BATCH = 1000;
+  const st = await api("node_status");
+  if (!st.ok) { alert("Node offline"); return; }
+  const total = st.height + 1;
+  if (total > 5000 && !confirm("Carregar TODOS os " + total + " blocos?")) return;
+  tb.innerHTML = '<tr id="loadingRow"><td colspan="5" style="color:#8b949e;">Preparando...</td></tr>';
+  let loaded = 0;
+  for (let start = st.height; start >= 0; start -= BATCH) {
+    const s = Math.max(0, start - BATCH + 1);
+    const r = await api("list_blocks", s, start + 1 - s);
+    if (r.erro) break;
+    const blocos = (r.blocks || []).slice().sort((a,b) => b.height - a.height);
+    for (const b of blocos) {
+      const tr = document.createElement("tr");
+      tr.className = "clickable";
+      const ts = b.timestamp ? new Date(b.timestamp * 1000).toLocaleString("pt-BR") : "-";
+const txs = Array.isArray(b.transactions) ? b.transactions.length : (b.txs || 0);
+      tr.innerHTML = "<td><b>" + b.height + "</b></td>" +
+                     "<td><code>" + shortHash(b.hash, 16) + "</code></td>" +
+                     "<td>" + ts + "</td>" +
+                     "<td>" + txs + "</td>" +
+                     "<td>" + (b.difficulty != null ? b.difficulty : "-") + "</td>";
+      tr.onclick = function() { detalharBloco(b.height); };
+      tb.appendChild(tr);
+    }
+    loaded += blocos.length;
+    const lr = document.getElementById("loadingRow");
+    if (lr) lr.cells[0].textContent = "Carregando... " + loaded + "/" + total;
+    if (blocos.length < BATCH) break;
+  }
+  const lr = document.getElementById("loadingRow");
+  if (lr) lr.remove();
+  _allBlocksLoaded = true;
+  _blockCursor = 0;
+  _renderBlockButtons();
+}
 
-    def get_recent_blocks(self, limite: int = 10) -> dict:
-        r = _http_get(f"/api/recent-blocks?limit={limite}")
-        if not r.get("_http_failed"):
-            return {"success": True,
-                    "blocks": r if isinstance(r, list) else r.get("blocks", [])}
-        chain = _discover_chain()
-        if chain is None:
-            return {"success": False, "error": "sem chain e sem HTTP"}
-        try:
-            h = chain.db.height()
-            blocos = []
-            inicio = max(0, h - limite + 1) if h >= limite else 0
-            for i in range(inicio, h + 1):
-                b = chain.db.get_block(i)
-                if b:
-                    blocos.append({
-                        "height": b.get("height"),
-                        "hash": b.get("hash"),
-                        "timestamp": b.get("timestamp"),
-                        "difficulty": b.get("difficulty"),
-                        "txs": len(b.get("transactions", [])),
-                        "validators_sig": b.get("validators_sig", []),
-                    })
-            blocos.reverse()
-            return {"success": True, "blocks": blocos}
-        except Exception as e:
-            return {"success": False, "error": str(e)}
+async function detalharBloco(height) {
+  try {
+    const r = await api("get_block", height);
+    if (!r.block) throw new Error("bloco não encontrado");
+    const b = r.block;
+$("cardDetail").style.display = "block";
+    $("dHeight").textContent = "#" + b.height;
+    $("dHash").textContent   = b.hash;
+    $("dPrev").textContent   = b.prev_hash;
+    $("dMerkle").textContent = b.merkle;
+    $("dNonce").textContent  = b.nonce;
+    $("dDiff").textContent   = b.difficulty;
+    $("dTxs").textContent    = (b.transactions || []).length;
+    const tb = $("tbodyTxs");
+    tb.innerHTML = "";
+    for (const t of (b.transactions || [])) {
+      const tr = document.createElement("tr");
+      const isCoinbase = t.inputs && t.inputs.length > 0 && t.inputs[0].txid === "0".repeat(64);
+      const outStr = (t.outputs || []).map(function(o) {
+        return ((o.address || "").slice(0,12)) + "… +" + ((o.amount / 1e8).toFixed(4));
+      }).join("<br>");
+      tr.innerHTML = '<td><code>' + shortHash(t.txid, 20) + '</code>' +
+                     (isCoinbase ? ' <span class="badge received">COINBASE</span>' : '') +
+                     '</td><td>' + (outStr || "—") + '</td>';
+      tb.appendChild(tr);
+}
+  } catch (e) {
+    msg("mExp", "❌ " + e.message, "err");
+  }
+}
 
-    # ---------------- link de acesso ----------------
-    def generate_access_link(self) -> dict:
-        try:
-            public_url = os.environ.get("BRN_PUBLIC_URL", "").strip()
-            peer_id = os.environ.get("BRN_PEER_ID", "")
-            if public_url:
-                public_url = public_url.rstrip("/")
-                url = (f"{public_url}/wallet/{peer_id}" if peer_id
-                       else f"{public_url}/wallet")
-                return {"ok": True, "url": url, "ip": "tunnel",
-                        "port": "443", "peer_id": peer_id}
-            ip = _get_local_ip()
-            port = _web_port()
-            url = (f"http://{ip}:{port}/wallet/{peer_id}" if peer_id
-                   else f"http://{ip}:{port}/wallet")
-            return {"ok": True, "url": url, "ip": ip, "port": port,
-                    "peer_id": peer_id}
-        except Exception as e:
-            return {"ok": False, "msg": str(e)}
+// ============================================================
+// CARTEIRA
+// ============================================================
+async function gerarCarteira() {
+  clearMsg("mCart");
+  if (!confirm("⚠️ Gerar uma carteira NOVA?\n\nSe você já tem uma, ANOTE a chave privada ANTES de continuar (botão 💾 Salvar).")) {
+    return;
+  }
+  try {
+    const w = await api("generate_wallet");
+    if (w.erro || !w.address) throw new Error(w.erro || "falha ao gerar");
+    wallet = { address: w.address, private_key: w.private_key, public_key: w.public_key };
+    renderCarteira();
+    msg("mCart", "✅ Carteira criada. ⚠️ SALVE IMEDIATAMENTE em 💾 Arquivo.", "warn", 10000);
+    await atualizarSaldo();
+    await carregarMinhasTxs();
+    await refreshSyncInfo();
+    await updateMiningUI();
+  } catch (e) {
+    msg("mCart", "❌ " + e.message, "err");
+  }
+}
 
-    # ---------------- utilitários ----------------
-    def get_peer_id(self) -> str:
-        return os.environ.get("BRN_PEER_ID", "")
+function renderCarteira() {
+  if (!wallet.address) return;
+  $("walletBox").style.display = "block";
+$("wAddr").textContent = wallet.address;
+  $("wPriv").textContent = wallet.private_key;
+  $("wPriv").style.filter = "blur(4px)";
+  $("wPub").textContent  = wallet.public_key;
+  $("txFrom").value = wallet.address;
+}
 
-    def get_version(self) -> dict:
-        return {
-            "app": "app_wallet_v3",
-            "version": __version__,
-            "storage": "current_wallet.enc (secure_store)",
-            "chain_injected": _discover_chain() is not None,
-        }
+async function atualizarSaldo() {
+  if (!wallet.address) return;
+  try {
+    const p = await api("portfolio", wallet.address);
+    if (p.erro) throw new Error(p.erro);
+    $("wSaldo").textContent = fmtBRN(p.BRN || 0);
+  } catch (e) {
+    msg("mCart", "❌ " + e.message, "err");
+  }
+}
 
+// ============================================================
+// MINHAS TRANSAÇÕES
+// ============================================================
+async function carregarMinhasTxs(limit) {
+  if (!wallet.address) return;
+  if (limit != null) myTxsLimit = limit;
 
-# ============================================================
-# CLI
-# ============================================================
-def _cli_verify_sk() -> int:
-    print("=" * 64)
-    print(" BRN — verificação de SK")
-    print("=" * 64)
-    for f in ("current_wallet.enc", "current_wallet.json",
-              ".validator_sk", "node_identity.enc"):
-        p = BASE_DIR / f
-        print(f"\n[{f}] {'EXISTE' if p.exists() else 'AUSENTE'}")
-        if p.exists():
-            print(f"  size={p.stat().st_size}")
-    print("\n" + "=" * 64)
-    return 0
+  const tb = $("tbodyMyTxs");
+  tb.innerHTML = '<tr><td colspan="5" style="color:#8b949e;">Carregando…</td></tr>';
 
+  let txs = [], ok = false;
+  try {
+    const r = await api("minhas_txs", wallet.address, myTxsLimit);
+    if (r && r.ok) { txs = r.transactions || []; ok = true; }
+} catch (e) { /* ignora */ }
 
-def main(argv: list | None = None) -> int:
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
-    ap = argparse.ArgumentParser(prog="app_wallet_v3.py")
-    ap.add_argument("--verify-sk", action="store_true")
-    ap.add_argument("--has-wallet", action="store_true")
-    ap.add_argument("--gui", action="store_true")
-    ap.add_argument("--url", default=None)
-    ap.add_argument("--send", nargs=2, metavar=("TO", "AMOUNT_SATS"))
-    args = ap.parse_args(argv)
+  if (!ok) {
+    tb.innerHTML = '<tr><td colspan="5" style="color:#8b949e;">Erro ao carregar (tente Atualizar)</td></tr>';
+    return;
+  }
+  if (txs.length === 0) {
+    tb.innerHTML = '<tr><td colspan="5" style="color:#8b949e;">Nenhuma transação recente</td></tr>';
+    return;
+  }
 
-    if args.verify_sk:
-        return _cli_verify_sk()
-    if args.has_wallet:
-        api = WalletApi()
-        return 0 if api.has_wallet().get("exists") else 1
-    if args.gui:
-        return 0 if launch_gui(url=args.url) else 1
-    if args.send:
-        api = WalletApi()
-        pwd = os.environ.get("BRN_WALLET_PASSWORD", "")
-        if not pwd:
-            print("[X] defina BRN_WALLET_PASSWORD para --send")
-            return 1
-        r = api.unlock_wallet(pwd)
-        if not r.get("ok"):
-            print("[X] unlock falhou:", r)
-            return 1
-        to, amt = args.send
-        try:
-            amt = int(amt)
-        except ValueError:
-            print("[X] AMOUNT_SATS inválido")
-            return 1
-        res = api.send_transaction(to, amt)
-        print(json.dumps(res, indent=2, ensure_ascii=False))
-        return 0 if res.get("ok") else 1
+  tb.innerHTML = "";
+  for (const t of txs) {
+    const tr = document.createElement("tr");
+    const dirBadge = t.direction === "sent"
+      ? '<span class="badge sent">↑ Enviada</span>'
+      : t.direction === "received"
+        ? '<span class="badge received">↓ Recebida</span>'
+        : '<span class="badge self">↻ Auto</span>';
 
-    api = WalletApi()
-    print(json.dumps({
-        "wallet_api": api.get_version(),
-        "has_wallet": api.has_wallet(),
-        "active": api.get_active_wallet(),
-    }, indent=2, ensure_ascii=False))
-    return 0
+    let statusBadge = "—";
+    if (t.status === "pending") {
+      statusBadge = '<span class="badge pending">⏳ mempool</span>';
+    } else if (t.status === "confirmed") {
+      const c = t.confirmations != null ? t.confirmations : "?";
+      statusBadge = '<span class="badge confirmed">✅ ' + c + ' conf</span>';
+    }
 
+    const bloco = t.block_height != null ? "#" + t.block_height : "—";
+const valor = ((t.amount || 0) / 1e8).toFixed(8);
 
-if __name__ == "__main__":
-    try:
-        sys.exit(main())
-    except KeyboardInterrupt:
-        sys.exit(130)
+    tr.innerHTML = '<td>' + dirBadge + '</td>' +
+      '<td><code title="' + esc(t.txid) + '">' + shortHash(t.txid, 18) + '</code></td>' +
+      '<td>' + valor + '</td>' +
+      '<td>' + statusBadge + '</td>' +
+      '<td>' + bloco + '</td>';
+    tr.style.cursor = "pointer";
+    tr.title = "Clique para verificar";
+    tr.onclick = function() {
+      $("verTxid").value = t.txid;
+      $("verAddr").value = wallet.address;
+      switchTab("verificar");
+      verificarTx();
+    };
+    tb.appendChild(tr);
+  }
+}
+
+// ============================================================
+// ENVIO
+// ============================================================
+async function enviar() {
+  clearMsg("mEnviar");
+  if (!wallet.address) { msg("mEnviar", "❌ Gere/carregue uma carteira.", "err"); return; }
+  const to = $("txTo").value.trim();
+  const amtStr = $("txAmount").value.trim().replace(",", ".");
+  if (!to) { msg("mEnviar", "❌ Informe o destinatário.", "err"); return; }
+if (!amtStr) { msg("mEnviar", "❌ Informe o valor.", "err"); return; }
+  const amtNum = Number(amtStr);
+  if (!isFinite(amtNum) || amtNum <= 0) { msg("mEnviar", "❌ Valor inválido.", "err"); return; }
+  if (!/^\d+(\.\d{1,8})?$/.test(amtStr)) {
+    msg("mEnviar", "❌ Formato inválido (use ponto, até 8 casas).", "err");
+    return;
+  }
+  const btn = $("bEnviar");
+  btn.disabled = true;
+  btn.innerHTML = '<span class="spin"></span>Enviando…';
+  try {
+    const r = await api("transfer",
+      wallet.address, to, "BRN", amtStr,
+      wallet.private_key, wallet.public_key);
+    if (r.ok) {
+      lastSentTxid = r.txid || "";
+      const enviado = r.amount_brn || amtStr;
+      msg("mEnviar",
+          "✅ " + enviado + " BRN aceite na mempool. TXID: " +
+          shortHash(r.txid, 20) + " — veja em 🔎 Verificar",
+          "ok", 8000);
+      $("txTo").value = "";
+      $("txAmount").value = "";
+      await atualizarSaldo();
+      await carregarMinhasTxs();
+    } else {
+      msg("mEnviar", "❌ " + (r.msg || "falha"), "err");
+}
+  } catch (e) {
+    msg("mEnviar", "❌ " + e.message, "err");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "📤 Enviar";
+  }
+}
+
+// ============================================================
+// MINERAÇÃO LOCAL
+// ============================================================
+async function minerar() {
+  clearMsg("mMine");
+  if (!wallet.address) { msg("mMine", "❌ Gere/carregue uma carteira.", "err"); return; }
+  if (miningBusy) return;
+
+  try {
+    const st = await api("node_status");
+    const height = st.height || 0;
+    if (height <= 0) {
+      msg("mMine", "⚠️ Nó sem blockchain local. Tentando pool...", "warn", 5000);
+      setTimeout(() => minerarPool(), 1000);
+      return;
+    }
+    if (!st.mining_allowed) {
+      msg("mMine", "⚠️ Gate de mineração: " + (st.mining_gate_reason || "?"), "warn", 6000);
+      return;
+    }
+  } catch (e) {
+    msg("mMine", "⚠️ Falha ao checar rede.", "warn", 4000);
+    return;
+  }
+
+  // Para pool se estiver ativo
+  try {
+    const poolSt = await api("pool_status");
+if (poolSt && poolSt.running) {
+      msg("mMine", "⏸️ Parando pool primeiro...", "info");
+      await api("pool_stop_mining");
+      await new Promise(r => setTimeout(r, 800));
+    }
+  } catch (e) { /* ignora */ }
+
+  miningBusy = true;
+  const btn = $("bMinerar");
+  btn.disabled = true;
+
+  if (miningRunning) {
+    btn.innerHTML = '<span class="spin"></span>Parando…';
+    try {
+      const r = await api("stop_mining");
+      const count = r && r.count != null ? r.count : 0;
+      msg("mMine", "⏹️ Mineração local parada (" + count + " blocos).", "ok", 6000);
+      miningRunning = false;
+    } catch (e) {
+      msg("mMine", "❌ " + e.message, "err");
+    } finally {
+      miningBusy = false;
+      await updateMiningUI();
+    }
+  } else {
+    btn.innerHTML = '<span class="spin"></span>Iniciando…';
+    try {
+      const r = await api("start_mining", wallet.address, wallet.public_key);
+      if (r && r.ok) {
+        msg("mMine", "⛏️ Mineração LOCAL (Solo) iniciada.", "ok", 6000);
+        miningRunning = true;
+} else {
+        msg("mMine", "❌ " + ((r && r.msg) || "falha ao iniciar"), "err");
+      }
+    } catch (e) {
+      msg("mMine", "❌ " + e.message, "err");
+    } finally {
+      miningBusy = false;
+      await updateMiningUI();
+    }
+  }
+}
+
+// ============================================================
+// MINERAÇÃO EM POOL (cliente local)
+// ============================================================
+async function minerarPool() {
+  clearMsg("mPool");
+  if (!wallet.address) { msg("mPool", "❌ Gere/carregue uma carteira.", "err"); return; }
+  if (miningBusy) return;
+
+  try {
+    const localSt = await api("mining_status");
+    if (localSt && localSt.running) {
+      msg("mPool", "⏸️ Parando miner local primeiro...", "info");
+      await api("stop_mining");
+      await new Promise(r => setTimeout(r, 800));
+    }
+  } catch (e) { /* ignora */ }
+
+  miningBusy = true;
+  const btn = $("bMinerarPool");
+  btn.disabled = true;
+
+  let poolRunning = false;
+  try {
+    const st = await api("pool_status");
+poolRunning = !!(st && st.running);
+  } catch (e) { /* ignora */ }
+
+  if (poolRunning) {
+    btn.innerHTML = '<span class="spin"></span>Parando…';
+    try {
+      const r = await api("pool_stop_mining");
+      msg("mPool", "⏹️ Pool parado. " + ((r && r.msg) || ""), "ok", 6000);
+    } catch (e) {
+      msg("mPool", "❌ " + e.message, "err");
+    } finally {
+      miningBusy = false;
+      await updateMiningUI();
+    }
+  } else {
+    btn.innerHTML = '<span class="spin"></span>Conectando…';
+    try {
+      const r = await api("pool_start_mining", wallet.address, wallet.public_key);
+      if (r && r.ok) {
+        msg("mPool", "🌐 Ligado ao pool! " + (r.msg || ""), "ok", 6000);
+      } else {
+        msg("mPool", "❌ " + ((r && r.msg) || "falha ao ligar ao pool"), "err");
+      }
+    } catch (e) {
+      msg("mPool", "❌ " + e.message, "err");
+    } finally {
+      miningBusy = false;
+      await updateMiningUI();
+    }
+  }
+}
+
+// ============================================================
+// ATUALIZAR UI DE MINERAÇÃO
+// ============================================================
+function _setMinerTarget(state, addr) {
+  const el = $("minerTarget");
+  if (!el) return;
+  if (state === "solo" && addr) {
+    el.textContent = addr;
+    el.className = "val miner-target solo";
+  } else if (state === "pool" && addr) {
+    el.textContent = addr + " (via pool)";
+    el.className = "val miner-target pool";
+  } else {
+    el.textContent = "— (parado)";
+    el.className = "val miner-target idle";
+  }
+}
+
+async function updateMiningUI() {
+  let soloRunning = false, soloAddr = "";
+  let poolRunning = false, poolAddr = "";
+
+  try {
+    const st = await api("mining_status");
+    const btn = $("bMinerar");
+    const box = $("miningInfo");
+    miningRunning = !!(st && st.running);
+    soloRunning = miningRunning;
+    soloAddr = st && st.address ? st.address : "";
+
+    if (!miningBusy) {
+      btn.disabled = false;
+      if (miningRunning) {
+        btn.className = "btn danger";
+        btn.textContent = "⏹️ Parar Local";
+} else {
+        btn.className = "btn p";
+        btn.textContent = "⛏️ Minerar Local";
+      }
+    }
+
+    if (miningRunning) {
+      box.classList.add("show");
+      $("miningAddr").textContent   = (st.address || "—").slice(0, 20) + "…";
+      $("miningCount").textContent  = st.count || 0;
+      $("miningLast").textContent   = st.last_height != null ? "#" + st.last_height : "—";
+      $("miningUptime").textContent = fmtUptime(st.uptime || 0);
+      const hr = (st.hashrate_khs != null) ? st.hashrate_khs : ((st.hashrate || 0) / 1000);
+      $("miningHashrate").textContent = Number(hr).toFixed(2);
+    } else {
+      box.classList.remove("show");
+    }
+  } catch (e) { /* silencioso */ }
+
+  try {
+    const pst = await api("pool_status");
+    const btn = $("bMinerarPool");
+    const box = $("poolInfo");
+    poolRunning = !!(pst && pst.running);
+    poolAddr = pst && pst.address ? pst.address : "";
+
+    if (!miningBusy) {
+      btn.disabled = false;
+      if (poolRunning) {
+        btn.className = "btn danger";
+btn.style.background = "";
+        btn.style.borderColor = "";
+        btn.textContent = "⏹️ Parar Pool";
+      } else {
+        btn.className = "btn p";
+        btn.style.background = "#1f6feb";
+        btn.style.borderColor = "#388bfd";
+        btn.textContent = "🌐 Minerar Pool";
+      }
+    }
+
+    if (poolRunning) {
+      box.classList.add("show");
+      $("poolUrl").textContent        = pst.pool_url || "—";
+      $("poolMinerId").textContent    = (pst.miner_id || "—").slice(0, 12);
+      $("poolJobH").textContent       = pst.job_height != null ? "#" + pst.job_height : "—";
+      $("poolSharesOk").textContent   = pst.shares_accepted || 0;
+      $("poolSharesTotal").textContent = pst.shares_submitted || 0;
+      $("poolBlocks").textContent     = pst.blocks_found || 0;
+      $("poolShareDiff").textContent  = pst.job_share_diff != null ? pst.job_share_diff : "—";
+      const hr = pst.hashrate_khs != null ? pst.hashrate_khs : ((pst.hashrate || 0) / 1000);
+      $("poolHashrate").textContent   = Number(hr).toFixed(2);
+} else {
+      box.classList.remove("show");
+    }
+  } catch (e) { /* silencioso */ }
+
+  if (soloRunning) {
+    _setMinerTarget("solo", soloAddr || wallet.address);
+  } else if (poolRunning) {
+    _setMinerTarget("pool", poolAddr || wallet.address);
+  } else {
+    _setMinerTarget("idle", "");
+  }
+}
+
+// ============================================================
+// VERIFICAÇÃO
+// ============================================================
+async function verificarTx() {
+  clearMsg("mVerificar");
+  $("verResult").style.display = "none";
+  const txid = $("verTxid").value.trim();
+  const addr = $("verAddr").value.trim();
+  if (!txid) { msg("mVerificar", "❌ Cole o TXID.", "err"); return; }
+  if (!addr) { msg("mVerificar", "❌ Informe o endereço BRN.", "err"); return; }
+
+  const btn = $("bVerificar");
+  btn.disabled = true;
+  btn.innerHTML = '<span class="spin"></span>Verificando…';
+  try {
+    const r = await api("verificar_recebimento", addr, txid);
+    if (!r.ok) throw new Error(r.msg || "falha");
+$("verResult").style.display = "block";
+    $("vrChegou").textContent = r.chegou ? "✅ SIM" : "❌ NÃO";
+    $("vrChegou").style.color = r.chegou ? "#7ee787" : "#ffa198";
+    $("vrStatus").textContent = r.status || "—";
+    $("vrValor").textContent  = r.valor ? fmtBRN(r.valor / 1e8) : "0 BRN";
+    $("vrConf").textContent   = r.confirmacoes != null ? r.confirmacoes : "—";
+    $("vrBloco").textContent  = r.block_height != null ? "#" + r.block_height : "—";
+    $("vrMsg").textContent    = r.msg || "—";
+
+    if (r.chegou) {
+      msg("mVerificar",
+          "✅ CHEGOU! " + fmtBRN(r.valor / 1e8) +
+          " · " + r.status + " · " + (r.confirmacoes || 0) + " confirmações",
+          "ok", 8000);
+    } else {
+      const tipo = r.status === "pending" ? "info" : "err";
+      msg("mVerificar", "❌ Não chegou ainda · status: " + r.status, tipo, 8000);
+    }
+  } catch (e) {
+    msg("mVerificar", "❌ " + e.message, "err");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "🔎 Verificar";
+}
+}
+
+async function consultarTxStatus() {
+  clearMsg("mTxStatus");
+  const txid = $("txStatusId").value.trim();
+  if (!txid) { msg("mTxStatus", "❌ Cole o TXID.", "err"); return; }
+  const btn = $("bTxStatus");
+  btn.disabled = true;
+  try {
+    const r = await api("tx_status", txid);
+    if (!r.ok) throw new Error(r.msg || "falha");
+    let txt = "Status: " + r.status;
+    if (r.status === "confirmed") {
+      txt += " · bloco #" + r.block_height + " · " + r.confirmations + " confirmações";
+    } else if (r.status === "pending") {
+      txt += " · aguardando mineração";
+    }
+    msg("mTxStatus", txt, r.status === "confirmed" ? "ok" : (r.status === "pending" ? "info" : "err"), 8000);
+  } catch (e) {
+    msg("mTxStatus", "❌ " + e.message, "err");
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+// ============================================================
+// BRIDGE — [FIX v3.23] endpoints L2 NÃO existem neste server
+// ============================================================
+async function bridgeRefresh() {
+clearMsg("mBridge");
+  await refreshSyncInfo();
+  msg("mBridge", "ℹ️ Status atualizado (dados de /api/sync-info).", "info", 3000);
+}
+
+// ============================================================
+// SALVAR / CARREGAR (localStorage)
+// ============================================================
+async function salvar() {
+  clearMsg("mSalvar");
+  if (!wallet.address) { msg("mSalvar", "❌ Sem carteira.", "err"); return; }
+  const name = $("svName").value.trim();
+  const pass = $("svPass").value;
+  if (!name) { msg("mSalvar", "❌ Informe o nome.", "err"); return; }
+  if (!pass || pass.length < 8) { msg("mSalvar", "❌ Senha mín. 8 caracteres.", "err"); return; }
+  try {
+    const r = await api("save_wallet",
+      name, pass, wallet.address, wallet.private_key, wallet.public_key);
+    if (r.ok) {
+      msg("mSalvar", "✅ " + (r.msg || "Salvo."), "ok", 5000);
+      $("svPass").value = "";
+      await listarWallets();
+    } else {
+      msg("mSalvar", "❌ " + (r.msg || "falha"), "err");
+    }
+  } catch (e) { msg("mSalvar", "❌ " + e.message, "err"); }
+}
+
+async function listarWallets() {
+  try {
+    const lista = await api("list_wallets");
+    const sel = $("ldList");
+    sel.innerHTML = '<option value="">— selecione —</option>';
+    (lista || []).forEach(function(w) {
+      const fname = w.name || "";
+      if (!fname) return;
+      const o = document.createElement("option");
+      o.value = fname;
+      o.textContent = fname;
+      sel.appendChild(o);
+    });
+  } catch (e) { /* silencioso */ }
+}
+
+async function carregar() {
+  clearMsg("mCarregar");
+  let name = $("ldList").value || $("ldName").value.trim();
+  const pass = $("ldPass").value;
+  if (!name) { msg("mCarregar", "❌ Escolha/digite o nome.", "err"); return; }
+  if (!pass) { msg("mCarregar", "❌ Informe a senha.", "err"); return; }
+  try {
+    const r = await api("load_wallet", name, pass);
+    if (r.ok) {
+      wallet = { address: r.address, private_key: r.private_key, public_key: r.public_key };
+      renderCarteira();
+      msg("mCarregar", "✅ Carteira carregada.", "ok", 5000);
+await atualizarSaldo();
+      await carregarMinhasTxs();
+      await refreshSyncInfo();
+      await updateMiningUI();
+      $("ldPass").value = "";
+    } else {
+      msg("mCarregar", "❌ " + (r.msg || "falha"), "err");
+    }
+  } catch (e) { msg("mCarregar", "❌ " + e.message, "err"); }
+}
+
+// ============================================================
+// BACKUP EM ARQUIVO
+// ============================================================
+async function downloadWallet() {
+  clearMsg("mBackup");
+  if (!wallet.address) { msg("mBackup", "❌ Sem carteira.", "err"); return; }
+  const pass = $("svPass").value || prompt("Senha para criptografar o backup (mín. 8):");
+  if (!pass || pass.length < 8) { msg("mBackup", "❌ Senha inválida.", "err"); return; }
+
+  const ack = confirm(
+    "⚠️ BACKUP CRIPTOGRAFADO\n\n" +
+    "O arquivo .json que será baixado SÓ pode ser aberto com a senha que você acabou de digitar.\n\n" +
+    "Se você perder essa senha, PERDE a carteira para sempre. Ninguém — nem o servidor — consegue recuperar.\n\n" +
+"Você guardou a senha em local seguro?"
+  );
+  if (!ack) { msg("mBackup", "⏹️ Backup cancelado.", "info", 3000); return; }
+
+  try {
+    const enc = await encryptWallet({
+      address: wallet.address,
+      private_key: wallet.private_key,
+      public_key: wallet.public_key,
+    }, pass);
+    const blob = new Blob([JSON.stringify(enc, null, 2)], {type: "application/json"});
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "brn_wallet_" + wallet.address.slice(0, 12) + ".json";
+    a.click();
+    URL.revokeObjectURL(url);
+    msg("mBackup", "✅ Backup baixado. Guarde em local seguro.", "ok", 5000);
+  } catch (e) {
+    msg("mBackup", "❌ " + e.message, "err");
+  }
+}
+
+async function importWalletFile(file) {
+  clearMsg("mBackup");
+  if (!file) return;
+  try {
+    const text = await file.text();
+    const enc = JSON.parse(text);
+    const pass = $("ldPass").value || prompt("Senha do arquivo:");
+    if (!pass) { msg("mBackup", "❌ Senha necessária.", "err"); return; }
+const data = await decryptWallet(enc, pass);
+    wallet = {
+      address: data.address,
+      private_key: data.private_key,
+      public_key: data.public_key,
+    };
+    renderCarteira();
+    msg("mBackup", "✅ Carteira importada do arquivo!", "ok", 5000);
+    await atualizarSaldo();
+    await carregarMinhasTxs();
+    await refreshSyncInfo();
+    await updateMiningUI();
+  } catch (e) {
+    msg("mBackup", "❌ Falha ao importar: " + e.message, "err");
+  }
+}
+
+// ============================================================
+// TABS
+// ============================================================
+function switchTab(tabName) {
+  document.querySelectorAll(".tab").forEach(function(x) {
+    x.classList.toggle("active", x.dataset.tab === tabName);
+  });
+  document.querySelectorAll(".panel").forEach(function(x) {
+    x.classList.toggle("active", x.id === "p-" + tabName);
+  });
+  try { localStorage.setItem(TAB_KEY, tabName); } catch (_) {}
+  if (tabName === "bridge") {
+    refreshSyncInfo();
+  }
+}
+
+function configTabs() {
+  document.querySelectorAll(".tab").forEach(function(t) {
+    t.addEventListener("click", function() { switchTab(t.dataset.tab); });
+  });
+  let initial = DEFAULT_TAB;
+  try {
+    const saved = localStorage.getItem(TAB_KEY);
+    if (saved) initial = saved;
+  } catch (_) {}
+  switchTab(initial);
+}
+
+function configEventos() {
+  $("bSyncCheck").onclick = syncCheckConnection;
+  $("bSyncStart").onclick = syncStart;
+  $("bSyncStop").onclick  = syncStop;
+
+  $("bRefreshExp").onclick = () => { refreshStatus(); carregarBlocos(true); };
+  $("bRefreshPeers").onclick = refreshPeers;
+
+  $("bVerMaisBlocos").onclick = () => carregarBlocos(false);
+  $("bVerTodosBlocos").onclick = carregarTodosBlocos;
+
+  $("bGerar").onclick      = gerarCarteira;
+  $("bAtualizar").onclick  = atualizarSaldo;
+  $("bMyTxs").onclick      = () => carregarMinhasTxs();
+  $("bMyTxs50").onclick    = () => carregarMinhasTxs(50);
+  $("bMyTxs200").onclick   = () => carregarMinhasTxs(200);
+  $("bMyTxs500").onclick   = () => carregarMinhasTxs(500);
+$("bEnviar").onclick     = enviar;
+  $("bMinerar").onclick    = minerar;
+  $("bMinerarPool").onclick = minerarPool;
+  $("bVerificar").onclick  = verificarTx;
+  $("bVerificarMeu").onclick = function() {
+    if (wallet.address) {
+      $("verAddr").value = wallet.address;
+      msg("mVerificar", "Endereço preenchido.", "info", 3000);
+    } else {
+      msg("mVerificar", "❌ Sem carteira carregada.", "err");
+    }
+  };
+  $("bVerificarUltimo").onclick = function() {
+    if (lastSentTxid) {
+      $("verTxid").value = lastSentTxid;
+      msg("mVerificar", "Último TXID preenchido.", "info", 3000);
+    } else {
+      msg("mVerificar", "Nenhum TX enviado nesta sessão.", "info", 4000);
+    }
+  };
+  $("bTxStatus").onclick   = consultarTxStatus;
+  $("bBridgeRefresh").onclick = bridgeRefresh;
+  $("bSalvar").onclick     = salvar;
+  $("bListar").onclick     = listarWallets;
+  $("bCarregar").onclick   = carregar;
+  $("bDownload").onclick   = downloadWallet;
+  $("bImportBtn").onclick  = () => $("bImportFile").click();
+$("bImportFile").onchange = (e) => importWalletFile(e.target.files[0]);
+
+  $("wPriv").onclick = function() {
+    const el = $("wPriv");
+    el.style.filter = el.style.filter === "none" ? "blur(4px)" : "none";
+  };
+  $("ldList").onchange = function(e) {
+    if (e.target.value) $("ldName").value = "";
+  };
+}
+
+// ============================================================
+// BOOTSTRAP
+// ============================================================
+async function boot() {
+  configTabs();
+  configEventos();
+  $("apiLbl").textContent = window.location.host;
+
+  await refreshStatus();
+  await refreshSyncInfo();
+  await refreshPeers();
+  await carregarBlocos(true);
+  await listarWallets();
+  await updateMiningUI();
+
+  setInterval(refreshStatus,     10000);
+  setInterval(refreshSyncInfo,    6000);
+  setInterval(refreshPeers,      15000);
+  setInterval(() => carregarBlocos(true), 20000);
+  setInterval(updateMiningUI,     2000);
+  setInterval(function() { if (wallet.address) atualizarSaldo(); }, 20000);
+  setInterval(function() { if (wallet.address) carregarMinhasTxs(); }, 30000);
+
+  setInterval(async () => {
+    try {
+      const d = await api("sync_status");
+      const forking = !!(d && d.forking);
+      $("forkBanner").classList.toggle("show", forking);
+      if (forking) {
+        $("dot").className = "dot fork";
+        $("statusTxt").textContent = "FORK";
+      }
+    } catch (_) {}
+  }, 5000);
+}
+
+if (document.readyState === "loading") {
+  document.addEventListener("DOMContentLoaded", boot);
+} else {
+  boot();
+}
+</script>
+</body>
+</html>
