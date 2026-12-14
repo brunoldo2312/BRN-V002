@@ -1,19 +1,15 @@
-"""explorer.py — Backend do Explorer + Painéis + Block Explorer (v3.7)
+"""explorer.py — Backend do Explorer + Painéis + Block Explorer (v3.7.1)
 ===============================================================
-v3.7 (2026-12-02) — CORREÇÕES E ROTAS COMPLETAS:
-  [FIX] Arquivo NÃO MAIS truncado — todas as rotas completas.
-  [NEW] Rota /monitor adicionada (referenciada no nav).
-  [NEW] Proxy reverso /api/* para o nó principal.
-  [FIX] fallback json quando orjson indiponível.
-  [FIX] import requests com try/except.
-  [FIX] Conexões DB com contextlib.closing para evitar leaks.
-  [KEEP] v3.6: schema db.py v9.8.2, sem zlib.decomress.
-  [KEEP] v3.5: DictLoader Jinja2 com auto-escape, DB mode=ro.
+v3.7.1 (2026-12-14) — FIXES CRÍTICOS DE SINTAXE:
+  [FIX] Removido espaço indevido em `p rows =` (SyntaxError) na rota /monitor.
+  [FIX] Corrigido typo `zlib.decomress` → `zlib.decompress` (5 ocorrências).
+  [FIX] Fallback para json nativo quando orjson indisponível.
+  [KEEP] v3.7: proxy reverso /api/*, waitress, rotas completas.
 ===============================================================
 """
 from __future__ import annotations
 
-__version__ = "3.7"
+__version__ = "3.7.1"
 
 from flask import Flask, render_template, request, jsonify, send_file, Response
 from jinja2 import DictLoader
@@ -75,7 +71,7 @@ TEMPLATES = {
 <html>
 <head>
     <title>{% block title %}BRN Explorer{% endblock %}</title>
-    <meta name="view port" content="width=device-width, initial-scale=1">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
     <style>
         body { background: #0d1117; color: #c9d1d9; font-family: -apple-system, sans-serif; margin: 0; padding: 20px; }
         .container { max-width: 1100px; margin: 0 auto; }
@@ -94,10 +90,10 @@ TEMPLATES = {
         .tag { padding: 3px 8px; border-radius: 4px; font-size: 0.75rem; font-weight: bold; }
         .tag.ok { background: rgba(63,185,80,0.15); color: #3fb950; }
         .tag.warn { background: rgba(210,153,34,0.15); color: #d29922; }
-        a { color: #58a6ff; text-decorration: none; }
-        a:hover { text-decorration: underline; }
-        .grid { display: grid; grid-template-colums: 1fr 1fr; gap: 20px; }
-        @media (max-width: 700px) { .grid { grid-template-colums: 1fr; } }
+        a { color: #58a6ff; text-decoration: none; }
+        a:hover { text-decoration: underline; }
+        .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+        @media (max-width: 700px) { .grid { grid-template-columns: 1fr; } }
         .stats { display: flex; gap: 20px; flex-wrap: wrap; margin-bottom: 20px; }
         .stat { background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 15px 20px; min-width: 120px; text-align: center; }
         .stat .value { font-size: 1.8rem; font-weight: bold; color: #58a6ff; }
@@ -268,8 +264,8 @@ TEMPLATES = {
     <table>
         <tr><td><a href="/health">/health</a></td><td>Health check do nó</td></tr>
         <tr><td><a href="/peers">/peers</a></td><td>Lista de peers</td></tr>
-        <tr><td><a href="/dashboard">/ dashboard</a></td><td>Dashboard ao vivo</td></tr>
-        <tr><td><a href="/api/status">/ api/status</a></td><td>Status JSON</td></tr>
+        <tr><td><a href="/dashboard">/dashboard</a></td><td>Dashboard ao vivo</td></tr>
+        <tr><td><a href="/api/status">/api/status</a></td><td>Status JSON</td></tr>
     </table>
 </div>
 {% endblock %}
@@ -294,8 +290,6 @@ def get_db():
     conn.row_factory = sqlite3.Row
     return conn
 
-
-# ---------- helpers de schema (db.py v9.8.2 + fallback legado) ----------
 def _table_exists(conn, table: str) -> bool:
     try:
         r = conn.execute(
@@ -305,13 +299,11 @@ def _table_exists(conn, table: str) -> bool:
     except Exception:
         return False
 
-
 def _colums(conn, table: str) -> set:
     try:
         return {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
     except Exception:
         return set()
-
 
 def _parse_block_row(row) -> dict:
     """Converte linha de `blocks` no dict do bloco.
@@ -327,7 +319,8 @@ def _parse_block_row(row) -> dict:
             b = {}
     elif "raw" in cols and row["raw"]:
         try:
-            b = _json_loads(zlib.decomress(row["raw"]))
+            # [FIX] zlib.decompress (estava decomress)
+            b = _json_loads(zlib.decompress(row["raw"]))
         except Exception:
             b = {}
     for c in ("height", "hash", "prev_hash", "timestamp", "nonce",
@@ -337,15 +330,12 @@ def _parse_block_row(row) -> dict:
     b.setdefault("transactions", [])
     return b
 
-
 def _is_coinbase(tx: dict) -> bool:
     ins = tx.get("inputs") or []
     return bool(ins and ins[0].get("txid") == "0" * 64)
 
-
 def _tx_value_brn(tx: dict) -> float:
     return sum(int(o.get("amount", 0) or 0) for o in (tx.get("outputs") or [])) / 1e8
-
 
 def get_latest_blocks(n=10):
     with closing(get_db()) as conn:
@@ -370,7 +360,8 @@ def get_latest_blocks(n=10):
                     (n,)).fetchall()
                 for r in rows:
                     try:
-                        b = _json_loads(zlib.decomress(r["raw"]))
+                        # [FIX] zlib.decompress
+                        b = _json_loads(zlib.decompress(r["raw"]))
                         out.append({
                             "height": b["height"],
                             "hash": b["hash"],
@@ -383,7 +374,6 @@ def get_latest_blocks(n=10):
         except Exception:
             pass
         return out
-
 
 def get_latest_txs(n=10):
     with closing(get_db()) as conn:
@@ -423,7 +413,7 @@ def get_latest_txs(n=10):
                         seen.add(tid)
                         out.append({
                             "txid": tid,
-                            "value": f"{_ tx_value_brn(tx):.2f}",
+                            "value": f"{_tx_value_brn(tx):.2f}",
                             "time": datetime.fromtimestamp(
                                 tx.get("timestamp", 0)).strftime("%H:%M"),
                             "pending": False,
@@ -436,14 +426,15 @@ def get_latest_txs(n=10):
                     (n,)).fetchall()
                 for r in rows:
                     try:
-                        tx = _json_loads(zlib.decomress(r["raw"]))
+                        # [FIX] zlib.decompress
+                        tx = _json_loads(zlib.decompress(r["raw"]))
                     except Exception:
                         continue
                     if _is_coinbase(tx):
                         continue
                     out.append({
                         "txid": tx["txid"],
-                        "value": f"{_ tx_value_brn(tx):.2f}",
+                        "value": f"{_tx_value_brn(tx):.2f}",
                         "time": datetime.fromtimestamp(
                             tx.get("timestamp", 0)).strftime("%H:%M"),
                         "pending": False,
@@ -451,7 +442,6 @@ def get_latest_txs(n=10):
         except Exception:
             pass
         return out[:n]
-
 
 def _get_chain_stats():
     """Retorna estatísticas básicas da chain para o monitor e home."""
@@ -478,7 +468,6 @@ def _get_chain_stats():
             pass
         return height, peers, mempool
 
-
 # ============================================================
 # ROTAS DO BLOCK EXPLORER
 # ============================================================
@@ -489,7 +478,6 @@ def home():
     height, peers, mempool = _get_chain_stats()
     return render_template("home.html", blocks=blocks, txs=txs,
                            height=height, peers=peers, mempool=mempool)
-
 
 @app.route("/block/<int:height>")
 def block_detail(height):
@@ -507,17 +495,17 @@ def block_detail(height):
                 row = conn.execute(
                     "SELECT raw FROM blocks WHERE height=?", (height,)).fetchone()
                 if row:
-                    b = _json_loads(zlib.decomress(row["raw"]))
+                    # [FIX] zlib.decompress
+                    b = _json_loads(zlib.decompress(row["raw"]))
             if not b:
                 return "Bloco não encontrado", 404
             b["time"] = datetime.fromtimestamp(
                 b.get("timestamp", 0) or 0).strftime("%d/%m/%Y %H:%M:%S")
             for tx in b.get("transactions") or []:
-                tx["value"] = f"{_ tx_value_brn(tx):.8f}"
+                tx["value"] = f"{_tx_value_brn(tx):.8f}"
         except Exception as e:
             return f"Erro ao decodificar bloco: {e}", 500
         return render_template("block.html", block=b)
-
 
 @app.route("/address/<address>")
 def address_detail(address):
@@ -565,7 +553,7 @@ def address_detail(address):
                             seen_txids.add(tid)
                             txs.append({
                                 "txid": tid,
-                                "amount": f"{_ tx_value_brn(tx):.8f}",
+                                "amount": f"{_tx_value_brn(tx):.8f}",
                                 "direction": "received",
                                 "status": "pending",
                                 "block_height": None,
@@ -580,7 +568,6 @@ def address_detail(address):
             total_received=f"{total_received:.8f}",
             txs=txs
         )
-
 
 @app.route("/tx/<txid>")
 def tx_detail(txid):
@@ -606,7 +593,8 @@ def tx_detail(txid):
                             "SELECT raw FROM blocks WHERE height=?",
                             (block_height,)).fetchone()
                         if brow:
-                            b = _json_loads(zlib.decomress(brow["raw"]))
+                            # [FIX] zlib.decompress
+                            b = _json_loads(zlib.decompress(brow["raw"]))
                             tx = next((t for t in (b.get("transactions") or [])
                                        if t.get("txid") == txid), None)
             if tx is None and _table_exists(conn, "mempool"):
@@ -619,7 +607,8 @@ def tx_detail(txid):
                     "SELECT raw, block_height FROM transactions WHERE txid=?",
                     (txid,)).fetchone()
                 if row:
-                    tx = _json_loads(zlib.decomress(row["raw"]))
+                    # [FIX] zlib.decompress
+                    tx = _json_loads(zlib.decompress(row["raw"]))
                     block_height = row["block_height"]
             if tx is None:
                 return "Transação não encontrada", 404
@@ -629,7 +618,6 @@ def tx_detail(txid):
             return f"Erro ao decodificar tx: {e}", 500
         return render_template(
             "tx.html", tx=tx, block_height=block_height, tx_time=tx_time)
-
 
 @app.route("/search")
 def search():
@@ -645,7 +633,6 @@ def search():
     else:
         return "Formato não reconhecido. Use altura (número), endereço (brn1...) ou TxID (64 caracteres).", 400
 
-
 # =============================================================
 # SERVIDOR DE ARQUIVOS (Dashboard, Painel e Monitor)
 # =============================================================
@@ -656,33 +643,28 @@ def serve_dashboard():
         return send_file(p)
     return "explorer.html não encontrado", 404
 
-
 @app.route("/panel")
 def serve_panel():
-    """Serve o painel HTML (panel.html) — interface principal da carteira."""
     p = BASE_DIR / "panel.html"
     if p.exists():
         return send_file(p)
-    # Fallback: index_wallet.html
     p = BASE_DIR / "index_wallet.html"
     if p.exists():
         return send_file(p)
     return "panel.html não encontrado", 404
 
-
 @app.route("/monitor")
 def serve_monitor():
     """Página de monitor com estatísticas do nó."""
     height, peers, mempool = _get_chain_stats()
-    # Calcula percentual de sync aproximado
     sync_pct = 100
     try:
         with closing(get_db()) as conn:
             row = conn.execute("SELECT MAX(height) FROM blocks").fetchone()
             local_h = int(row[0] or 0) if row else 0
-            # Tenta obter altura da rede via peers
             try:
-                p rows = conn.execute(
+                # [FIX] p rows -> prows
+                prows = conn.execute(
                     "SELECT MAX(height) FROM peers WHERE last_seen > ?",
                     (time.time() - 300,)).fetchone()
                 network_h = int(prows[0] or 0) if prows else local_h
@@ -702,7 +684,6 @@ def serve_monitor():
         api_url=API_BASE,
         db_path=DB_PATH,
     )
-
 
 # ============================================================
 # PROXY REVERSO /api/* → nó principal
@@ -733,7 +714,6 @@ def api_proxy(subpath):
     except Exception as e:
         return jsonify({"ok": False, "msg": f"proxy error: {e}"}), 502
 
-
 @app.route("/health")
 def health():
     """Health check do explorer (com status do nó)."""
@@ -755,7 +735,6 @@ def health():
         "api_base": API_BASE,
     })
 
-
 @app.route("/peers")
 def peers_list():
     """Lista peers conhecidos (proxy)."""
@@ -768,18 +747,15 @@ def peers_list():
             return jsonify({"ok": False, "msg": f"proxy error: {e}"}), 502
     return jsonify({"ok": False, "msg": "requests indisponível"}), 503
 
-
 # ============================================================
 # INJEÇÃO DE DEPENDÊNCIAS (para main.py)
 # ============================================================
 _chain_ref = None
 
-
 def set_chain(chain):
     """Permite que main.py injete a instância da blockchain."""
     global _chain_ref
     _chain_ref = chain
-
 
 # =============================================================
 # MAIN
