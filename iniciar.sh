@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
 # ============================================================
-#  iniciar_cliente.sh — BRN Node Linux/Ubuntu (v5.1 - FIX)
-#  Equivalente ao iniciar_cliente.bat do Windows
+#  iniciar.sh — BRN Node Linux/Ubuntu (v5.2)
+#  Modo: WEB WALLET ONLY (sem pywebview)
+#  v5.2 (2026-12-14): --no-gui para não abrir o pywebview antigo
+#                     (HTML v2.1.1 quebrado). Só sobe a web wallet
+#                     v3.23 no navegador via xdg-open.
 # ============================================================
 set -euo pipefail
 
 cd "$(dirname "$0")"
 
 echo "============================================================"
-echo "  INICIANDO BRN NODE - CLIENTE (v5.1 - Linux)"
+echo "  INICIANDO BRN NODE - WEB WALLET (v5.2 - Linux)"
 echo "============================================================"
 echo
 
@@ -25,8 +28,7 @@ export BRN_MIN_DIFFICULTY=3
 export BRN_MAX_DIFFICULTY=6
 export BRN_DIFF_INTERVAL=6
 export BRN_P2P_PORT=6001
-# [FIX] O endereco do proprio no (ajuste para o IP Tailscale desta maquina Ubuntu se necessario)
-export BRN_SEU_ENDERECO="100.111.253.8:6001" 
+export BRN_SEU_ENDERECO="100.111.253.8:6001"
 export BRN_SKIP_TAILSCALE=0
 export BRN_UVICORN_WORKERS=1
 export ANYIO_THREAD_LIMIT=200
@@ -38,7 +40,7 @@ export BRN_CHECKPOINT_INTERVAL=100
 export BRN_ORIGIN_PUBKEY="03c0f4604d5264b5eda409eac8212267bd76ff46973bb14e01a16c290f437e0e6e"
 export BRN_TCP_TIMEOUT=30.0
 
-# --- [FIX] Bootstrap apontando para o Origin (100.111.253.8) ---
+# --- Bootstrap ---
 export BRN_BOOTSTRAP_PEERS="100.111.253.8:6001,100.84.11.48:6001,100.70.107.15:6001"
 export BRN_POOL_URL="http://100.111.253.8:5000"
 
@@ -60,9 +62,10 @@ export BRN_AUTO_WIRE=1
 # --- Multi-sig ---
 export BRN_STRICT_MULTISIG=0
 
-# --- [FIX] DESTRAVAR MINERAÇÃO (Gates) ---
-# Desliga o bloqueio do fast-sync e permite assumir a nova carteira
+# --- DESTRAVAR MINERACAO ---
 export BRN_FAST_SYNC_UNTIL=0
+# 1 = permite que /api/nova-carteira troque a SK validadora
+# 0 = protege a .validator_sk (recomendado se ela está minerando)
 export BRN_WALLET_SK_OVERWRITE=1
 
 # --- Fast-sync ---
@@ -104,7 +107,6 @@ echo
 echo "[2/9] Verificando dependencias (pode demorar)..."
 $PY -m pip install --upgrade pip --quiet 2>/dev/null || true
 
-# anyio 4.15 quebra GUI
 $PY -c "import anyio; print(anyio.__version__)" 2>/dev/null | grep -q "4.15" && {
     echo "Corrigindo versao do anyio..."
     $PY -m pip install "anyio<4.15.0" --quiet
@@ -162,20 +164,26 @@ done
 [ -f "brn_miner.so" ] && echo "  [ok] brn_miner.so" || echo "  [WARN] brn_miner.so ausente (PoW lento)"
 echo
 
-echo "  --- Versao do blockchain.py ---"
+echo "  --- Versoes ---"
 $PY -c "import blockchain; print('  blockchain.py v' + getattr(blockchain, '__version__', '?'))" 2>/dev/null || {
     echo "  [X] Nao consegui importar blockchain.py"
     exit 1
 }
-echo
-
-# [FIX] Verifica se o trust_network.py foi corrigido
-echo "  --- Testando import do trust_network.py ---"
-$PY -c "import trust_network; print('  [ok] trust_network.py carregado com sucesso (v' + getattr(trust_network, '__version__', '?') + ')')" 2>/dev/null || {
-    echo "  [X] ERRO FATAL NO trust_network.py (O erro do 'global' ainda esta la?)"
-    echo "  [X] Baixe o arquivo v3.15.2 corrigido antes de continuar."
+$PY -c "import trust_network; print('  trust_network.py v' + getattr(trust_network, '__version__', '?'))" 2>/dev/null || {
+    echo "  [X] ERRO FATAL NO trust_network.py"
     exit 1
 }
+$PY -c "import db; print('  db.py v' + getattr(db, '__version__', '?'))" 2>/dev/null || true
+$PY -c "import server; print('  server.py v' + getattr(server, '__version__', '?'))" 2>/dev/null || true
+echo
+
+echo "  --- main.py suporta --no-gui? ---"
+if $PY main.py --help 2>&1 | grep -q -- "--no-gui"; then
+    echo "  [ok] --no-gui disponivel (pywebview desligado)"
+else
+    echo "  [WARN] --no-gui NAO suportado — pywebview PODE abrir"
+    echo "         (atualize main.py para v13.9.25+ ou v13.9.27)"
+fi
 echo
 
 echo "  --- Altura do DB ---"
@@ -189,25 +197,59 @@ d.close()
 " 2>/dev/null
 echo
 
-# --- Cria carteira ---
-if [ ! -f "current_wallet.enc" ]; then
-    echo "  --- Criando carteira nova ---"
-    $PY -c "
+# --- Carteira ---
+if [ ! -f "current_wallet.enc" ] && [ ! -f "current_wallet.json" ]; then
+    echo "  --- Nenhuma carteira em disco ---"
+    if [ -f ".validator_sk" ]; then
+        echo "  --- Importando .validator_sk como carteira (preserva endereco que minerou) ---"
+        $PY -c "
+import os
+pw = os.environ.get('BRN_WALLET_SESSION_PASS', 'carteira-windows-2026')
+from pathlib import Path
+from wallet import Wallet
+from secure_store import save_current_wallet
+sk_hex = Path('.validator_sk').read_text().strip().split('|')[0].strip()
+if len(sk_hex) != 64:
+    print('  [X] .validator_sk invalido (len=' + str(len(sk_hex)) + ')')
+else:
+    w = Wallet(private_key_hex=sk_hex)
+    r = save_current_wallet(pw, {'address': w.address, 'private_key': sk_hex, 'public_key': w.pub_hex})
+    if r.get('ok'):
+        print('  [ok] Carteira importada do .validator_sk')
+        print('       endereco:', w.address)
+    else:
+        print('  [X] FALHA:', r.get('msg'))
+"
+    else
+        echo "  --- Criando carteira nova (sem .validator_sk) ---"
+        $PY -c "
 import os
 pw = os.environ.get('BRN_WALLET_SESSION_PASS', 'carteira-windows-2026')
 from wallet import Wallet
 from secure_store import save_current_wallet
 w = Wallet()
 r = save_current_wallet(pw, {'address': w.address, 'private_key': w.priv_hex, 'public_key': w.pub_hex})
-print('  Carteira criada:', w.address) if r.get('ok') else print('  FALHA:', r.get('msg'))
+if r.get('ok'):
+    print('  [ok] Carteira criada')
+    print('       endereco:', w.address)
+else:
+    print('  [X] FALHA:', r.get('msg'))
 "
+    fi
 else
-    echo "  --- current_wallet.enc ja existe ---"
+    echo "  --- Carteira ja existe em disco ---"
+    $PY -c "
+from pathlib import Path
+for f in ('current_wallet.enc', 'current_wallet.json'):
+    p = Path(f)
+    if p.exists():
+        print(f'  [ok] {f} ({p.stat().st_size} bytes)')
+"
 fi
+echo
 
-# --- Cria .validator_sk ---
+# --- .validator_sk ---
 if [ ! -f ".validator_sk" ]; then
-    echo
     echo "  --- Gerando .validator_sk ---"
     $PY -c "
 from wallet import Wallet
@@ -221,13 +263,48 @@ else
     echo "  --- .validator_sk ja existe ---"
     $PY -c "
 from pathlib import Path
-c = Path('.validator_sk').read_text().strip().split('\n')[0]
-print('  .validator_sk OK' if len(c) == 64 else '  [X] .validator_sk INVALIDO len=' + str(len(c)))
+c = Path('.validator_sk').read_text().strip().split('\n')[0].split('|')[0].strip()
+print('  .validator_sk OK (len=' + str(len(c)) + ')' if len(c) == 64 else '  [X] .validator_sk INVALIDO len=' + str(len(c)))
 "
 fi
 echo
 
-# --- Verifica auto_wire ---
+# --- Diagnostico wallet vs validator ---
+echo "  --- Diagnostico: wallet vs .validator_sk ---"
+$PY -c "
+import os
+from pathlib import Path
+pw = os.environ.get('BRN_WALLET_SESSION_PASS', '')
+wallet_addr = ''
+if pw:
+    try:
+        from secure_store import load_current_wallet
+        r = load_current_wallet(pw)
+        if isinstance(r, dict) and r.get('address'):
+            wallet_addr = r.get('address')
+            print('  wallet       :', wallet_addr)
+        else:
+            print('  wallet       : (nao carregou:', r.get('msg', '?') if isinstance(r, dict) else 'sem senha', ')')
+    except Exception as e:
+        print('  wallet       : ERRO', e)
+if Path('.validator_sk').exists():
+    try:
+        from wallet import Wallet
+        sk = Path('.validator_sk').read_text().strip().split('|')[0].strip()
+        if len(sk) == 64:
+            w = Wallet(private_key_hex=sk)
+            print('  validator_sk :', w.address)
+            if wallet_addr and wallet_addr == w.address:
+                print('  [ok] wallet == validator_sk (mesma chave)')
+            elif wallet_addr:
+                print('  [WARN] wallet != validator_sk — sao chaves diferentes')
+                print('         O saldo de mineracao esta em .validator_sk (' + w.address[:16] + '...)')
+    except Exception as e:
+        print('  validator_sk : ERRO', e)
+"
+echo
+
+# --- auto_wire ---
 echo "  --- Verificando deteccao de SK pelo auto_wire ---"
 $PY -c "
 import os
@@ -235,28 +312,21 @@ os.environ['BRN_AUTO_WIRE'] = '1'
 from auto_wire import _detect_sk
 w, src = _detect_sk()
 print('  auto_wire detecta:', src or 'NENHUMA SK') if w else print('  [X] NENHUMA SK ENCONTRADA')
-"
+" 2>/dev/null || echo "  [WARN] auto_wire nao disponivel"
 echo
 
-# --- Forca rede descentralizada ---
-echo "  --- Verificando fila de mineradores ---"
-$PY -c "
-from db import ChainDB
-d = ChainDB('brn_v2_chain.db')
-m = d.get_meta('rede_descentralizada')
-d.close()
-print('  rede_descentralizada =', m or 'nao setado')
-"
+# --- rede descentralizada ---
+echo "  --- Forcando rede descentralizada ---"
 $PY -c "
 from db import ChainDB
 d = ChainDB('brn_v2_chain.db')
 d.set_meta('rede_descentralizada', '1')
 d.close()
 print('  [ok] rede_descentralizada=1')
-"
+" 2>/dev/null
 echo
 
-# --- Conectividade ---
+# --- conectividade ---
 echo "  --- Conectividade dos peers ---"
 for PEER in 100.111.253.8:6001 100.84.11.48:6001 100.70.107.15:6001; do
     IP="${PEER%:*}"
@@ -300,23 +370,42 @@ echo "OK."
 echo
 
 # ============================================================
-#  [7/9] GUI OPENER
+#  [7/9] GUI OPENER — WEB WALLET NO NAVEGADOR
 # ============================================================
-echo "[7/9] GUI opener disparado (aguarda :5000)..."
+echo "[7/9] GUI opener (aguarda :5000 e abre navegador)..."
 (
-    for i in $(seq 1 60); do
+    for i in $(seq 1 90); do
         if curl -s -o /dev/null -w "%{http_code}" --max-time 2 http://127.0.0.1:5000/health 2>/dev/null | grep -q "200"; then
-            echo "[GUI] wallet aberta"
+            for j in $(seq 1 10); do
+                if curl -s -o /dev/null -w "%{http_code}" --max-time 2 "http://127.0.0.1:5000/wallet" 2>/dev/null | grep -qE "^[23]"; then
+                    break
+                fi
+                sleep 1
+            done
+
+            WALLET_URL="http://127.0.0.1:5000/wallet"
+            echo ""
+            echo "============================================================"
+            echo "  [GUI] ABRINDO WALLET WEB:"
+            echo "        $WALLET_URL"
+            echo "============================================================"
+            echo ""
+
             if command -v xdg-open >/dev/null 2>&1; then
-                xdg-open "http://127.0.0.1:5000/wallet" >/dev/null 2>&1
-            elif command -v lynx >/dev/null 2>&1; then
-                lynx "http://127.0.0.1:5000/wallet"
+                xdg-open "$WALLET_URL" >/dev/null 2>&1 &
+                echo "  [ok] navegador aberto via xdg-open"
+            elif command -v sensible-browser >/dev/null 2>&1; then
+                sensible-browser "$WALLET_URL" >/dev/null 2>&1 &
+                echo "  [ok] navegador aberto via sensible-browser"
+            else
+                echo "  [WARN] nenhum browser detectado — abra manualmente:"
+                echo "         $WALLET_URL"
             fi
             exit 0
         fi
         sleep 2
     done
-    echo "[GUI] timeout - abra manualmente http://127.0.0.1:5000/wallet"
+    echo "[GUI] timeout — abra manualmente: http://127.0.0.1:5000/wallet"
 ) &
 echo "[ok] GUI opener iniciado em background"
 echo
@@ -331,19 +420,29 @@ echo "[ok] tail PID=$TAIL_PID"
 echo
 
 # ============================================================
-#  [9/9] INICIA NO COM REDIRECIONAMENTO (sem pipe)
+#  [9/9] INICIA NO (--no-gui)
 # ============================================================
 echo "[9/9] Iniciando no (Ctrl+C para parar)..."
 echo "============================================================"
 echo "  API    : http://127.0.0.1:5000"
 echo "  WALLET : http://127.0.0.1:5000/wallet"
+echo "  HEALTH : http://127.0.0.1:5000/health"
 echo "  LOG    : $LOG_FILE"
 echo "============================================================"
 echo
 
+# [FIX v5.2] --no-gui OBRIGATÓRIO: desliga o pywebview antigo que está
+# quebrado (app_wallet_v3 v2.1.1 não tem generate_access_link, etc.)
+# A web wallet v3.23 em /wallet funciona independente e é aberta pelo xdg-open.
 MAIN_ARGS=""
+if $PY main.py --help 2>&1 | grep -q -- "--no-gui"; then
+    MAIN_ARGS="--no-gui"
+else
+    echo "[WARN] --no-gui NAO suportado pelo main.py atual."
+    echo "       pywebview PODE abrir e vai quebrar. Atualize main.py."
+fi
 if $PY main.py --help 2>&1 | grep -q -- "--skip-verify"; then
-    MAIN_ARGS="--skip-verify"
+    MAIN_ARGS="$MAIN_ARGS --skip-verify"
 fi
 
 echo "[sh] python3 main.py $MAIN_ARGS"
@@ -362,7 +461,6 @@ cleanup() {
 }
 trap cleanup INT TERM
 
-# Redireciona stdout+stderr direto pro arquivo (SEM pipe)
 $PY main.py $MAIN_ARGS > "$LOG_FILE" 2>&1
 
 cleanup
