@@ -1,39 +1,39 @@
 # ============================================================
-# BRN-V002 — dependências pinadas (range compatível ~=X.Y)
-# Intervalo `~= X.Y` trava major.minor (atualiza só patch/minor
-# compatível) para builds reproduzíveis sem quebra de major.
-# Python alvo: 3.11 (Dockerfile); compatível com 3.10–3.13.
+# BRN-V002 — dependências (v3.0, 2026-12-14)
+# ============================================================
+# Estratégia: >= (mínimo) em vez de ~= (pino exato).
+# Assim o pip aceita a versão instalada + atualizações compatíveis.
+# Só pino onde quebra conhecida (ex.: anyio 4.15 quebra GUI).
+#
+# Python alvo: 3.10 – 3.13
+# Testado com: Python 3.11
 # ============================================================
 
-# Core Blockchain (Ed25519/secp256k1, hashing, encoding)
-cryptography~=50.0
-argon2-cffi~=25.1
-orjson~=3.13
-requests[socks]~=2.34
+# --- Core blockchain (Ed25519/secp256k1, KDF, hashing) ---
+cryptography>=42.0,<50
+argon2-cffi>=23.1,<26
+orjson>=3.9,<4
+requests[socks]>=2.31,<3
 
-# Servidor HTTP (FastAPI + Uvicorn, server_fastapi.py)
-fastapi~=0.165
-uvicorn[standard]~=0.54
-uvloop~=0.23; sys_platform != "win32"
+# --- Servidor HTTP moderno (FastAPI + Uvicorn) ---
+fastapi>=0.110,<1.0
+uvicorn[standard]>=0.27,<1.0
+uvloop>=0.19,<1.0; sys_platform != "win32"
 
-# Servidor Web Legado (Flask fallback, server.py / explorer.py)
-flask~=3.1
-flask-cors~=6.0
-waitress~=3.0
+# --- Fallback Flask (server.py / explorer.py / tracker.py) ---
+flask>=3.0,<4
+flask-cors>=4.0,<7
+waitress>=2.1,<4
 
-# Mineração e Carteira (BIP39 mnemonic; GUI desktop)
-mnemonic==0.21
-# pywebview é usado pela carteira desktop (app_wallet_v3.py);
-# em nó headless (Render/Koyeb/Docker) pode ser removido sem erro.
-pywebview~=6.2
+# --- Carteira ---
+mnemonic>=0.21,<1
+# pywebview é opcional: só quem usa a janela nativa precisa.
+# Em modo web (--no-gui) ou headless (--headless), não é carregado.
+pywebview>=5.0,<7
 
-# Banco de dados e Métricas
-# pymongo já vem com GridFS (backup_manager.py:
-# save_to_mongo() / restore_from_mongo() / list_mongo_backups()).
-# Não há pacote extra "gridfs".
-pymongo~=4.20
-pysocks==1.7.1
+# --- Banco de dados e métricas ---
+pymongo>=4.5,<5
+pysocks>=1.7.1,<2
 
-# Ponte BTC (btc_sender.py / offramp_manager.py — construir e
-# assinar transações BTC; opcional quando o offramp estiver desligado)
-bitcoinlib~=0.7
+# --- Ponte BTC (opcional se offramp desligado) ---
+bitcoinlib>=0.6.14,<1.0
