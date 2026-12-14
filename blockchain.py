@@ -1,17 +1,28 @@
 """blockchain.py — Núcleo da Blockchain BRN
 Versão: 9.7.3 | Data: 14/12/2026
 ================================================================
-v9.7.3 (2026-12-14) — FIX CRÍTICO DE PERSISTÊNCIA:
-  [FIX] accept_block() agora VERIFICA se self.db.height() avançou
-        após chamar apply_block_atomic(). Se o banco não persistiu
-        (bug silencioso do SQLite/WAL), retorna False com erro claro
-        em vez de retornar True e causar "salto de altura" no bloco
-        seguinte.
-  [FIX] Removida a verificação redundante de altura dentro de
-        _validate_validators_sig() que causava falsos positivos de
-        "salto de altura" quando o banco estava em estado inconsistente.
-        A verificação correta já é feita em validate_block().
-  [KEEP] 100% do v9.7.2 (gate manual, apply_block_atomic, reorg, etc.)
+v9.7.3 (2026-12-14) — PERSISTÊNCIA E DIAGNÓSTICO:
+  [FIX] accept_block() agora verifica EXPLICITAMENTE que
+        self.db.height() avançou após apply_block_atomic().
+        Se o SQLite falhar silenciosamente (WAL/lock/disk), retorna
+        False com erro "BUG DE PERSISTÊNCIA" em vez de retornar True
+        e causar "salto de altura" no bloco seguinte.
+  [FIX] accept_block() é IDEMPOTENTE: se o bloco já existe no DB,
+        retorna True (não é erro — é retry de sync/manual). Antes
+        retornava False com "já existe", forçando o sync_manager a
+        abortar o lote desnecessariamente.
+  [FIX] Removida a checagem redundante de "salto de altura" dentro
+        de _validate_validators_sig(). O validate_block() já garante
+        block["height"] == prev_height + 1 ANTES de chamar a função.
+        A checagem dupla produzia mensagem enganosa ("multi-sig:
+        salto de altura") quando o problema real era DB inconsistente.
+  [MELH] validate_block() loga o motivo exato quando prev_hash ou
+        altura falham, distinguindo os dois casos (eram ambos
+        "prev_hash incorreto" e "altura invalida" sem contexto).
+  [KEEP] 100% do v9.7.2: manual_mining_gate (≥3 peers exatos),
+        CONSENSUS_STRICT_FROM_HEIGHT (6000), apply_block_atomic,
+        _count_synced_peers, _count_external_sigs, auto-wire,
+        PBFT opcional, checkpoints, quórum REQUIRE_ALL_SIGS.
 ================================================================
 """
 from __future__ import annotations
@@ -102,14 +113,14 @@ MANUAL_MIN_PEERS_FOR_MINING = max(3, int(MIN_PEERS_FOR_MINING))
 if CONSENSUS_STRICT_FROM_HEIGHT > 0:
     log.warning(
         "[CONSENSUS] A partir do bloco #%d: consenso ESTRITO "
-        "(sem bypass, ≥%d peers sincronizados para minerar).",
+        "(sem bypass de multi-sig, exige ≥%d peers sincronizados).",
         CONSENSUS_STRICT_FROM_HEIGHT, MIN_PEERS_FOR_MINING,
     )
 
 if BRN_STRICT_MULTISIG:
     BRN_BOOTSTRAP_SKIP_SIGS_UNTIL = 0
     BRN_ASSUME_VALID_UNTIL = 0
-    log.warning("[STRICT] BRN_STRICT_MULTISIG=1 — bypasses desativados.")
+    log.warning("[STRICT] BRN_STRICT_MULTISIG=1 — TODOS os bypasses desativados.")
 
 if not (0.0 < VALIDATOR_QUORUM <= 1.0):
     VALIDATOR_QUORUM = 0.67
@@ -117,6 +128,24 @@ if SIG_COLLECT_TIMEOUT <= 0:
     SIG_COLLECT_TIMEOUT = 10.0
 if BOOTSTRAP_TRUST_THRESHOLD < 0:
     BOOTSTRAP_TRUST_THRESHOLD = 500.0
+if BRN_BOOTSTRAP_SKIP_SIGS_UNTIL < 0:
+    BRN_BOOTSTRAP_SKIP_SIGS_UNTIL = 0
+if BRN_ASSUME_VALID_UNTIL < 0:
+    BRN_ASSUME_VALID_UNTIL = 0
+if BRN_CHECKPOINT_AUTO_HEIGHT < 0:
+    BRN_CHECKPOINT_AUTO_HEIGHT = 0
+if BRN_PBFT_START_HEIGHT < 0:
+    BRN_PBFT_START_HEIGHT = 0
+
+if BRN_ASSUME_VALID_UNTIL > 0:
+    log.warning("[ASSUME-VALID] Ativo até altura %d.", BRN_ASSUME_VALID_UNTIL)
+if BRN_CHECKPOINT_AUTO_HEIGHT > 0:
+    log.warning("[AUTO-CHECKPOINT] Checkpoint automático na altura %d.",
+                BRN_CHECKPOINT_AUTO_HEIGHT)
+if BRN_PBFT_ENFORCE:
+    log.warning("[PBFT] ENFORCE=1 — altura ≥ %d", BRN_PBFT_START_HEIGHT)
+if BRN_TRUST_FALLBACK_TO_TOP:
+    log.warning("[TRUST] BRN_TRUST_FALLBACK_TO_TOP=1 — fallback ATIVO")
 
 GENESIS_PREV      = "0" * 64
 GENESIS_TIMESTAMP = 1700000000
@@ -133,9 +162,14 @@ NETWORK_SECRET = os.environ.get("BRN_NETWORK_SECRET", "").strip()
 try:
     import brn_miner as _brn_miner_c
     _HAS_C_MINER = _brn_miner_c.is_available()
-except Exception:
+    if _HAS_C_MINER:
+        log.info("PoW C acceleration ATIVA (%s)", _brn_miner_c.library_path())
+    else:
+        log.info("PoW C acceleration indisponível — usando Python puro")
+except Exception as _e:
     _brn_miner_c = None
     _HAS_C_MINER = False
+    log.debug("brn_miner.py nao disponivel: %s", _e)
 
 
 def miner_info() -> dict:
@@ -165,6 +199,8 @@ def get_checkpoints() -> dict:
 
 def _create_auto_checkpoint(block: dict) -> None:
     if _checkpoint_priv is None:
+        log.warning("[CHECKPOINT] #%d NÃO criado: _checkpoint_priv None",
+                    block["height"])
         return
     try:
         from checkpoints import sign_checkpoint, save_checkpoints, load_checkpoints
@@ -176,7 +212,8 @@ def _create_auto_checkpoint(block: dict) -> None:
         cps[str(h)] = cp
         save_checkpoints(cps)
         _checkpoints[str(h)] = cp
-        log.warning("[CHECKPOINT] #%d criado automaticamente", h)
+        log.warning("[CHECKPOINT] #%d criado automaticamente: %s...",
+                    h, block["hash"][:32])
     except Exception as e:
         log.error("[CHECKPOINT] #%d falhou: %s", block["height"], e)
 
@@ -237,7 +274,8 @@ def sign_block_as_validator(block: dict, priv) -> dict:
         h = signing_hash_block(block)
         sig = priv.sign(h)
         return {"pubkey": priv.pub_hex, "signature": sig}
-    except Exception:
+    except Exception as e:
+        log.debug("sign_block falhou: %s", e)
         return {}
 
 
@@ -471,19 +509,23 @@ class Blockchain:
                 self.db.conn.execute("PRAGMA journal_mode=WAL;")
                 self.db.conn.execute("PRAGMA synchronous=NORMAL;")
                 self.db.conn.execute("PRAGMA busy_timeout=30000;")
+                log.info("[DB] SQLite otimizado com WAL mode e 30s de timeout.")
         except Exception as e:
-            log.warning(f"[DB] Não foi possível aplicar WAL/timeout: {e}")
+            log.warning("[DB] Não foi possível aplicar WAL/timeout: %s", e)
 
         self.genesis_expected_hash = None
-        self.network_secret = network_secret if network_secret is not None else NETWORK_SECRET
+        self.network_secret = (network_secret if network_secret is not None
+                               else NETWORK_SECRET)
 
         if require_auth_tag is None:
             require_auth_tag = os.environ.get("BRN_REQUIRE_AUTH_TAG", "1") == "1"
         self._auth_tag_requested = bool(require_auth_tag)
-        self.require_auth_tag = self._auth_tag_requested and bool(self.network_secret)
+        self.require_auth_tag = (self._auth_tag_requested
+                                 and bool(self.network_secret))
 
         self.on_block_mined = None
         self._fork_signal = None
+
         self.trust_net = None
         self.p2p = None
         self._sign_collector = None
@@ -496,9 +538,9 @@ class Blockchain:
                 from auto_wire import wire_all as _wire
                 _wire(self, verbose=False)
             except ImportError:
-                pass
+                log.debug("[auto-wire] auto_wire.py não encontrado")
             except Exception as _e:
-                log.debug(f"[auto-wire] falhou: {_e}")
+                log.debug("[auto-wire] falhou: %s", _e)
 
         fila_salva = self.db.get_meta("fila_mineracao")
         self.fila_mineracao = json.loads(fila_salva) if fila_salva else {}
@@ -521,6 +563,8 @@ class Blockchain:
 
     def set_trust_net(self, trust):
         self.trust_net = trust
+        log.info("[Blockchain] trust_net injetado (%d nós)",
+                 len(getattr(trust, 'nodes', {})))
 
     def set_p2p(self, p2p):
         self.p2p = p2p
@@ -528,11 +572,12 @@ class Blockchain:
             try:
                 from auto_wire import make_default_collector, wire_all
                 self._sign_collector = make_default_collector(self)
+                log.info("[auto-wire] sign_collector criado após set_p2p")
                 wire_all(self, verbose=True)
             except ImportError:
-                pass
+                log.debug("[auto-wire] auto_wire.py não encontrado")
             except Exception as _e:
-                log.debug(f"[auto-wire] collector falhou: {_e}")
+                log.debug("[auto-wire] collector falhou: %s", _e)
 
     def set_local_validator_sk(self, sk) -> None:
         if sk is None:
@@ -542,17 +587,23 @@ class Blockchain:
             from wallet import Wallet
             if isinstance(sk, Wallet):
                 self._local_validator_sk = sk
+                log.info("[SIG] chave local configurada (Wallet)")
                 return
             if isinstance(sk, str):
                 h = sk.strip()
-                if len(h) != 64 or any(c not in "0123456789abcdefABCDEF" for c in h):
+                if (len(h) != 64
+                        or any(c not in "0123456789abcdefABCDEF" for c in h)):
+                    log.warning("[SIG] set_local_validator_sk: hex inválido")
                     self._local_validator_sk = None
                     return
                 self._local_validator_sk = Wallet(private_key_hex=h)
+                log.info("[SIG] chave local configurada (hex)")
                 return
+            log.warning("[SIG] set_local_validator_sk: tipo não suportado (%s)",
+                        type(sk).__name__)
             self._local_validator_sk = None
         except Exception as e:
-            log.warning(f"[SIG] set_local_validator_sk falhou: {e}")
+            log.warning("[SIG] set_local_validator_sk falhou: %s", e)
             self._local_validator_sk = None
 
     def set_sign_collector(self, cb):
@@ -560,6 +611,12 @@ class Blockchain:
 
     def set_pbft(self, pbft) -> None:
         self._pbft = pbft
+        if pbft is not None:
+            log.info("[PBFT] motor injetado (enabled=%s enforce=%s)",
+                     getattr(pbft, "PBFT_ENABLED", "?"),
+                     getattr(pbft, "PBFT_ENFORCE", "?"))
+        else:
+            log.info("[PBFT] motor removido")
 
     def adicionar_na_fila(self, address: str, pubkey: str) -> None:
         if self.rede_descentralizada:
@@ -569,10 +626,13 @@ class Blockchain:
         if address in self.fila_mineracao:
             return
         self.fila_mineracao[address] = pubkey
+        print("[BOOTSTRAP] Novo minerador: %s... (%d/%d)",
+              address[:12], len(self.fila_mineracao), FILA_MAX_MINERADORES)
         self.db.set_meta("fila_mineracao", json.dumps(self.fila_mineracao))
         if len(self.fila_mineracao) >= FILA_MAX_MINERADORES:
             self.rede_descentralizada = True
             self.db.set_meta("rede_descentralizada", "1")
+            print("[BOOTSTRAP] 20 MINERADORES! REDE DESCENTRALIZADA.")
 
     @staticmethod
     def _genesis_with_address(address: str, pubkey_hex: str = "") -> dict:
@@ -595,16 +655,23 @@ class Blockchain:
             if h.startswith("0"):
                 break
             nonce += 1
-        return {
+        g = {
             "height": 0, "hash": h, "prev_hash": GENESIS_PREV,
             "timestamp": GENESIS_TIMESTAMP, "nonce": nonce, "merkle": merkle,
             "difficulty": 1, "transactions": [cb],
             "cumulative_work": work_from_difficulty(1), "validators_sig": [],
         }
+        tag = compute_auth_tag(0, h)
+        if tag:
+            g["auth_tag"] = tag
+        return g
 
     def set_network_secret(self, secret: str) -> None:
         self.network_secret = (secret or "").strip()
-        self.require_auth_tag = self._auth_tag_requested and bool(self.network_secret)
+        self.require_auth_tag = (self._auth_tag_requested
+                                 and bool(self.network_secret))
+        if self._auth_tag_requested and not self.network_secret:
+            log.warning("[auth_tag] BRN_REQUIRE_AUTH_TAG=1 mas secret vazio")
 
     def current_reward(self, height: int) -> int:
         halvings = height // HALVING_INTERVAL
@@ -637,7 +704,8 @@ class Blockchain:
     def cumulative_work(self) -> int:
         total = 0
         with self.db.lock:
-            rows = self.db.conn.execute("SELECT difficulty FROM blocks").fetchall()
+            rows = self.db.conn.execute(
+                "SELECT difficulty FROM blocks").fetchall()
             for r in rows:
                 try:
                     total += work_from_difficulty(r["difficulty"])
@@ -722,12 +790,11 @@ class Blockchain:
             raise ValueError("transacao de contrato sem pubkey do remetente")
         try:
             from bech32 import address_from_pubkey
-            pubkey = bytes.fromhex(pubkey_hex)
-            address = address_from_pubkey(pubkey)
+            address = address_from_pubkey(bytes.fromhex(pubkey_hex))
         except Exception as exc:
             raise ValueError("pubkey do remetente invalida") from exc
         if not address:
-            raise ValueError("nao foi possivel derivar endereco do remetente")
+            raise ValueError("nao foi possivel derivar endereco")
         return address
 
     def _apply_contract_tx(self, tx: dict) -> dict:
@@ -771,13 +838,14 @@ class Blockchain:
         if not from_mempool:
             try:
                 gastos_mem = self.db.utxos_gastos_na_mempool()
-            except (AttributeError, Exception):
+            except Exception:
                 gastos_mem = set()
             for inp in tx["inputs"]:
                 key = (inp["txid"], int(inp["vout"]))
                 if key in gastos_mem:
-                    return False, (f"UTXO {inp['txid'][:16]}...:{inp['vout']} "
-                                   f"ja esta sendo gasta por outra tx na mempool")
+                    return False, (
+                        f"UTXO {inp['txid'][:16]}...:{inp['vout']} "
+                        f"ja esta sendo gasta por outra tx na mempool")
         for inp in tx["inputs"]:
             if not inp.get("pubkey"):
                 return False, "input sem pubkey"
@@ -801,17 +869,19 @@ class Blockchain:
             stored_pk = (u["pubkey"] or "").strip()
             if stored_pk and set(stored_pk) != {"0"}:
                 if inp["pubkey"] != stored_pk:
-                    return False, (f"pubkey mismatch: input={inp['pubkey'][:16]}... "
+                    return False, (f"pubkey mismatch: "
+                                   f"input={inp['pubkey'][:16]}... "
                                    f"utxo={stored_pk[:16]}")
             else:
                 try:
                     from bech32 import address_from_pubkey
-                    derived = address_from_pubkey(bytes.fromhex(inp["pubkey"]))
+                    derived = address_from_pubkey(
+                        bytes.fromhex(inp["pubkey"]))
                 except Exception:
                     return False, "input pubkey invalida"
                 if derived != u["address"]:
-                    return False, (f"address mismatch: deriva {derived[:16]}... "
-                                   f"utxo {u['address'][:16]}...")
+                    return False, (f"address mismatch: deriva "
+                                   f"{derived[:16]}... utxo {u['address'][:16]}...")
             in_sum += u["amount"]
         out_sum = sum(o["amount"] for o in tx["outputs"])
         if out_sum > in_sum:
@@ -820,7 +890,8 @@ class Blockchain:
             return False, "fee abaixo do minimo"
         sig_hash = signing_hash(tx)
         for inp in tx["inputs"]:
-            if not Wallet.verify(sig_hash, inp.get("signature", ""), inp["pubkey"]):
+            if not Wallet.verify(sig_hash, inp.get("signature", ""),
+                                  inp["pubkey"]):
                 return False, "assinatura invalida"
         return True, "ok"
 
@@ -858,8 +929,8 @@ class Blockchain:
         }
         tx["txid"] = txid(tx)
         self.db.add_mempool(tx, 0)
-        log.info(f"[L2] Transação L2 adicionada à mempool: "
-                 f"{tx['txid'][:16]}... (+{amount/1e8} BRN)")
+        log.info("[L2] tx %s (+%s BRN)",
+                 tx["txid"][:16], amount / 1e8)
         return tx["txid"]
 
     def median_time_past(self, height: int) -> int:
@@ -889,15 +960,21 @@ class Blockchain:
                 validators = list(trust.get_top_validators(
                     count=MAX_VALIDATORS) or [])
         except Exception as e:
-            log.warning(f"[VALIDATORS] falhou: {e}")
+            log.warning("[VALIDATORS] falhou: %s", e)
             validators = []
         if not validators and hasattr(trust, "get_top_validators"):
             if BRN_TRUST_FALLBACK_TO_TOP:
                 try:
                     validators = list(trust.get_top_validators(
                         count=MAX_VALIDATORS) or [])
-                except Exception:
+                except Exception as e:
+                    log.warning("[VALIDATORS] fallback falhou: %s", e)
                     validators = []
+            else:
+                log.warning(
+                    "[VALIDATORS] active_validators vazio e "
+                    "BRN_TRUST_FALLBACK_TO_TOP=0 — bootstrap"
+                )
         return sorted({p for p in validators if p})
 
     def _get_active_validators(self) -> list:
@@ -1069,7 +1146,8 @@ class Blockchain:
             peer_tip = (p.get("tip_hash") or "").strip()
             if peer_tip and local_tip and peer_tip != local_tip:
                 result["peers_rejected"].append({
-                    "address": addr, "reason": "tip_hash divergente",
+                    "address": addr,
+                    "reason": "tip_hash divergente",
                     "height": ph, "age_s": age})
                 continue
             result["peers_accepted"].append({
@@ -1097,7 +1175,8 @@ class Blockchain:
             h = int(height)
         except Exception:
             return False
-        return CONSENSUS_STRICT_FROM_HEIGHT > 0 and h >= CONSENSUS_STRICT_FROM_HEIGHT
+        return (CONSENSUS_STRICT_FROM_HEIGHT > 0
+                and h >= CONSENSUS_STRICT_FROM_HEIGHT)
 
     def _count_external_sigs(self, block: dict) -> int:
         try:
@@ -1126,6 +1205,17 @@ class Blockchain:
 
     def _validate_validators_sig(self, block: dict,
                                   validators: Optional[list] = None) -> tuple:
+        """[v9.7.3] Checagem de assinaturas de validadores.
+
+        A verificação de ALTURA (salto/fork) foi REMOVIDA daqui —
+        validate_block() já garante block["height"] == prev_height + 1
+        ANTES de chamar esta função. Manter a checagem dupla causava
+        mensagens enganosas ("multi-sig: salto de altura") quando o
+        problema real era DB inconsistente (bloco não persistido).
+
+        Aqui só validamos ASSINATURAS conforme as regras de bootstrap
+        e consenso estrito.
+        """
         try:
             bh = int(block.get("height", -1))
         except Exception:
@@ -1133,18 +1223,19 @@ class Blockchain:
 
         strict = self._is_strict_consensus_height(bh)
         if strict:
-            if BRN_BOOTSTRAP_SKIP_SIGS_UNTIL > 0 and 0 < bh <= BRN_BOOTSTRAP_SKIP_SIGS_UNTIL:
+            if (BRN_BOOTSTRAP_SKIP_SIGS_UNTIL > 0
+                    and 0 < bh <= BRN_BOOTSTRAP_SKIP_SIGS_UNTIL):
                 log.warning(
                     "[CONSENSUS] altura %d ≥ %d: IGNORANDO "
-                    "BRN_BOOTSTRAP_SKIP_SIGS_UNTIL=%d (consenso estrito)",
-                    bh, CONSENSUS_STRICT_FROM_HEIGHT, BRN_BOOTSTRAP_SKIP_SIGS_UNTIL)
+                    "BRN_BOOTSTRAP_SKIP_SIGS_UNTIL=%d",
+                    bh, CONSENSUS_STRICT_FROM_HEIGHT,
+                    BRN_BOOTSTRAP_SKIP_SIGS_UNTIL)
         else:
             if not BRN_STRICT_MULTISIG and BRN_BOOTSTRAP_SKIP_SIGS_UNTIL > 0:
                 if 0 < bh <= BRN_BOOTSTRAP_SKIP_SIGS_UNTIL:
                     log.warning(
-                        "[SIG] EMERGENCIA: bloco #%d aceito SEM multi-sig "
-                        "(BRN_BOOTSTRAP_SKIP_SIGS_UNTIL=%d). "
-                        "A partir de #%d bypass NÃO vale mais.",
+                        "[SIG] EMERGENCIA: bloco #%d SEM multi-sig "
+                        "(skip_until=%d). A partir de #%d bypass NÃO vale.",
                         bh, BRN_BOOTSTRAP_SKIP_SIGS_UNTIL,
                         CONSENSUS_STRICT_FROM_HEIGHT)
                     return True, ""
@@ -1155,8 +1246,7 @@ class Blockchain:
             if strict:
                 return False, (
                     f"Bloco #{bh} ≥ {CONSENSUS_STRICT_FROM_HEIGHT}: "
-                    f"lista de validadores vazia — impossível validar "
-                    f"assinaturas. Configure trust_network.json.")
+                    f"lista de validadores vazia — configure trust_network.json.")
             return True, ""
 
         required = self._required_signatures(validators)
@@ -1184,6 +1274,7 @@ class Blockchain:
             if pubkey in verified_pubkeys or pubkey in foreign_pubkeys:
                 continue
             if not verify_block_signature(pubkey, block, signature):
+                log.warning("[SIG] assinatura inválida de %s", pubkey[:16])
                 continue
             if pubkey in valid_set:
                 verified_pubkeys.add(pubkey)
@@ -1202,23 +1293,32 @@ class Blockchain:
                         f"{required - 1} assinatura(s) externa(s) exigidas, "
                         f"tem {n_ext}. A rede (≥{MIN_PEERS_FOR_MINING} peers) "
                         f"precisa assinar também.")
+                log.info(
+                    "[CONSENSUS] Bloco #%d ≥ %d: %d/%d sigs (%d externa(s)) — OK",
+                    bh, CONSENSUS_STRICT_FROM_HEIGHT,
+                    got, required, n_ext)
             return True, ""
 
         if strict:
-            missing = [p[:12] + "…" for p in validators if p not in verified_pubkeys]
+            missing = [p[:12] + "…" for p in validators
+                       if p not in verified_pubkeys]
             return False, (
                 f"[CONSENSO ESTRITO ≥{CONSENSUS_STRICT_FROM_HEIGHT}] "
                 f"Bloco #{bh} precisa de {required}/{len(validators)} "
                 f"assinaturas do set local, tem {got}. "
-                f"Faltam: {', '.join(missing[:5])}.")
+                f"Faltam: {', '.join(missing[:5])}. "
+                f"({got_foreign} estrangeira(s) ignorada(s); "
+                f"trust_validators={n_trust}, "
+                f"bootstrap_local={n_bootstrap_local}).")
 
         if (not BRN_STRICT_MULTISIG and n_trust < 2
                 and got == 0 and got_foreign >= 1):
             log.warning(
-                f"[SIG] Bloco #{bh}: aceito em MODO BOOTSTRAP "
-                f"(trust real tem {n_trust} validador(es), "
-                f"{got_foreign} assinatura(s) estrangeira(s) válida(s)). "
-                f"A partir de #{CONSENSUS_STRICT_FROM_HEIGHT} bypass NÃO vale.")
+                "[SIG] Bloco #%d: aceito em MODO BOOTSTRAP "
+                "(trust real tem %d validador(es), "
+                "%d assinatura(s) estrangeira(s) válida(s)). "
+                "A partir de #%d bypass NÃO vale.",
+                bh, n_trust, got_foreign, CONSENSUS_STRICT_FROM_HEIGHT)
             return True, ""
 
         if (not BRN_STRICT_MULTISIG and n_trust < 2
@@ -1231,10 +1331,9 @@ class Blockchain:
                     pass
             if local_pk and local_pk in verified_pubkeys:
                 log.warning(
-                    f"[SIG] Bloco #{bh}: aceito em MODO "
-                    f"BOOTSTRAP LOCAL ({got}/{required} sigs; "
-                    f"único assinante é a própria SK local "
-                    f"{local_pk[:16]}…).")
+                    "[SIG] Bloco #%d: aceito em MODO BOOTSTRAP LOCAL "
+                    "(%d/%d sigs; único assinante é a SK local %s…).",
+                    bh, got, required, local_pk[:16])
                 return True, ""
 
         if (not BRN_STRICT_MULTISIG and n_trust < 2
@@ -1258,22 +1357,26 @@ class Blockchain:
                     pass
             if trusted:
                 log.warning(
-                    f"[SIG] Bloco #{bh}: aceito em MODO BOOTSTRAP "
-                    f"ESTENDIDO ({got}/{required} sigs; assinante "
-                    f"{trusted_pubkey[:16]}… com trust_score>="
-                    f"{BOOTSTRAP_TRUST_THRESHOLD:.0f}).")
+                    "[SIG] Bloco #%d: aceito em MODO BOOTSTRAP ESTENDIDO "
+                    "(%d/%d sigs; assinante %s… trust_score>=%.0f).",
+                    bh, got, required, trusted_pubkey[:16],
+                    BOOTSTRAP_TRUST_THRESHOLD)
                 return True, ""
 
         if got == 0 and got_foreign == 0:
-            return False, f"Bloco #{block.get('height')}: sem assinaturas válidas"
+            return False, (f"Bloco #{block.get('height')}: "
+                           f"sem assinaturas válidas")
 
-        missing = [p[:12] + "…" for p in validators if p not in verified_pubkeys]
+        missing = [p[:12] + "…" for p in validators
+                   if p not in verified_pubkeys]
         prefix = "[STRICT] " if BRN_STRICT_MULTISIG else ""
         return False, (
             f"{prefix}Bloco #{block['height']} precisa de "
             f"{required}/{len(validators)} assinaturas do set local, "
             f"tem {got}. Faltam: {', '.join(missing[:5])}. "
-            f"({got_foreign} estrangeira(s) ignorada(s)).")
+            f"({got_foreign} estrangeira(s) ignorada(s); "
+            f"trust_validators={n_trust}, "
+            f"bootstrap_local={n_bootstrap_local}).")
 
     def diagnose_validators(self) -> dict:
         trust_v = self._get_trust_validators()
@@ -1285,11 +1388,13 @@ class Blockchain:
             except Exception:
                 pass
         return {
-            "trust_validators": trust_v, "active_validators": active_v,
+            "trust_validators": trust_v,
+            "active_validators": active_v,
             "local_pk": local_pk,
             "local_in_trust": (local_pk in trust_v) if local_pk else False,
             "local_in_active": (local_pk in active_v) if local_pk else False,
-            "n_trust": len(trust_v), "n_active": len(active_v),
+            "n_trust": len(trust_v),
+            "n_active": len(active_v),
             "n_bootstrap_local": max(0, len(active_v) - len(trust_v)),
             "n_synced_peers": self._count_synced_peers(),
             "required_sigs": self._required_signatures(active_v),
@@ -1312,16 +1417,34 @@ class Blockchain:
             if (self.genesis_expected_hash
                     and block["hash"] != self.genesis_expected_hash):
                 if self.db.height() == -1:
+                    log.warning("[Blockchain] DB vazio — aceitando Genesis do peer")
                     self.genesis_expected_hash = block["hash"]
                 else:
                     return False, "genesis nao corresponde ao esperado"
 
-        expected_prev = (prev_block["hash"] if prev_block else self.db.tip_hash())
+        # [v9.7.3] Log detalhado quando prev_hash OU altura falham
+        expected_prev = (prev_block["hash"] if prev_block
+                         else self.db.tip_hash())
         if block["prev_hash"] != expected_prev:
+            log.warning(
+                "[validate_block] #%s prev_hash diverge: "
+                "recebido=%s... esperado=%s... (prev_block=%s, db_height=%s)",
+                block.get("height"),
+                str(block.get("prev_hash", ""))[:16],
+                str(expected_prev)[:16],
+                "sim" if prev_block else "não",
+                self.db.height())
             return False, "prev_hash incorreto"
+
         expected_height = ((prev_block["height"] + 1) if prev_block
                            else self.db.height() + 1)
         if block["height"] != expected_height:
+            log.warning(
+                "[validate_block] #%s altura inválida: "
+                "recebida=%s esperada=%s (prev_block=%s, db_height=%s)",
+                block.get("height"), block["height"], expected_height,
+                "sim" if prev_block else "não",
+                self.db.height())
             return False, "altura invalida"
 
         h_int = int(block["height"])
@@ -1343,9 +1466,10 @@ class Blockchain:
             try:
                 mtp = self.median_time_past(block["height"])
                 if block["timestamp"] < mtp:
-                    return False, (f"timestamp ({block['timestamp']}) < MTP ({mtp})")
-            except Exception:
-                pass
+                    return False, (f"timestamp ({block['timestamp']}) < "
+                                   f"MTP ({mtp})")
+            except Exception as e:
+                log.warning("[validate_block] MTP falhou (tolerado): %s", e)
 
         if not meets_difficulty(block["hash"], block["difficulty"]):
             return False, "PoW invalido"
@@ -1353,7 +1477,8 @@ class Blockchain:
                        block["nonce"], block["difficulty"])
         if h != block["hash"]:
             return False, "hash incorreto"
-        calc_merkle = compute_merkle_root([t["txid"] for t in block["transactions"]])
+        calc_merkle = compute_merkle_root(
+            [t["txid"] for t in block["transactions"]])
         if calc_merkle != block["merkle"]:
             return False, "merkle incorreto"
 
@@ -1418,37 +1543,56 @@ class Blockchain:
                     if not ok_pbft:
                         return False, f"pbft: {why_pbft}"
                 except Exception as e:
+                    log.warning("[PBFT] validate_proof exceção: %s", e)
                     if enforce_this_block:
                         return False, f"pbft: exceção {e}"
             elif enforce_this_block:
-                return False, f"bloco #{h_int} sem prova PBFT (pbft_commits)"
+                return False, f"bloco #{h_int} sem prova PBFT"
 
         return True, "ok"
 
+    # ============================================================
+    # [v9.7.3] accept_block com VERIFICAÇÃO DE PERSISTÊNCIA
+    # ============================================================
     def accept_block(self, block: dict,
                      validators: Optional[list] = None) -> tuple:
         """Valida, grava e aplica o bloco.
 
-        [v9.7.3] Verifica EXPLICITAMENTE que self.db.height() avançou
-        após apply_block_atomic(). Se o banco não persistiu (bug
-        silencioso), retorna False com erro claro em vez de retornar
-        True e causar "salto de altura" no bloco seguinte.
+        [v9.7.3] MUDANÇAS CRÍTICAS:
+          1. VERIFICAÇÃO DE PERSISTÊNCIA: depois de apply_block_atomic,
+             confirma que self.db.height() >= block["height"]. Se o
+             SQLite falhar silenciosamente, retorna False com erro
+             "BUG DE PERSISTÊNCIA" — não retorna True e deixa o
+             próximo bloco chegar como "salto de altura".
+          2. IDEMPOTENTE: se o bloco já existe no DB, retorna True
+             (não é erro — é retry de sync/manual). Antes retornava
+             False, forçando sync_manager a abortar o lote.
         """
-        expected_new_height = int(block["height"])
+        expected_height = int(block["height"])
 
+        # 1. Idempotência: bloco já existe → sucesso silencioso
+        try:
+            existing = self.db.get_block(expected_height)
+            if existing:
+                if existing.get("hash") == block.get("hash"):
+                    log.debug(
+                        "[accept_block] #%d já existe (hash match) — idempotente",
+                        expected_height)
+                    return True, existing.get("hash", block["hash"])
+                else:
+                    return False, (
+                        f"Bloco #{expected_height} já existe com hash "
+                        f"diferente (conflito)")
+        except Exception:
+            pass
+
+        # 2. Validação completa
         prev = self.db.get_block_by_hash(block["prev_hash"])
         ok, msg = self.validate_block(block, prev, validators=validators)
         if not ok:
             return False, msg
 
-        try:
-            existing = self.db.get_block(block["height"])
-            if existing:
-                return False, f"Bloco #{block['height']} já existe na blockchain"
-        except Exception:
-            pass
-
-        # [P0-1] Aplicação atômica do bloco
+        # 3. Persistência (atômica via apply_block_atomic, fallback loop)
         try:
             if hasattr(self.db, "apply_block_atomic"):
                 self.db.apply_block_atomic(block)
@@ -1456,34 +1600,32 @@ class Blockchain:
                 self.db.add_block(block)
                 for i, t in enumerate(block["transactions"]):
                     coinbase = (i == 0)
-                    self.db.apply_tx(t, block["height"], coinbase=coinbase)
+                    self.db.apply_tx(t, expected_height, coinbase=coinbase)
                     if i > 0:
                         self.db.remove_mempool(t["txid"])
         except Exception as e:
-            return False, f"Erro ao aplicar bloco #{block['height']}: {e}"
+            return False, f"Erro ao aplicar bloco #{expected_height}: {e}"
 
-        # [v9.7.3] VERIFICAÇÃO EXPLÍCITA DE PERSISTÊNCIA
+        # 4. [v9.7.3] VERIFICAÇÃO EXPLÍCITA DE PERSISTÊNCIA
         try:
             new_height = int(self.db.height())
         except Exception as e:
-            return False, f"Erro ao verificar altura após aplicar #{block['height']}: {e}"
-
-        if new_height != expected_new_height:
-            log.error(
-                "[DB-PERSISTENCE] BUG CRÍTICO: apply_block_atomic(bloco #%d) "
-                "retornou sem erro, mas o DB está em #%d (esperado #%d). "
-                "O bloco NÃO foi persistido. Verifique WAL/locks/permite.",
-                expected_new_height, new_height, expected_new_height,
-            )
             return False, (
-                f"BUG DE PERSISTÊNCIA: bloco #{expected_new_height} aplicado "
-                f"sem erro, mas DB está em #{new_height}. "
-                f"Rejeitando para evitar corrupção. "
-                f"(WAL/lock/disk issue?)"
-            )
+                f"Erro ao verificar altura após aplicar #{expected_height}: {e}")
 
-        # Registra assinaturas no trust
-        if self.trust_net is not None and block["height"] > 0:
+        if new_height < expected_height:
+            log.error(
+                "[DB-PERSISTENCE] BUG: apply_block_atomic(#%d) retornou sem "
+                "erro, mas DB está em #%d (esperado ≥ #%d). "
+                "O bloco NÃO foi persistido (WAL/lock/disk?).",
+                expected_height, new_height, expected_height)
+            return False, (
+                f"BUG DE PERSISTÊNCIA: bloco #{expected_height} aplicado "
+                f"sem erro mas DB está em #{new_height}. "
+                f"WAL/lock/disk issue? Rejeitando para evitar corrupção.")
+
+        # 5. Registra assinaturas no trust (best-effort)
+        if self.trust_net is not None and expected_height > 0:
             try:
                 sigs = block.get("validators_sig", []) or []
                 seen = set()
@@ -1495,17 +1637,17 @@ class Blockchain:
                         continue
                     seen.add(pk)
                     if hasattr(self.trust_net, "record_block_signed"):
-                        self.trust_net.record_block_signed(pk, block["height"])
+                        self.trust_net.record_block_signed(pk, expected_height)
             except Exception as e:
-                log.debug(f"[accept_block] record_block_signed falhou: {e}")
+                log.debug("[accept_block] record_block_signed: %s", e)
 
+        # 6. Checkpoint automático + assinatura (best-effort)
         if (BRN_CHECKPOINT_AUTO_HEIGHT > 0
-                and int(block["height"]) == BRN_CHECKPOINT_AUTO_HEIGHT):
+                and expected_height == BRN_CHECKPOINT_AUTO_HEIGHT):
             _create_auto_checkpoint(block)
-
         _maybe_sign_checkpoint(block)
 
-        # Contratos aplicados após commit
+        # 7. Contratos (side-effects fora do DB de UTXO)
         for i, t in enumerate(block["transactions"]):
             if i == 0:
                 continue
@@ -1520,7 +1662,8 @@ class Blockchain:
         return True, block["hash"]
 
     def _attach_auth_tag(self, block: dict) -> dict:
-        tag = compute_auth_tag(block["height"], block["hash"], self.network_secret)
+        tag = compute_auth_tag(block["height"], block["hash"],
+                                self.network_secret)
         if tag:
             block["auth_tag"] = tag
         return block
@@ -1548,17 +1691,28 @@ class Blockchain:
         local_sk = self._local_validator_sk
         if local_sk is not None:
             entry = sign_block_as_validator(block, local_sk)
-            if entry:
+            if not entry:
+                log.warning("[SIG] assinatura local falhou (chave inválida?)")
+            else:
                 pk = entry.get("pubkey", "")
                 if pk in valid_set:
-                    if verify_block_signature(pk, block, entry.get("signature", "")):
+                    if verify_block_signature(pk, block,
+                                               entry.get("signature", "")):
                         sigs.append(entry)
                         seen.add(pk)
+                    else:
+                        log.warning("[SIG] assinatura local inválida (%s)",
+                                    pk[:16])
+                elif pk:
+                    log.info("[SIG] pubkey local %s não é validador ativo",
+                             pk[:16])
 
         if self._sign_collector is not None:
             extra: list = []
             try:
-                from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutTimeout
+                from concurrent.futures import (
+                    ThreadPoolExecutor, TimeoutError as FutTimeout
+                )
                 _pool = ThreadPoolExecutor(
                     max_workers=1, thread_name_prefix="sig-collect")
                 try:
@@ -1566,35 +1720,49 @@ class Blockchain:
                     try:
                         extra = _fut.result(timeout=SIG_COLLECT_TIMEOUT) or []
                     except FutTimeout:
+                        log.warning(
+                            "[SIG] _sign_collector timeout após %.1fs",
+                            SIG_COLLECT_TIMEOUT)
                         extra = []
                 finally:
                     _pool.shutdown(wait=False)
             except Exception as e:
-                log.warning(f"[SIG] _sign_collector falhou: {e}")
+                log.warning("[SIG] _sign_collector falhou: %s", e)
 
             for entry in extra:
                 if not isinstance(entry, dict):
                     continue
                 pk = (entry.get("pubkey") or "").strip()
                 sg = (entry.get("signature") or "").strip()
-                if not pk or not sg or pk not in valid_set or pk in seen:
+                if not pk or not sg:
+                    continue
+                if pk not in valid_set:
+                    log.warning("[SIG] coletor devolveu pubkey desconhecida: %s",
+                                pk[:16])
+                    continue
+                if pk in seen:
                     continue
                 if verify_block_signature(pk, block, sg):
                     sigs.append(entry)
                     seen.add(pk)
+                else:
+                    log.warning("[SIG] coletor devolveu assinatura inválida: %s",
+                                pk[:16])
 
         return sigs
 
     def mine_block(self, miner_address: str, miner_pubkey: str) -> dict:
         if not miner_pubkey:
             raise ValueError("mine_block: miner_pubkey é obrigatória")
-        return self.mine_block_interruptible(miner_address, miner_pubkey, None)
+        return self.mine_block_interruptible(
+            miner_address, miner_pubkey, None)
 
     def mine_block_interruptible(self, miner_address: str, miner_pubkey: str,
                                   should_continue=None, progress_cb=None,
                                   *, manual: bool = True) -> dict:
         if not miner_pubkey:
-            raise ValueError("mine_block_interruptible: miner_pubkey é obrigatória")
+            raise ValueError(
+                "mine_block_interruptible: miner_pubkey é obrigatória")
 
         height = self.db.height() + 1
 
@@ -1602,8 +1770,11 @@ class Blockchain:
             gate = self.manual_mining_gate()
             if not gate["mining_allowed"]:
                 log.warning(
-                    "[MANUAL-GATE] Bloco #%d: mineração manual BLOQUEADA — %s",
-                    height, gate["reason"])
+                    "[MANUAL-GATE] Bloco #%d BLOQUEADO — %s "
+                    "(local=%d rede=%d sync=%d/%d)",
+                    height, gate["reason"], gate["local_height"],
+                    gate["network_max_height"],
+                    gate["synced_peer_count"], gate["required_peer_count"])
                 return None
 
         if self._is_strict_consensus_height(height):
@@ -1611,12 +1782,21 @@ class Blockchain:
             need = self._min_peers_for_mining()
             if n_synced < need:
                 log.warning(
-                    "[CONSENSUS] Bloco #%d ≥ %d: mineração BLOQUEADA — "
-                    "%d/%d peers sincronizados",
-                    height, CONSENSUS_STRICT_FROM_HEIGHT, n_synced, need)
+                    "[CONSENSUS] Bloco #%d ≥ %d BLOQUEADO — "
+                    "%d/%d peers sincronizados (±%d)",
+                    height, CONSENSUS_STRICT_FROM_HEIGHT,
+                    n_synced, need, PEER_SYNC_TOLERANCE)
                 return None
+            log.info(
+                "[CONSENSUS] Bloco #%d ≥ %d: %d/%d peers — liberado",
+                height, CONSENSUS_STRICT_FROM_HEIGHT, n_synced, need)
 
         validators = self._get_active_validators()
+        if BRN_STRICT_MULTISIG:
+            log.info("[STRICT] minerando com %d validador(es), quórum=%s",
+                     len(validators),
+                     "ALL" if REQUIRE_ALL_SIGS else VALIDATOR_QUORUM)
+
         reward = self.current_reward(height)
         diff = self.current_difficulty()
 
@@ -1672,25 +1852,64 @@ class Blockchain:
         ok_sig, msg_sig = self._validate_validators_sig(
             block, validators=validators)
         if not ok_sig:
-            log.warning(f"[MINER] bloco #{height} REJEITADO (multi-sig): {msg_sig}")
+            log.warning("[MINER] bloco #%d REJEITADO (multi-sig): %s",
+                        height, msg_sig)
             return None
 
         if self._pbft is not None:
             try:
                 decided = self._pbft.propose(block)
-                if not decided and BRN_PBFT_ENFORCE and height >= BRN_PBFT_START_HEIGHT:
-                    return None
                 if decided:
-                    self._pbft.attach_proof(block)
+                    if not self._pbft.attach_proof(block):
+                        _matched = False
+                        try:
+                            _lock = getattr(self._pbft, "lock", None)
+                            _states = getattr(self._pbft, "states", None)
+                            if _lock is not None and _states is not None:
+                                with _lock:
+                                    for (_v, _s), _st in _states.items():
+                                        if (getattr(_st, "decided", False)
+                                                and getattr(_st, "block_hash", None)
+                                                == block.get("hash")):
+                                            block["pbft_view"] = _st.view
+                                            block["pbft_seq"] = _st.seq
+                                            block["pbft_commits"] = [
+                                                {"pubkey": _pk,
+                                                 "signature": _sg}
+                                                for _pk, _sg in _st.commits.items()
+                                            ]
+                                            _matched = True
+                                            break
+                        except Exception as _e:
+                            log.debug("[PBFT] fallback attach_proof: %s", _e)
+                        if not _matched:
+                            log.warning(
+                                "[PBFT] bloco #%d decidiu mas attach falhou",
+                                height)
+                            if (BRN_PBFT_ENFORCE
+                                    and height >= BRN_PBFT_START_HEIGHT):
+                                return None
+                else:
+                    if (BRN_PBFT_ENFORCE
+                            and height >= BRN_PBFT_START_HEIGHT):
+                        log.warning("[PBFT] bloco #%d NÃO decidido — "
+                                    "descartando (ENFORCE=1)", height)
+                        return None
+                    else:
+                        log.warning("[PBFT] bloco #%d sem quórum PBFT — "
+                                    "multi-sig (ENFORCE=0)", height)
             except Exception as e:
-                if BRN_PBFT_ENFORCE and height >= BRN_PBFT_START_HEIGHT:
+                log.error("[PBFT] propose #%d: %s", height, e)
+                if (BRN_PBFT_ENFORCE
+                        and height >= BRN_PBFT_START_HEIGHT):
                     return None
 
         ok, msg = self.accept_block(block, validators=validators)
         if ok:
             self._fire_block_mined(block)
             return block
-        log.warning(f"[MINER] bloco #{height} minerado mas REJEITADO: {msg}")
+        log.warning("[MINER] bloco #%d minerado mas REJEITADO: %s",
+                    height, msg)
         return None
 
     def state_snapshot(self) -> dict:
@@ -1770,7 +1989,8 @@ def _verify_chain_dict_method(self):
         from chain_validator import verify_chain as _verify_ext
         return _verify_ext(self).to_dict()
     except ImportError as e:
-        return {"valid": False, "errors": [f"chain_validator indisponivel: {e}"]}
+        return {"valid": False,
+                "errors": [f"chain_validator indisponivel: {e}"]}
 
 
 Blockchain.reorg_to = _reorg_to_method
