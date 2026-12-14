@@ -49,6 +49,7 @@
         /* Buttons */
         .btn { background: var(--bg-hover); color: var(--text); border: 1px solid var(--border); padding: 8px 16px; border-radius: 6px; cursor: pointer; font-size: 0.9rem; transition: 0.2s; display: inline-flex; align-items: center; gap: 8px; }
         .btn:hover { background: var(--border); }
+        .btn:disabled { opacity: 0.5; cursor: not-allowed; }
         .btn-primary { background: #238636; border-color: #2ea043; color: white; }
         .btn-primary:hover { background: #2ea043; }
         .btn-accent { background: #1f6feb; border-color: #388bfd; color: white; }
@@ -62,7 +63,7 @@
         .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-bottom: 16px; }
         .info-box { background: var(--bg); border: 1px solid var(--border); padding: 12px; border-radius: 6px; }
         .info-label { font-size: 0.75rem; text-transform: uppercase; color: var(--text-muted); margin-bottom: 4px; }
-        .info-value { font-size: 1.1rem; font-weight: 600; color: var(--text); }
+        .info-value { font-size: 1.1rem; font-weight: 600; color: var(--text); word-break: break-all; }
 
         /* Alert Box */
         .alert { padding: 12px; border-radius: 6px; margin-bottom: 16px; font-size: 0.9rem; display: none; }
@@ -70,8 +71,10 @@
         .alert.error { background: rgba(248, 81, 73, 0.1); border: 1px solid var(--red); color: var(--red); display: block; }
 
         /* Mobile Link Section */
-        .mobile-link-box { background: rgba(88, 166, 255, 0.1); border: 1px solid var(--accent); border-radius: 8px; padding: 16px; margin-top: 16px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; }
-        .mobile-link-box input { margin-bottom: 0; flex: 1; min-width: 200px; background: var(--bg-card); color: var(--green); font-family: monospace; }
+        .mobile-link-box { background: rgba(88, 166, 255, 0.1); border: 1px solid var(--accent); border-radius: 8px; padding: 16px; margin-top: 16px; }
+        .mobile-link-box .input-group { display: flex; gap: 8px; margin-top: 12px; }
+        .mobile-link-box input { margin-bottom: 0; background: var(--bg-card); color: var(--green); font-family: monospace; }
+        .mobile-link-box small { display: block; color: var(--text-muted); margin-top: 8px; }
     </style>
 </head>
 <body>
@@ -87,9 +90,9 @@
 
         <!-- Tabs Navigation -->
         <div class="tabs">
-            <div class="tab active" onclick="switchTab('tab-carteira')">Carteira</div>
-            <div class="tab" onclick="switchTab('tab-enviar')">Enviar</div>
-            <div class="tab" onclick="switchTab('tab-explorador')">Explorador</div>
+            <div class="tab active" onclick="switchTab(event, 'tab-carteira')">Carteira</div>
+            <div class="tab" onclick="switchTab(event, 'tab-enviar')">Enviar</div>
+            <div class="tab" onclick="switchTab(event, 'tab-explorador')">Explorador</div>
         </div>
 
         <!-- ABA CARTEIRA -->
@@ -101,7 +104,7 @@
                 <div class="grid">
                     <div class="info-box">
                         <div class="info-label">Endereço</div>
-                        <div class="info-value" id="walletAddress" style="font-size: 0.8rem; word-break: break-all;">Não carregada</div>
+                        <div class="info-value" id="walletAddress" style="font-size: 0.8rem;">Não carregada</div>
                     </div>
                     <div class="info-box">
                         <div class="info-label">Saldo</div>
@@ -109,26 +112,34 @@
                     </div>
                 </div>
 
+                <!-- Formulário de Desbloqueio -->
                 <div id="unlockSection" style="display: none;">
                     <p>Digite a senha para desbloquear a carteira:</p>
                     <input type="password" id="inputSenhaUnlock" placeholder="Senha da carteira">
-                    <button class="btn btn-primary" onclick="desbloquearCarteira()">Desbloquear</button>
+                    <button class="btn btn-primary" id="btnUnlock" onclick="desbloquearCarteira()">Desbloquear</button>
                 </div>
 
+                <!-- Formulário de Criação -->
                 <div id="generateSection" style="display: none;">
                     <p>Nenhuma carteira encontrada. Gere uma nova:</p>
-                    <input type="password" id="inputSenhaNova" placeholder="Crie uma senha forte">
-                    <button class="btn btn-primary" onclick="gerarCarteira()">Gerar Nova Carteira</button>
+                    <input type="password" id="inputSenhaNova" placeholder="Crie uma senha forte (mínimo 8 caracteres)">
+                    <button class="btn btn-primary" id="btnGenerate" onclick="gerarCarteira()">Gerar Nova Carteira</button>
                 </div>
             </div>
 
-            <!-- NOVO: Botão de Acesso Móvel -->
+            <!-- Botão de Acesso Móvel -->
             <div class="card">
                 <h3>📱 Acesso pelo Celular</h3>
-                <p>Gere um link para acessar esta carteira pelo navegador do celular (na mesma rede Wi-Fi ou Tailscale).</p>
+                <p>Gere um link para acessar esta carteira pelo navegador do celular.</p>
                 <div class="mobile-link-box">
-                    <button class="btn btn-accent" onclick="gerarLinkAcesso()">Gerar Link Móvel</button>
-                    <input type="text" id="inputLinkAcesso" readonly placeholder="O link aparecerá aqui..." style="display: none;">
+                    <button class="btn btn-accent" id="btnMobileLink" onclick="gerarLinkAcesso()">Gerar Link Móvel</button>
+                    <div id="mobileLinkResult" style="display: none;">
+                        <div class="input-group">
+                            <input type="text" id="inputLinkAcesso" readonly placeholder="O link aparecerá aqui...">
+                            <button class="btn" onclick="copiarLink()">Copiar</button>
+                        </div>
+                        <small>Para funcionar no 3G, o celular precisa estar conectado à mesma rede Tailscale, ou você deve usar um túnel (Cloudflare/Ngrok) configurado no servidor.</small>
+                    </div>
                 </div>
             </div>
         </div>
@@ -137,10 +148,10 @@
         <div id="tab-enviar" class="tab-content">
             <div class="card">
                 <h3>Enviar BRN</h3>
-                <p>As transferências são processadas pelo nó local (server.py).</p>
+                <p>As transferências são processadas pelo nó local.</p>
                 <input type="text" id="sendTo" placeholder="Endereço de destino (brn1...)">
-                <input type="number" id="sendAmount" placeholder="Valor (ex: 1.5)" step="0.00000001">
-                <button class="btn btn-primary" onclick="enviarBRN()">Enviar Transação</button>
+                <input type="number" id="sendAmount" placeholder="Valor (ex: 1.5)" step="0.00000001" min="0.00000001">
+                <button class="btn btn-primary" id="btnSend" onclick="enviarBRN()">Enviar Transação</button>
                 <div id="sendStatus" class="alert" style="margin-top: 12px;"></div>
             </div>
         </div>
@@ -163,7 +174,7 @@
                         <div class="info-value" id="netDesc">-</div>
                     </div>
                 </div>
-                <button class="btn" onclick="carregarExplorador()">Atualizar Dados</button>
+                <button class="btn" id="btnRefreshExplorer" onclick="carregarExplorador()">Atualizar Dados</button>
             </div>
         </div>
 
@@ -173,12 +184,14 @@
         // ==========================================
         // 1. INICIALIZAÇÃO E CONTROLE DE ABAS
         // ==========================================
-        function switchTab(tabId) {
+        function switchTab(evt, tabId) {
             document.querySelectorAll('.tab-content').forEach(el => el.classList.remove('active'));
             document.querySelectorAll('.tab').forEach(el => el.classList.remove('active'));
             
             document.getElementById(tabId).classList.add('active');
-            event.target.classList.add('active');
+            if (evt && evt.currentTarget) {
+                evt.currentTarget.classList.add('active');
+            }
 
             if (tabId === 'tab-explorador') carregarExplorador();
         }
@@ -187,7 +200,10 @@
             const el = document.getElementById(id);
             el.textContent = msg;
             el.className = `alert ${type}`;
-            setTimeout(() => { el.className = 'alert'; }, 5000);
+            // Não esconde automaticamente se for erro de salvar carteira (crítico)
+            if (type === 'success') {
+                setTimeout(() => { el.className = 'alert'; }, 5000);
+            }
         }
 
         // ==========================================
@@ -200,7 +216,6 @@
             }
 
             try {
-                // Verifica versão e Peer ID
                 const ver = await window.pywebview.api.get_version();
                 const peerId = await window.pywebview.api.get_peer_id();
                 
@@ -208,19 +223,15 @@
                 document.getElementById('nodeStatusText').textContent = 'Online';
                 document.getElementById('peerIdText').textContent = peerId ? peerId.substring(0,8) : 'N/A';
 
-                // Verifica status da carteira
                 const hasWallet = await window.pywebview.api.has_wallet();
                 const active = await window.pywebview.api.get_active_wallet();
 
                 if (active.ok) {
-                    // Já está desbloqueada
                     document.getElementById('walletAddress').textContent = active.address;
                     atualizarSaldo(active.address);
                 } else if (hasWallet.exists) {
-                    // Existe mas está bloqueada
                     document.getElementById('unlockSection').style.display = 'block';
                 } else {
-                    // Não existe
                     document.getElementById('generateSection').style.display = 'block';
                 }
             } catch (e) {
@@ -236,6 +247,10 @@
             const senha = document.getElementById('inputSenhaUnlock').value;
             if (!senha) return showAlert('walletStatusAlert', 'Digite a senha.', 'error');
 
+            const btn = document.getElementById('btnUnlock');
+            btn.disabled = true;
+            btn.textContent = 'Desbloqueando...';
+
             try {
                 const res = await window.pywebview.api.unlock_wallet(senha);
                 if (res.ok) {
@@ -244,29 +259,46 @@
                     document.getElementById('unlockSection').style.display = 'none';
                     atualizarSaldo(res.address);
                 } else {
-                    showAlert('walletStatusAlert', res.msg || 'Senha incorreta.', 'error');
+                    const msg = res.msg || (res.warnings && res.warnings[0]) || 'Senha incorreta.';
+                    showAlert('walletStatusAlert', msg, 'error');
                 }
             } catch (e) {
                 showAlert('walletStatusAlert', 'Erro: ' + e, 'error');
+            } finally {
+                btn.disabled = false;
+                btn.textContent = 'Desbloquear';
             }
         }
 
         async function gerarCarteira() {
             const senha = document.getElementById('inputSenhaNova').value;
-            if (!senha || senha.length < 6) return showAlert('walletStatusAlert', 'A senha deve ter pelo menos 6 caracteres.', 'error');
+            
+            // CORREÇÃO: Mudar de 6 para 8 caracteres
+            if (!senha || senha.length < 8) {
+                return showAlert('walletStatusAlert', 'A senha deve ter pelo menos 8 caracteres.', 'error');
+            }
+
+            const btn = document.getElementById('btnGenerate');
+            btn.disabled = true;
+            btn.textContent = 'Gerando...';
 
             try {
                 const res = await window.pywebview.api.generate_wallet(senha);
+                // CORREÇÃO: Usar 'res.ok' que agora é False se não salvou no disco
                 if (res.ok) {
-                    showAlert('walletStatusAlert', 'Carteira criada com sucesso!', 'success');
+                    showAlert('walletStatusAlert', 'Carteira criada e salva com sucesso!', 'success');
                     document.getElementById('walletAddress').textContent = res.address;
                     document.getElementById('generateSection').style.display = 'none';
                     atualizarSaldo(res.address);
                 } else {
-                    showAlert('walletStatusAlert', res.msg || 'Erro ao criar.', 'error');
+                    const msg = res.msg || (res.warnings && res.warnings[0]) || 'Erro desconhecido ao criar carteira.';
+                    showAlert('walletStatusAlert', msg, 'error');
                 }
             } catch (e) {
-                showAlert('walletStatusAlert', 'Erro: ' + e, 'error');
+                showAlert('walletStatusAlert', 'Erro de comunicação: ' + e, 'error');
+            } finally {
+                btn.disabled = false;
+                btn.textContent = 'Gerar Nova Carteira';
             }
         }
 
@@ -284,43 +316,102 @@
         }
 
         // ==========================================
-        // 4. GERADOR DE LINK MÓVEL (NOVO)
+        // 4. GERADOR DE LINK MÓVEL
         // ==========================================
         async function gerarLinkAcesso() {
+            const btn = document.getElementById('btnMobileLink');
+            btn.disabled = true;
+            btn.textContent = 'Gerando...';
+
             try {
                 const res = await window.pywebview.api.generate_access_link();
                 if (res.ok) {
+                    const box = document.getElementById('mobileLinkResult');
                     const input = document.getElementById('inputLinkAcesso');
-                    input.style.display = 'block';
+                    box.style.display = 'block';
                     input.value = res.url;
-                    
-                    // Tenta copiar para a área de transferência
-                    navigator.clipboard.writeText(res.url).then(() => {
-                        alert("Link gerado e copiado!\n\n" + res.url + "\n\nCole no navegador do seu celular.");
-                    }).catch(() => {
-                        alert("Link gerado! Copie manualmente:\n\n" + res.url);
-                    });
                 } else {
-                    alert("Erro ao gerar link: " + res.msg);
+                    alert("Erro ao gerar link: " + (res.msg || 'Desconhecido'));
                 }
             } catch (e) {
                 alert("Erro de comunicação com o nó: " + e);
+            } finally {
+                btn.disabled = false;
+                btn.textContent = 'Gerar Link Móvel';
+            }
+        }
+
+        function copiarLink() {
+            const input = document.getElementById('inputLinkAcesso');
+            input.select();
+            input.setSelectionRange(0, 99999); // Para mobile
+            navigator.clipboard.writeText(input.value).then(() => {
+                alert("Link copiado para a área de transferência!");
+            }).catch(() => {
+                alert("Não foi possível copiar automaticamente. Selecione o texto e copie manualmente.");
+            });
+        }
+
+        // ==========================================
+        // 5. ENVIAR BRN
+        // ==========================================
+        async function enviarBRN() {
+            const to = document.getElementById('sendTo').value.trim();
+            const amountBRN = parseFloat(document.getElementById('sendAmount').value);
+
+            if (!to) return showAlert('sendStatus', 'Digite o endereço de destino.', 'error');
+            if (isNaN(amountBRN) || amountBRN <= 0) return showAlert('sendStatus', 'Digite um valor válido.', 'error');
+
+            const amountSats = Math.floor(amountBRN * 1e8);
+            const btn = document.getElementById('btnSend');
+            btn.disabled = true;
+            btn.textContent = 'Enviando...';
+
+            try {
+                // O app_wallet_v3.py espera o valor em satoshis
+                const res = await window.pywebview.api.send_transaction(to, amountSats);
+                
+                if (res.ok) {
+                    showAlert('sendStatus', `Transação enviada! TXID: ${res.txid.substring(0,16)}...`, 'success');
+                    document.getElementById('sendTo').value = '';
+                    document.getElementById('sendAmount').value = '';
+                    // Atualiza o saldo após enviar
+                    const active = await window.pywebview.api.get_active_wallet();
+                    if (active.ok) atualizarSaldo(active.address);
+                } else {
+                    const msg = res.msg || (res.warnings && res.warnings[0]) || 'Erro ao enviar transação.';
+                    showAlert('sendStatus', msg, 'error');
+                }
+            } catch (e) {
+                showAlert('sendStatus', 'Erro de comunicação: ' + e, 'error');
+            } finally {
+                btn.disabled = false;
+                btn.textContent = 'Enviar Transação';
             }
         }
 
         // ==========================================
-        // 5. EXPLORADOR
+        // 6. EXPLORADOR
         // ==========================================
         async function carregarExplorador() {
+            const btn = document.getElementById('btnRefreshExplorer');
+            btn.disabled = true;
+            btn.textContent = 'Atualizando...';
+
             try {
                 const res = await window.pywebview.api.get_network_status();
-                if (res.height !== undefined) {
+                if (res && res.height !== undefined) {
                     document.getElementById('netHeight').textContent = res.height;
                     document.getElementById('netDiff').textContent = res.difficulty;
                     document.getElementById('netDesc').textContent = res.decentralized ? 'SIM' : 'NÃO';
+                } else {
+                    document.getElementById('netHeight').textContent = 'Offline';
                 }
             } catch (e) {
                 console.error("Erro no explorador:", e);
+            } finally {
+                btn.disabled = false;
+                btn.textContent = 'Atualizar Dados';
             }
         }
 
