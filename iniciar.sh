@@ -154,7 +154,7 @@ echo "[4/9] PRE-FLIGHT: arquivos, carteira, SK..."
 echo
 
 echo "  --- Arquivos criticos ---"
-for F in blockchain.py main.py server.py db.py wallet.py crypto.py auto_wire.py secure_store.py trust_network.py; do
+for F in blockchain.py main.py server.py db.py wallet.py crypto.py auto_wire.py secure_store.py trust_network.py p2p_node.py miner_loop.py; do
     if [ -f "$F" ]; then
         echo "  [ok] $F"
     else
@@ -177,12 +177,18 @@ $PY -c "import db; print('  db.py v' + getattr(db, '__version__', '?'))" 2>/dev/
 $PY -c "import server; print('  server.py v' + getattr(server, '__version__', '?'))" 2>/dev/null || true
 echo
 
-echo "  --- main.py suporta --no-gui? ---"
-if $PY main.py --help 2>&1 | grep -q -- "--no-gui"; then
-    echo "  [ok] --no-gui disponivel (pywebview desligado)"
+echo "  --- Arquitetura multi-processos ---"
+for F in p2p_node.py miner_loop.py; do
+    if [ -f "$F" ]; then
+        echo "  [ok] $F"
+    else
+        echo "  [X]  $F AUSENTE - orquestrador nao levanta P2P/miner"
+    fi
+done
+if $PY main.py --help 2>&1 | grep -q -- "--no-p2p"; then
+    echo "  [ok] main.py e o orquestrador multi-processos"
 else
-    echo "  [WARN] --no-gui NAO suportado — pywebview PODE abrir"
-    echo "         (atualize main.py para v13.9.25+ ou v13.9.27)"
+    echo "  [WARN] main.py nao parece o orquestrador (faltam flags --no-p2p etc.)"
 fi
 echo
 
@@ -431,21 +437,18 @@ echo "  LOG    : $LOG_FILE"
 echo "============================================================"
 echo
 
-# [FIX v5.2] --no-gui OBRIGATÓRIO: desliga o pywebview antigo que está
-# quebrado (app_wallet_v3 v2.1.1 não tem generate_access_link, etc.)
-# A web wallet v3.23 em /wallet funciona independente e é aberta pelo xdg-open.
+# [v5.3] MULTI-PROCESSOS: main.py e o orquestrador.
+# Ele sobe: api (server.py :5000), p2p (p2p_node.py :6001) e
+# miner (miner_loop.py). Flags antigas --no-gui / --skip-verify
+# nao existem mais neste main.py (pywebview removido da arquitetura).
 MAIN_ARGS=""
-if $PY main.py --help 2>&1 | grep -q -- "--no-gui"; then
-    MAIN_ARGS="--no-gui"
-else
-    echo "[WARN] --no-gui NAO suportado pelo main.py atual."
-    echo "       pywebview PODE abrir e vai quebrar. Atualize main.py."
-fi
-if $PY main.py --help 2>&1 | grep -q -- "--skip-verify"; then
-    MAIN_ARGS="$MAIN_ARGS --skip-verify"
-fi
+[ "${BRN_ENABLE_TRACKER:-0}" = "1" ] && MAIN_ARGS="$MAIN_ARGS --enable-tracker"
+[ "${BRN_NO_MINER:-0}"      = "1" ] && MAIN_ARGS="$MAIN_ARGS --no-miner"
+[ "${BRN_NO_P2P:-0}"        = "1" ] && MAIN_ARGS="$MAIN_ARGS --no-p2p"
+[ "${BRN_NO_API:-0}"        = "1" ] && MAIN_ARGS="$MAIN_ARGS --no-api"
 
-echo "[sh] python3 main.py $MAIN_ARGS"
+echo "[sh] python3 main.py $MAIN_ARGS (orquestrador multi-processos)"
+echo "     logs separados em logs/<api|p2p|miner|tracker>.log"
 echo
 
 cleanup() {
