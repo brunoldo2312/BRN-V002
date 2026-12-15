@@ -148,23 +148,43 @@ class BRNRequestHandler(BaseHTTPRequestHandler):
 
         # ===================== /api/peers =====================
         elif path == "/api/peers":
-            if _p2p is None:
-                return _send_json(self, {"error": "p2p not loaded"}, 503)
             peer_list = []
-            try:
-                for p in _p2p.peers.values():
-                    peer_list.append({
-                        "addr": p.addr(),
-                        "host": p.host,
-                        "port": p.port,
-                        "last_seen": int(p.last_seen),
-                        "age": int(time.time() - p.last_seen),
-                        "height": p.height,
-                        "tip_hash": p.tip_hash
-                    })
-            except Exception as e:
-                peer_list = [{"error": str(e)}]
-            return _send_json(self, {"peers": peer_list})
+            if _p2p is not None:
+                try:
+                    for p in _p2p.peers.values():
+                        peer_list.append({
+                            "addr": p.addr(),
+                            "host": p.host,
+                            "port": p.port,
+                            "last_seen": int(p.last_seen),
+                            "age": int(time.time() - p.last_seen),
+                            "height": p.height,
+                            "tip_hash": p.tip_hash
+                        })
+                except Exception as e:
+                    peer_list = [{"error": str(e)}]
+                return _send_json(self, {"peers": peer_list})
+            # Multi-processos: P2P vive em p2p_node.py; a API lê os peers
+            # direto do SQLite compartilhado quando _p2p é None.
+            if _chain is not None:
+                try:
+                    for row in _chain.db.listar_peers(apenas_ativos=False):
+                        addr = str(row.get("address", ""))
+                        host, _, port_s = addr.rpartition(":")
+                        peer_list.append({
+                            "addr": addr,
+                            "host": host or "",
+                            "port": int(port_s) if port_s.isdigit() else 0,
+                            "last_seen": int(row.get("last_seen", 0) or 0),
+                            "age": int(row.get("age_s", -1)),
+                            "height": int(row.get("height", 0) or 0),
+                            "tip_hash": row.get("tip_hash", ""),
+                            "score": row.get("score", 0.0),
+                        })
+                except Exception as e:
+                    peer_list = [{"error": str(e)}]
+                return _send_json(self, {"peers": peer_list})
+            return _send_json(self, {"error": "chain not loaded"}, 503)
 
         # ===================== /api/saldo/{address} =====================
         elif path.startswith("/api/saldo/"):
@@ -245,4 +265,18 @@ def run_server(port: int = 5000):
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
-    run_server()
+    # Multi-processos: este processo abre o próprio Blockchain e injeta
+    # em _chain. O SQLite (WAL) é compartilhado com p2p_node.py e miner_loop.py.
+    try:
+        from blockchain import Blockchain
+        _chain = Blockchain(
+            os.environ.get("BRN_DB", "brn_v2_chain.db"),
+            auto_genesis=True,
+        )
+        set_chain(_chain)
+        log.info("[SERVER] chain injetada (altura=#%s)", _chain.db.height())
+    except Exception as e:
+        log.error("[SERVER] falha ao abrir chain: %s", e)
+    _port = int(os.environ.get("BRN_WEB_PORT")
+                or os.environ.get("PORT") or "5000")
+    run_server(_port)
