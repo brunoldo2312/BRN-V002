@@ -1,3 +1,111 @@
+# BRN Tracker
+
+Tracker HTTP público para **descoberta** de peers da rede BRN.
+Ele não valida blocos nem transações: só guarda `host:port` recentes.
+Toda conexão P2P (blocos, txs) é direta entre os nós; o tracker é apenas uma
+agenda pública com TTL.
+
+- Versão atual: **v3.1.0**
+- Stack: Flask + gunicorn (1 worker, threads), snapshot JSON local
+- Status: `GET /health` · `GET /version`
+
+## Endpoints
+
+| Método | Endpoint | Descrição |
+|---|---|---|
+| POST | `/anunciar` | Nó se anuncia (`address`, `uuid`/`node_id`, `height`, `work`) |
+| GET  | `/peers` | Lista de strings `["ip:port", ...]` |
+| GET  | `/peers?full=1` | Lista de dicts com `uuid`, `height`, `work`, `last_seen`, `hits` |
+| GET  | `/stats` | Contadores, uptime, versão |
+| GET  | `/health` | Healthcheck (`ok`, `uptime_s`) |
+| GET  | `/version` | `service`, `version`, `uptime_s` |
+| GET  | `/` | Info em texto |
+
+### Exemplo de announce
+
+```bash
+curl -X POST http://SEU_TRACKER:10000/anunciar \
+  -H "Content-Type: application/json" \
+  -d '{"address":"203.0.113.10:6001","uuid":"no-abc","height":12345,"work":999999}'
+```
+
+Resposta: `{"ok": true, "total": N, "ttl": 600, "server_ts": ...}`.
+
+## Como um nó usa (cliente `rendezvous_http.py`)
+
+1. A cada intervalo, `POST /anunciar` com IP público + porta P2P.
+2. No mesmo intervalo, `GET /peers?full=1` e tenta conexão direta nos novos.
+3. O cliente filtra o próprio autoanúncio e deduplica por TTL local.
+
+Variáveis do cliente (lado do nó):
+
+| Variável | Padrão | Efeito |
+|---|---|---|
+| `BRN_HTTP_RDV_INTERVAL` | `60` | Intervalo entre announce/fetch (s) |
+| `BRN_HTTP_RDV_TTL` | `600` | Janela de deduplicação local (s) |
+| `BRN_HTTP_RDV_INITIAL_DELAY` | `5` | Espera inicial no boot |
+| `BRN_HTTP_RDV_TIMEOUT` | `8.0` | Timeout HTTP (s) |
+| `BRN_PUBLIC_IP` | deteção automática | IP anunciado (essencial atrás de NAT) |
+
+## Configuração do servidor
+
+| Variável | Padrão | Efeito |
+|---|---|---|
+| `PORT` / `BRN_TRACKER_PORT` | `10000` | Porta HTTP |
+| `BRN_TRACKER_TTL` | `600` | TTL do peer (s) |
+| `BRN_TRACKER_CLEANUP` | `60` | Intervalo de limpeza (s) |
+| `BRN_TRACKER_MAX_PEERS` | `5000` | Total máximo de entradas |
+| `BRN_TRACKER_RATE` | `30` | Req/min por IP em `/anunciar` e `/peers` |
+| `BRN_TRACKER_MAX_PER_IP` | `8` | Peers distintos por IP anunciante |
+| `BRN_TRACKER_ALLOW_PRIVATE` | `0` | `1` aceita LAN/Tailscale (não use em tracker público) |
+| `BRN_TRUSTED_PROXIES` | vazio | IP/CIDR de proxies que podem enviar `X-Forwarded-For` |
+| `BRN_TRACKER_DATA` | `data/peers.json` | Snapshot persistente dos peers |
+
+## Deploy
+
+### Render / Railway
+
+1. Fork do repo → New Web Service → runtime Python 3.
+2. Build: `pip install -r requirements.txt`
+3. Start: `gunicorn tracker:app --workers 1 --threads 8 --timeout 60 --bind 0.0.0.0:$PORT`
+4. Em rede privada/Tailscale, adicionar `BRN_TRACKER_ALLOW_PRIVATE=1`.
+
+### Docker
+
+```bash
+docker build -t brn-tracker .
+docker run -d -p 10000:10000 -e BRN_TRACKER_ALLOW_PRIVATE=0 brn-tracker
+```
+
+### Local
+
+```bash
+pip install -r requirements.txt
+python tracker.py            # http://127.0.0.1:10000
+python rendezvous_http.py     # dry-run do cliente (não precisa de tracker)
+```
+
+## Segurança (leia antes de expor na internet)
+
+- O tracker é **não confiável**: qualquer nó pode anunciar endereços. Os nós
+  devem validar blocos/assinaturas na conexão P2P; nunca confiar em metadados
+  (`height`, `work`) vindos do tracker.
+- Por padrão, IPs privados, loopback e link-local são **rejeitados**; só use
+  `BRN_TRACKER_ALLOW_PRIVATE=1` em rede fechada (Tailscale/VPN).
+- Rate limit por IP; atrás de proxy, configure `BRN_TRUSTED_PROXIES` para ler
+  `X-Forwarded-For` sem risco de spoofing.
+- Corpo de announce limitado a 64 KiB; teto de 8 peers por IP anunciante.
+- O snapshot `data/peers.json` não contém segredos; não exponha o diretório.
+
+## Pendências de manutenção
+
+- Adicionar arquivo `LICENSE` (repositório hoje sem licença definida).
+- Testes automatizados + GitHub Actions (smoke de `/anunciar`, `/peers`, `/health`).
+- Endpoint opcional `POST /purge` com token para operação de emergência.
+- Métricas Prometheus (`/metrics`) e estatística de latência.
+- Coerência de porta com o repo `BRN-V002`: este padrão é `10000`; o nó usa
+  `BRN_TRACKER_URL` explícito, então não há conflito, mas documente o endereço
+  público nos nós.
 # Verificação: quais arquivos do BRN-V002 ainda precisam ser atualizados
 
 **Base da verificação:** commit `be60392` ("Atualizar o reorg.py") em `github.com/brunoldo2312/BRN-V002`, consultado via clone local atualizado em 27/nov.
