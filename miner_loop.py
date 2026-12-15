@@ -507,3 +507,54 @@ def iniciar_mineracao(chain, intervalo=None):
     return t
 
 start_miner = start_mining = iniciar_miner = iniciar_miner_loop = iniciar_mineracao
+
+
+# ============================================================
+# STANDALONE — processo dedicado no modo multi-processos.
+# main.py (orquestrador) lança: python3 miner_loop.py
+# Cada processo abre o seu próprio Blockchain sobre o SQLite WAL.
+# ============================================================
+if __name__ == "__main__":
+    import signal as _signal
+    import logging as _logging
+
+    _logging.basicConfig(
+        level=_logging.INFO,
+        format="%(asctime)s [%(levelname)s] miner: %(message)s",
+        datefmt="%H:%M:%S",
+    )
+    _mlog = _logging.getLogger("miner_standalone")
+
+    from blockchain import Blockchain as _Blockchain
+
+    _db = os.environ.get("BRN_DB", "brn_v2_chain.db")
+    _chain = _Blockchain(_db, auto_genesis=True)
+    _mlog.info("[Miner] chain aberta (altura=#%s)", _chain.db.height())
+
+    _stop_evt = threading.Event()
+
+    def _shutdown(*_):
+        _mlog.info("[Miner] sinal recebido — parando loop...")
+        _stop_evt.set()
+        try:
+            get_miner(_chain).stop()
+        except Exception:
+            pass
+
+    _signal.signal(_signal.SIGTERM, _shutdown)
+    _signal.signal(_signal.SIGINT, _shutdown)
+
+    iniciar_mineracao(_chain)
+
+    try:
+        while not _stop_evt.wait(15):
+            _m = get_miner(_chain)
+            _mlog.info(
+                "[Miner] ativo=%s blocos=%d hashrate=%.0f h/s",
+                getattr(_m, "running", False),
+                getattr(_m, "blocks_mined", 0),
+                getattr(_m, "hashrate", 0.0) or 0.0,
+            )
+    except KeyboardInterrupt:
+        _shutdown()
+    _mlog.info("[Miner] encerrado")
