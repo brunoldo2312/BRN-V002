@@ -1,55 +1,39 @@
-#!/bin/bash
+#!/usr/bin/env bash
+# ============================================================
+# start.sh — Entrypoint do nó BRN em Render (v2.0)
+# ============================================================
+# Render expõe APENAS a porta PORT (10000) via HTTPS.
+# O P2P (porta 6001) NÃO é acessível publicamente em Render.
+# Este deploy é para:
+#   - Origin HTTP (API + wallet web) — serve estado via /api/status
+#   - Não serve como peer P2P real (porta 6001 fechada externamente)
+#
+# Se você quer o nó como peer P2P ativo, precisa de VPS/Tailscale
+# ou usar o HTTP-Sync como cliente (BRN_IS_ORIGIN=0).
+# ============================================================
+set -euo pipefail
 
 echo "[start.sh] iniciando..."
 
-if [ -z "${TAILSCALE_AUTHKEY}" ]; then
-  TS_ENABLED=0
-else
-  TS_ENABLED=1
+# Render: $PORT está setado (geralmente 10000)
+export BRN_WEB_PORT="${PORT:-10000}"
+export BRN_WEB_HOST="0.0.0.0"
+export BRN_P2P_PORT="6001"
+
+# Se for Origin, mantenha BRN_IS_ORIGIN=1 (default do Render)
+# Se for cliente HTTP (sync via Origin), setar BRN_IS_ORIGIN=0
+export BRN_IS_ORIGIN="${BRN_IS_ORIGIN:-1}"
+
+# Se é Origin em Render (sem P2P público), o BRN_POOL_URL é
+# inútil (o Origin não sincroniza com ninguém). Desative o
+# HTTP-Sync fallback para não gerar loop contra si mesmo.
+if [ "$BRN_IS_ORIGIN" = "1" ]; then
+    unset BRN_POOL_URL
 fi
 
-if [ -z "${PORT}" ]; then PORT=10000; fi
-cd /opt/render/project/src
-
-if [ "$TS_ENABLED" = "1" ]; then
-  pkill tailscaled 2>/dev/null || true
-  mkdir -p /tmp/ts
-  curl -fsSL https://pkgs.tailscale.com/stable/tailscale_1.90.6_amd64.tgz \
-    | tar xzf - --strip-components=1 -C /tmp/ts
-  chmod +x /tmp/ts/tailscale /tmp/ts/tailscaled
-
-  /tmp/ts/tailscaled \
-    --tun=userspace-networking \
-    --socks5-server=127.0.0.1:1055 \
-    --state=/tmp/ts/tailscaled.state \
-    --socket=/tmp/ts/tailscaled.sock \
-    >/tmp/ts/tailscaled.log 2>&1 &
-
-  for i in $(seq 1 15); do
-    if [ -S /tmp/ts/tailscaled.sock ]; then break; fi
-    sleep 1
-  done
-
-  for i in 1 2 3; do
-    if /tmp/ts/tailscale --socket=/tmp/ts/tailscaled.sock up --auth-key="${TAILSCALE_AUTHKEY}" --hostname=brn-render 2>&1; then
-      TS_OK=1; break
-    fi
-    sleep 3
-  done
-
-  if [ "$TS_OK" = "1" ]; then
-    /tmp/ts/tailscale --socket=/tmp/ts/tailscaled.sock serve reset 2>/dev/null || true
-    /tmp/ts/tailscale --socket=/tmp/ts/tailscaled.sock serve --bg --tcp 6001 tcp://localhost:6001 2>/dev/null || true
-  else
-    TS_ENABLED=0
-  fi
-fi
-
-# Configura o Python para usar o SOCKS5
-unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy
-export ALL_PROXY="socks5://127.0.0.1:1055"
-export NO_PROXY="localhost,127.0.0.1,0.0.0.0,10.0.0.0/8,192.168.0.0/16"
-export PYTHONUNBUFFERED=1
-
-echo "[start.sh] iniciando main.py..."
-exec python3 main.py --headless --no-explorer --web-port "$PORT"
+# --no-p2p: em Render (sem Tailscale), P2P não consegue receber
+# conexões externas. Desliga o servidor P2P para não tentar em vão.
+# O server.py HTTP continua servindo /api/* normalmente.
+# --headless: sem GUI (Render não tem display)
+echo "[start.sh] executando: python main.py --headless --no-p2p"
+exec python main.py --headless --no-p2p "$@"
