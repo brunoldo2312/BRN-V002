@@ -1,10 +1,41 @@
-# BRN Tracker — dependências (v3.1.0, 2026-12-14)
-# Servidor Flask
+# ============================================================
+# BRN-V002 — dependências do nó completo (v3.0)
+# ============================================================
+# Render/Docker/Ubuntu/Windows. Python 3.10–3.14.
+# Este arquivo é o do NÓ (main.py + blockchain.py + server.py).
+# Se você só quer o tracker HTTP, use o requirements.txt do repo
+# brn-tracker (flask + flask-cors apenas).
+# ============================================================
+
+# --- Servidor HTTP ---
 flask>=3.0,<4
 flask-cors>=4.0,<7
+gunicorn>=22.0,<25
+requests[socks]>=2.31,<3
 
-# Servidor de produção (Linux). No Windows/macOS locais use `python tracker.py`.
-gunicorn>=22.0,<25; sys_platform != "win32"
+# --- Criptografia (Ed25519/secp256k1, KDF) — OBRIGATÓRIO ---
+cryptography>=42.0,<50
+argon2-cffi>=23.1,<26
 
-# Cliente rendezvous_http.py (usado pelos NÓS, não pelo processo do tracker)
-requests>=2.31,<3
+# --- Serialização rápida — OBRIGATÓRIO (blockchain.py) ---
+orjson>=3.9,<4
+
+# --- FastAPI + Uvicorn (opcional, server_fastapi.py) ---
+fastapi>=0.110,<1.0
+uvicorn[standard]>=0.27,<1.0
+
+# --- Waitress (fallback Flask em prod) ---
+waitress>=2.1,<4
+
+# --- Carteira BIP39 ---
+mnemonic>=0.21,<1
+
+# --- MongoDB opcional (rendezvous + rate limit distribuído) ---
+pymongo>=4.5,<5
+pysocks>=1.7.1,<2
+
+# --- L2 BTC bridge (opcional se offramp desligado) ---
+bitcoinlib>=0.6.14,<1.0
+
+# --- Descoberta mDNS (opcional) ---
+zeroconf>=0.130,<1.0
