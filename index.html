@@ -6,23 +6,14 @@
     <title>BRN Wallet</title>
     <style>
         :root {
-            --bg: #0d1117;
-            --bg-card: #161b22;
-            --bg-hover: #1c2128;
-            --border: #30363d;
-            --text: #e6edf3;
-            --text-muted: #8b949e;
-            --accent: #58a6ff;
-            --green: #3fb950;
-            --yellow: #d29922;
-            --red: #f85149;
-            --purple: #a371f7;
+            --bg: #0d1117; --bg-card: #161b22; --bg-hover: #1c2128;
+            --border: #30363d; --text: #e6edf3; --text-muted: #8b949e;
+            --accent: #58a6ff; --green: #3fb950; --yellow: #d29922; --red: #f85149;
         }
         * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
         body { background: var(--bg); color: var(--text); padding: 16px; font-size: 14px; line-height: 1.5; }
         .container { max-width: 900px; margin: 0 auto; }
         
-        /* Header & Status */
         header { display: flex; justify-content: space-between; align-items: center; padding-bottom: 12px; border-bottom: 1px solid var(--border); margin-bottom: 16px; }
         h1 { font-size: 1.4rem; color: var(--accent); }
         .status-bar { display: flex; gap: 12px; font-size: 0.85rem; }
@@ -30,23 +21,19 @@
         .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--red); }
         .dot.online { background: var(--green); }
 
-        /* Tabs */
         .tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--border); margin-bottom: 16px; }
         .tab { padding: 10px 16px; cursor: pointer; border-bottom: 2px solid transparent; color: var(--text-muted); transition: all 0.2s; }
         .tab:hover { color: var(--text); }
         .tab.active { color: var(--accent); border-bottom-color: var(--accent); font-weight: 600; }
 
-        /* Tab Content */
         .tab-content { display: none; }
         .tab-content.active { display: block; animation: fadeIn 0.3s; }
         @keyframes fadeIn { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: translateY(0); } }
 
-        /* Cards */
         .card { background: var(--bg-card); border: 1px solid var(--border); border-radius: 8px; padding: 20px; margin-bottom: 16px; }
         .card h3 { margin-bottom: 12px; font-size: 1.1rem; color: var(--accent); }
-        .card p { color: var(--text-muted); margin-bottom: 16px; font-size: 0.9rem; }
-
-        /* Buttons */
+        .card p { color: var(--text-muted); margin-bottom: 12px; font-size: 0.9rem; }
+        
         .btn { background: var(--bg-hover); color: var(--text); border: 1px solid var(--border); padding: 8px 16px; border-radius: 6px; cursor: pointer; font-size: 0.9rem; transition: 0.2s; display: inline-flex; align-items: center; gap: 8px; }
         .btn:hover { background: var(--border); }
         .btn:disabled { opacity: 0.5; cursor: not-allowed; }
@@ -54,27 +41,27 @@
         .btn-primary:hover { background: #2ea043; }
         .btn-accent { background: #1f6feb; border-color: #388bfd; color: white; }
         .btn-accent:hover { background: #388bfd; }
+        .btn-warn { background: #9e6a03; border-color: #d29922; color: white; }
+        .btn-warn:hover { background: #d29922; }
 
-        /* Inputs */
         input[type="text"], input[type="password"], input[type="number"] { width: 100%; padding: 10px; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; color: var(--text); font-size: 0.9rem; margin-bottom: 12px; }
         input:focus { outline: none; border-color: var(--accent); }
 
-        /* Info Grid */
         .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-bottom: 16px; }
         .info-box { background: var(--bg); border: 1px solid var(--border); padding: 12px; border-radius: 6px; }
         .info-label { font-size: 0.75rem; text-transform: uppercase; color: var(--text-muted); margin-bottom: 4px; }
         .info-value { font-size: 1.1rem; font-weight: 600; color: var(--text); word-break: break-all; }
 
-        /* Alert Box */
         .alert { padding: 12px; border-radius: 6px; margin-bottom: 16px; font-size: 0.9rem; display: none; }
         .alert.success { background: rgba(63, 185, 80, 0.1); border: 1px solid var(--green); color: var(--green); display: block; }
         .alert.error { background: rgba(248, 81, 73, 0.1); border: 1px solid var(--red); color: var(--red); display: block; }
 
-        /* Mobile Link Section */
         .mobile-link-box { background: rgba(88, 166, 255, 0.1); border: 1px solid var(--accent); border-radius: 8px; padding: 16px; margin-top: 16px; }
         .mobile-link-box .input-group { display: flex; gap: 8px; margin-top: 12px; }
         .mobile-link-box input { margin-bottom: 0; background: var(--bg-card); color: var(--green); font-family: monospace; }
         .mobile-link-box small { display: block; color: var(--text-muted); margin-top: 8px; }
+        
+        .divider { border-top: 1px solid var(--border); margin: 16px 0; padding-top: 16px; }
     </style>
 </head>
 <body>
@@ -101,10 +88,11 @@
                 <h3>Minha Carteira</h3>
                 <div id="walletStatusAlert" class="alert"></div>
                 
-                <div class="grid">
+                <!-- Informações quando desbloqueada -->
+                <div class="grid" id="walletInfo" style="display:none;">
                     <div class="info-box">
                         <div class="info-label">Endereço</div>
-                        <div class="info-value" id="walletAddress" style="font-size: 0.8rem;">Não carregada</div>
+                        <div class="info-value" id="walletAddress" style="font-size: 0.8rem;">—</div>
                     </div>
                     <div class="info-box">
                         <div class="info-label">Saldo</div>
@@ -112,34 +100,59 @@
                     </div>
                 </div>
 
-                <!-- Formulário de Desbloqueio -->
+                <!-- 1. Tela de Desbloqueio (quando existe carteira salva) -->
                 <div id="unlockSection" style="display: none;">
                     <p>Digite a senha para desbloquear a carteira:</p>
                     <input type="password" id="inputSenhaUnlock" placeholder="Senha da carteira">
                     <button class="btn btn-primary" id="btnUnlock" onclick="desbloquearCarteira()">Desbloquear</button>
+
+                    <!-- NOVO: Opções caso tenha esquecido a senha ou queira substituir -->
+                    <div class="divider">
+                        <p style="font-size: 0.85rem;">Não lembra a senha ou o arquivo está corrompido?</p>
+                        <button class="btn btn-warn" onclick="mostrarCriarNova()">➕ Criar Nova Carteira</button>
+                        <button class="btn btn-accent" onclick="mostrarImportar()">📥 Importar Carteira</button>
+                    </div>
                 </div>
 
-                <!-- Formulário de Criação -->
-                <div id="generateSection" style="display: none;">
-                    <p>Nenhuma carteira encontrada. Gere uma nova:</p>
-                    <input type="password" id="inputSenhaNova" placeholder="Crie uma senha forte (mínimo 8 caracteres)">
-                    <button class="btn btn-primary" id="btnGenerate" onclick="gerarCarteira()">Gerar Nova Carteira</button>
+                <!-- 2. Tela de Criação / Importação (quando não existe ou usuário clicou em criar) -->
+                <div id="createOrImportSection" style="display: none;">
+                    
+                    <!-- Formulário: Criar Nova -->
+                    <div id="createForm">
+                        <p>Nenhuma carteira encontrada (ou você optou por criar uma nova). Gere uma nova:</p>
+                        <input type="password" id="inputSenhaNova" placeholder="Crie uma senha forte (mínimo 8 caracteres)">
+                        <input type="password" id="inputSenhaNovaConfirm" placeholder="Confirme a nova senha">
+                        <button class="btn btn-primary" id="btnGenerate" onclick="gerarCarteira()">Gerar Nova Carteira</button>
+                        <button class="btn" onclick="cancelarCriacao()" id="btnCancelCreate" style="display:none;">Cancelar</button>
+                    </div>
+
+                    <!-- Formulário: Importar -->
+                    <div id="importForm" class="divider" style="display:none;">
+                        <p>Importar carteira existente:</p>
+                        <input type="password" id="inputSenhaImport" placeholder="Crie uma senha forte para proteger (min 8 chars)">
+                        <input type="text" id="inputPrivKey" placeholder="Cole a Chave Privada (64 caracteres hex)">
+                        <button class="btn btn-accent" id="btnImport" onclick="importarCarteira()">Importar e Salvar</button>
+                        <button class="btn" onclick="cancelarImportacao()">Cancelar</button>
+                    </div>
+                </div>
+
+                <!-- Ações quando a carteira está desbloqueada -->
+                <div id="walletLoadedActions" style="display:none; margin-top: 16px;">
+                    <button class="btn" onclick="bloquearCarteira()">Bloquear Carteira</button>
                 </div>
             </div>
 
-            <!-- Botão de Acesso Móvel -->
+            <!-- Acesso Móvel -->
             <div class="card">
                 <h3>📱 Acesso pelo Celular</h3>
-                <p>Gere um link para acessar esta carteira pelo navegador do celular.</p>
-                <div class="mobile-link-box">
-                    <button class="btn btn-accent" id="btnMobileLink" onclick="gerarLinkAcesso()">Gerar Link Móvel</button>
-                    <div id="mobileLinkResult" style="display: none;">
-                        <div class="input-group">
-                            <input type="text" id="inputLinkAcesso" readonly placeholder="O link aparecerá aqui...">
-                            <button class="btn" onclick="copiarLink()">Copiar</button>
-                        </div>
-                        <small>Para funcionar no 3G, o celular precisa estar conectado à mesma rede Tailscale, ou você deve usar um túnel (Cloudflare/Ngrok) configurado no servidor.</small>
+                <p>Gere um link para acessar esta carteira pelo navegador.</p>
+                <button class="btn btn-accent" id="btnMobileLink" onclick="gerarLinkAcesso()">Gerar Link Móvel</button>
+                <div id="mobileLinkResult" class="mobile-link-box" style="display: none;">
+                    <div class="input-group">
+                        <input type="text" id="inputLinkAcesso" readonly placeholder="O link aparecerá aqui...">
+                        <button class="btn" onclick="copiarLink()">Copiar</button>
                     </div>
+                    <small>Para funcionar no 3G, o celular precisa estar conectado à mesma rede Tailscale, ou use um túnel configurado no servidor.</small>
                 </div>
             </div>
         </div>
@@ -161,38 +174,21 @@
             <div class="card">
                 <h3>Status da Rede</h3>
                 <div class="grid">
-                    <div class="info-box">
-                        <div class="info-label">Altura do Bloco</div>
-                        <div class="info-value" id="netHeight">-</div>
-                    </div>
-                    <div class="info-box">
-                        <div class="info-label">Dificuldade</div>
-                        <div class="info-value" id="netDiff">-</div>
-                    </div>
-                    <div class="info-box">
-                        <div class="info-label">Rede Descentralizada</div>
-                        <div class="info-value" id="netDesc">-</div>
-                    </div>
+                    <div class="info-box"><div class="info-label">Altura do Bloco</div><div class="info-value" id="netHeight">-</div></div>
+                    <div class="info-box"><div class="info-label">Dificuldade</div><div class="info-value" id="netDiff">-</div></div>
+                    <div class="info-box"><div class="info-label">Rede Descentralizada</div><div class="info-value" id="netDesc">-</div></div>
                 </div>
                 <button class="btn" id="btnRefreshExplorer" onclick="carregarExplorador()">Atualizar Dados</button>
             </div>
         </div>
-
     </div>
 
     <script>
-        // ==========================================
-        // 1. INICIALIZAÇÃO E CONTROLE DE ABAS
-        // ==========================================
         function switchTab(evt, tabId) {
             document.querySelectorAll('.tab-content').forEach(el => el.classList.remove('active'));
             document.querySelectorAll('.tab').forEach(el => el.classList.remove('active'));
-            
             document.getElementById(tabId).classList.add('active');
-            if (evt && evt.currentTarget) {
-                evt.currentTarget.classList.add('active');
-            }
-
+            if (evt && evt.currentTarget) evt.currentTarget.classList.add('active');
             if (tabId === 'tab-explorador') carregarExplorador();
         }
 
@@ -200,25 +196,13 @@
             const el = document.getElementById(id);
             el.textContent = msg;
             el.className = `alert ${type}`;
-            // Não esconde automaticamente se for erro de salvar carteira (crítico)
-            if (type === 'success') {
-                setTimeout(() => { el.className = 'alert'; }, 5000);
-            }
+            if (type === 'success') setTimeout(() => { el.className = 'alert'; }, 5000);
         }
 
-        // ==========================================
-        // 2. INTEGRAÇÃO COM O PYTHON (PYWEBVIEW)
-        // ==========================================
         async function initApp() {
-            if (!window.pywebview) {
-                setTimeout(initApp, 100);
-                return;
-            }
-
+            if (!window.pywebview) { setTimeout(initApp, 100); return; }
             try {
-                const ver = await window.pywebview.api.get_version();
                 const peerId = await window.pywebview.api.get_peer_id();
-                
                 document.getElementById('nodeStatusDot').classList.add('online');
                 document.getElementById('nodeStatusText').textContent = 'Online';
                 document.getElementById('peerIdText').textContent = peerId ? peerId.substring(0,8) : 'N/A';
@@ -227,37 +211,72 @@
                 const active = await window.pywebview.api.get_active_wallet();
 
                 if (active.ok) {
-                    document.getElementById('walletAddress').textContent = active.address;
-                    atualizarSaldo(active.address);
+                    mostrarCarteiraAtiva(active.address);
                 } else if (hasWallet.exists) {
                     document.getElementById('unlockSection').style.display = 'block';
+                    document.getElementById('createOrImportSection').style.display = 'none';
+                    document.getElementById('walletInfo').style.display = 'none';
                 } else {
-                    document.getElementById('generateSection').style.display = 'block';
+                    document.getElementById('unlockSection').style.display = 'none';
+                    document.getElementById('createOrImportSection').style.display = 'block';
+                    document.getElementById('createForm').style.display = 'block';
+                    document.getElementById('importForm').style.display = 'none';
                 }
             } catch (e) {
-                console.error("Erro na inicialização:", e);
+                console.error("Erro init:", e);
                 document.getElementById('nodeStatusText').textContent = 'Erro API';
             }
         }
 
-        // ==========================================
-        // 3. FUNÇÕES DA CARTEIRA
-        // ==========================================
+        function mostrarCarteiraAtiva(address) {
+            document.getElementById('unlockSection').style.display = 'none';
+            document.getElementById('createOrImportSection').style.display = 'none';
+            document.getElementById('walletInfo').style.display = 'grid';
+            document.getElementById('walletLoadedActions').style.display = 'block';
+            document.getElementById('walletAddress').textContent = address;
+            atualizarSaldo(address);
+        }
+
+        // --- NOVAS FUNÇÕES PARA MOSTRAR CRIAR/IMPORTAR NA TELA DE UNLOCK ---
+        function mostrarCriarNova() {
+            document.getElementById('unlockSection').style.display = 'none';
+            document.getElementById('createOrImportSection').style.display = 'block';
+            document.getElementById('createForm').style.display = 'block';
+            document.getElementById('importForm').style.display = 'none';
+            document.getElementById('btnCancelCreate').style.display = 'inline-flex';
+            document.getElementById('btnCancelCreate').onclick = function() {
+                document.getElementById('createOrImportSection').style.display = 'none';
+                document.getElementById('unlockSection').style.display = 'block';
+            };
+            document.getElementById('inputSenhaNova').focus();
+        }
+
+        function mostrarImportar() {
+            document.getElementById('unlockSection').style.display = 'none';
+            document.getElementById('createOrImportSection').style.display = 'block';
+            document.getElementById('createForm').style.display = 'none';
+            document.getElementById('importForm').style.display = 'block';
+            document.getElementById('inputSenhaImport').focus();
+        }
+
+        function cancelarImportacao() {
+            document.getElementById('importForm').style.display = 'none';
+            document.getElementById('unlockSection').style.display = 'block';
+        }
+
+        // --- AÇÕES DA CARTEIRA ---
         async function desbloquearCarteira() {
             const senha = document.getElementById('inputSenhaUnlock').value;
             if (!senha) return showAlert('walletStatusAlert', 'Digite a senha.', 'error');
 
             const btn = document.getElementById('btnUnlock');
-            btn.disabled = true;
-            btn.textContent = 'Desbloqueando...';
+            btn.disabled = true; btn.textContent = 'Desbloqueando...';
 
             try {
                 const res = await window.pywebview.api.unlock_wallet(senha);
                 if (res.ok) {
                     showAlert('walletStatusAlert', 'Carteira desbloqueada!', 'success');
-                    document.getElementById('walletAddress').textContent = res.address;
-                    document.getElementById('unlockSection').style.display = 'none';
-                    atualizarSaldo(res.address);
+                    mostrarCarteiraAtiva(res.address);
                 } else {
                     const msg = res.msg || (res.warnings && res.warnings[0]) || 'Senha incorreta.';
                     showAlert('walletStatusAlert', msg, 'error');
@@ -265,41 +284,70 @@
             } catch (e) {
                 showAlert('walletStatusAlert', 'Erro: ' + e, 'error');
             } finally {
-                btn.disabled = false;
-                btn.textContent = 'Desbloquear';
+                btn.disabled = false; btn.textContent = 'Desbloquear';
             }
         }
 
         async function gerarCarteira() {
             const senha = document.getElementById('inputSenhaNova').value;
+            const conf = document.getElementById('inputSenhaNovaConfirm').value;
             
-            // CORREÇÃO: Mudar de 6 para 8 caracteres
             if (!senha || senha.length < 8) {
                 return showAlert('walletStatusAlert', 'A senha deve ter pelo menos 8 caracteres.', 'error');
             }
+            if (senha !== conf) {
+                return showAlert('walletStatusAlert', 'As senhas não coincidem.', 'error');
+            }
 
             const btn = document.getElementById('btnGenerate');
-            btn.disabled = true;
-            btn.textContent = 'Gerando...';
+            btn.disabled = true; btn.textContent = 'Gerando...';
 
             try {
                 const res = await window.pywebview.api.generate_wallet(senha);
-                // CORREÇÃO: Usar 'res.ok' que agora é False se não salvou no disco
                 if (res.ok) {
-                    showAlert('walletStatusAlert', 'Carteira criada e salva com sucesso!', 'success');
-                    document.getElementById('walletAddress').textContent = res.address;
-                    document.getElementById('generateSection').style.display = 'none';
-                    atualizarSaldo(res.address);
+                    showAlert('walletStatusAlert', 'Nova carteira criada e salva com sucesso!', 'success');
+                    mostrarCarteiraAtiva(res.address);
                 } else {
-                    const msg = res.msg || (res.warnings && res.warnings[0]) || 'Erro desconhecido ao criar carteira.';
+                    const msg = res.msg || (res.warnings && res.warnings[0]) || 'Erro ao salvar carteira.';
                     showAlert('walletStatusAlert', msg, 'error');
                 }
             } catch (e) {
-                showAlert('walletStatusAlert', 'Erro de comunicação: ' + e, 'error');
+                showAlert('walletStatusAlert', 'Erro: ' + e, 'error');
             } finally {
-                btn.disabled = false;
-                btn.textContent = 'Gerar Nova Carteira';
+                btn.disabled = false; btn.textContent = 'Gerar Nova Carteira';
             }
+        }
+
+        async function importarCarteira() {
+            const senha = document.getElementById('inputSenhaImport').value;
+            const privKey = document.getElementById('inputPrivKey').value.trim();
+            if (senha.length < 8) return showAlert('walletStatusAlert', 'A senha deve ter pelo menos 8 caracteres.', 'error');
+            if (privKey.length !== 64) return showAlert('walletStatusAlert', 'A chave privada deve ter 64 caracteres hex.', 'error');
+
+            const btn = document.getElementById('btnImport');
+            btn.disabled = true; btn.textContent = 'Importando...';
+
+            try {
+                const res = await window.pywebview.api.import_wallet(senha, privKey);
+                if (res.ok) {
+                    showAlert('walletStatusAlert', 'Carteira importada com sucesso!', 'success');
+                    mostrarCarteiraAtiva(res.address);
+                } else {
+                    showAlert('walletStatusAlert', res.msg || 'Erro ao importar.', 'error');
+                }
+            } catch (e) {
+                showAlert('walletStatusAlert', 'Erro: ' + e, 'error');
+            } finally {
+                btn.disabled = false; btn.textContent = 'Importar e Salvar';
+            }
+        }
+
+        async function bloquearCarteira() {
+            await window.pywebview.api.lock_wallet();
+            document.getElementById('walletInfo').style.display = 'none';
+            document.getElementById('walletLoadedActions').style.display = 'none';
+            document.getElementById('unlockSection').style.display = 'block';
+            document.getElementById('inputSenhaUnlock').value = '';
         }
 
         async function atualizarSaldo(address) {
@@ -310,115 +358,82 @@
                 } else {
                     document.getElementById('walletBalance').textContent = '0.00 BRN';
                 }
-            } catch (e) {
-                console.error("Erro ao buscar saldo:", e);
-            }
+            } catch (e) {}
         }
 
-        // ==========================================
-        // 4. GERADOR DE LINK MÓVEL
-        // ==========================================
         async function gerarLinkAcesso() {
             const btn = document.getElementById('btnMobileLink');
-            btn.disabled = true;
-            btn.textContent = 'Gerando...';
-
+            btn.disabled = true; btn.textContent = 'Gerando...';
             try {
                 const res = await window.pywebview.api.generate_access_link();
                 if (res.ok) {
-                    const box = document.getElementById('mobileLinkResult');
-                    const input = document.getElementById('inputLinkAcesso');
-                    box.style.display = 'block';
-                    input.value = res.url;
+                    document.getElementById('mobileLinkResult').style.display = 'block';
+                    document.getElementById('inputLinkAcesso').value = res.url;
                 } else {
                     alert("Erro ao gerar link: " + (res.msg || 'Desconhecido'));
                 }
             } catch (e) {
-                alert("Erro de comunicação com o nó: " + e);
+                alert("Erro: " + e);
             } finally {
-                btn.disabled = false;
-                btn.textContent = 'Gerar Link Móvel';
+                btn.disabled = false; btn.textContent = 'Gerar Link Móvel';
             }
         }
 
         function copiarLink() {
             const input = document.getElementById('inputLinkAcesso');
             input.select();
-            input.setSelectionRange(0, 99999); // Para mobile
             navigator.clipboard.writeText(input.value).then(() => {
-                alert("Link copiado para a área de transferência!");
+                alert("Link copiado!");
             }).catch(() => {
-                alert("Não foi possível copiar automaticamente. Selecione o texto e copie manualmente.");
+                alert("Selecione o texto e copie manualmente.");
             });
         }
 
-        // ==========================================
-        // 5. ENVIAR BRN
-        // ==========================================
         async function enviarBRN() {
             const to = document.getElementById('sendTo').value.trim();
             const amountBRN = parseFloat(document.getElementById('sendAmount').value);
-
             if (!to) return showAlert('sendStatus', 'Digite o endereço de destino.', 'error');
             if (isNaN(amountBRN) || amountBRN <= 0) return showAlert('sendStatus', 'Digite um valor válido.', 'error');
 
             const amountSats = Math.floor(amountBRN * 1e8);
             const btn = document.getElementById('btnSend');
-            btn.disabled = true;
-            btn.textContent = 'Enviando...';
+            btn.disabled = true; btn.textContent = 'Enviando...';
 
             try {
-                // O app_wallet_v3.py espera o valor em satoshis
                 const res = await window.pywebview.api.send_transaction(to, amountSats);
-                
                 if (res.ok) {
-                    showAlert('sendStatus', `Transação enviada! TXID: ${res.txid.substring(0,16)}...`, 'success');
+                    showAlert('sendStatus', `Enviado! TXID: ${res.txid.substring(0,16)}...`, 'success');
                     document.getElementById('sendTo').value = '';
                     document.getElementById('sendAmount').value = '';
-                    // Atualiza o saldo após enviar
                     const active = await window.pywebview.api.get_active_wallet();
                     if (active.ok) atualizarSaldo(active.address);
                 } else {
-                    const msg = res.msg || (res.warnings && res.warnings[0]) || 'Erro ao enviar transação.';
-                    showAlert('sendStatus', msg, 'error');
+                    showAlert('sendStatus', res.msg || 'Erro ao enviar.', 'error');
                 }
             } catch (e) {
-                showAlert('sendStatus', 'Erro de comunicação: ' + e, 'error');
+                showAlert('sendStatus', 'Erro: ' + e, 'error');
             } finally {
-                btn.disabled = false;
-                btn.textContent = 'Enviar Transação';
+                btn.disabled = false; btn.textContent = 'Enviar Transação';
             }
         }
 
-        // ==========================================
-        // 6. EXPLORADOR
-        // ==========================================
         async function carregarExplorador() {
             const btn = document.getElementById('btnRefreshExplorer');
-            btn.disabled = true;
-            btn.textContent = 'Atualizando...';
-
+            btn.disabled = true; btn.textContent = 'Atualizando...';
             try {
                 const res = await window.pywebview.api.get_network_status();
                 if (res && res.height !== undefined) {
                     document.getElementById('netHeight').textContent = res.height;
                     document.getElementById('netDiff').textContent = res.difficulty;
                     document.getElementById('netDesc').textContent = res.decentralized ? 'SIM' : 'NÃO';
-                } else {
-                    document.getElementById('netHeight').textContent = 'Offline';
                 }
-            } catch (e) {
-                console.error("Erro no explorador:", e);
-            } finally {
-                btn.disabled = false;
-                btn.textContent = 'Atualizar Dados';
+            } catch (e) {} finally {
+                btn.disabled = false; btn.textContent = 'Atualizar Dados';
             }
         }
 
-        // Inicia a comunicação quando o pywebview estiver pronto
         window.addEventListener('pywebviewready', initApp);
         if (window.pywebview) initApp();
-
     </script>
 </body>
 </html>
