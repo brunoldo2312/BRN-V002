@@ -7,18 +7,17 @@ v9.7.3 (2026-12-14) — PERSISTÊNCIA E DIAGNÓSTICO:
         Se o SQLite falhar silenciosamente (WAL/lock/disk), retorna
         False com erro "BUG DE PERSISTÊNCIA" em vez de retornar True
         e causar "salto de altura" no bloco seguinte.
-  [FIX] accept_block() é IDEMPOTENTE: se o bloco já existe no DB,
-        retorna True (não é erro — é retry de sync/manual). Antes
-        retornava False com "já existe", forçando o sync_manager a
-        abortar o lote desnecessariamente.
+  [FIX] accept_block() é IDEMPOTENTE: se o bloco já existe no DB
+        com MESMO hash, retorna True (não é erro — é retry de
+        sync/manual). Se existe com hash DIFERENTE, retorna False
+        com "conflito".
   [FIX] Removida a checagem redundante de "salto de altura" dentro
         de _validate_validators_sig(). O validate_block() já garante
         block["height"] == prev_height + 1 ANTES de chamar a função.
         A checagem dupla produzia mensagem enganosa ("multi-sig:
         salto de altura") quando o problema real era DB inconsistente.
   [MELH] validate_block() loga o motivo exato quando prev_hash ou
-        altura falham, distinguindo os dois casos (eram ambos
-        "prev_hash incorreto" e "altura invalida" sem contexto).
+        altura falham, distinguindo os dois casos com contexto.
   [KEEP] 100% do v9.7.2: manual_mining_gate (≥3 peers exatos),
         CONSENSUS_STRICT_FROM_HEIGHT (6000), apply_block_atomic,
         _count_synced_peers, _count_external_sigs, auto-wire,
@@ -1212,9 +1211,6 @@ class Blockchain:
         ANTES de chamar esta função. Manter a checagem dupla causava
         mensagens enganosas ("multi-sig: salto de altura") quando o
         problema real era DB inconsistente (bloco não persistido).
-
-        Aqui só validamos ASSINATURAS conforme as regras de bootstrap
-        e consenso estrito.
         """
         try:
             bh = int(block.get("height", -1))
@@ -1997,4 +1993,4 @@ Blockchain.reorg_to = _reorg_to_method
 Blockchain.find_fork_point = _find_fork_method
 Blockchain.verify_chain = _verify_chain_method
 Blockchain.verify_chain_dict = _verify_chain_dict_method
-print("reorg.py e chain_validator.py plugados em Blockchain (modo lazy)")
+log.info("reorg.py e chain_validator.py plugados em Blockchain (modo lazy)")
