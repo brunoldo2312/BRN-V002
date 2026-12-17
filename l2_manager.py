@@ -1,4 +1,6 @@
-"""l2_manager.py — Gerencia ordens L2 BTC→BRN (v1.1)
+# -*- coding: utf-8 -*-
+"""
+l2_manager.py — Gerencia ordens L2 BTC→BRN (v1.1)
 ================================================================
 v1.1:
   [FIX] CRÍTICO: apply_btc_deposit() acessava escrow["btc_expected_sats"]
@@ -330,6 +332,9 @@ class L2Manager:
         # [FIX v1.1] Escolhe a chave certa (brn_amount_sats, não brn_amount)
         brn_amount_sats = int(escrow["brn_amount_sats"])
 
+        # atualiza status para BTC_DETECTED
+        self.db.update_l2_escrow_status(escrow_id, STATUS_BTC_DETECTED, btc_txid=btc_txid)
+
         # monta l2_tx para blockchain.add_l2_transaction
         l2_tx = {
             "escrow_id":   escrow_id,
@@ -389,151 +394,4 @@ class L2Manager:
             "brn_amount":        str(sats_to_coin(brn_sats)),
             "brn_amount_sats":   brn_sats,
             "created_at":        int(row.get("created_at", 0) or 0),
-            "expires_at":        int(row.get("expires_at", 0) or 0),
-            "l2_hash":           row.get("l2_hash", ""),
-            "released":          status == STATUS_RELEASED,
-        }
-
-
-# ============================================================
-# HELPERS INTERNOS
-# ============================================================
-def _confirmations_required() -> int:
-    try:
-        import btc_config
-        return int(getattr(btc_config, "BTC_MIN_CONFIRMATIONS", 3))
-    except Exception:
-        return 3
-
-
-# ============================================================
-# AUTO-TESTE
-# ============================================================
-if __name__ == "__main__":
-    # Usa endereço de teste somente durante este autoteste.
-    import contracts.factory as _factory_module
-    _factory_module._btc_address = lambda: "bc1qtestaddress000000000000000000000000000000"
-
-    logging.basicConfig(level=logging.INFO,
-                        format="%(asctime)s [%(levelname)s] %(message)s")
-
-    class FakeDB:
-        def __init__(self):
-            self.rows = {}
-            self.used_txids = set()
-        def save_l2_escrow(self, d):
-            self.rows[d["escrow_id"]] = d
-        def get_l2_escrow_by_id(self, eid):
-            return self.rows.get(eid)
-        def get_l2_escrows(self, status=None):
-            vals = list(self.rows.values())
-            if status:
-                return [r for r in vals if r.get("status") == status]
-            return vals
-        def update_l2_escrow_status(self, eid, status, btc_txid=None):
-            if eid in self.rows:
-                self.rows[eid]["status"] = status
-                if btc_txid:
-                    self.rows[eid]["btc_txid"] = btc_txid
-        def is_btc_txid_used(self, txid):
-            return txid in self.used_txids
-
-    class FakeBlockchain:
-        """Mock mínimo para testar apply_btc_deposit sem tocar em blockchain real."""
-        def __init__(self):
-            self.calls = []
-        def add_l2_transaction(self, l2_tx):
-            self.calls.append(l2_tx)
-            return "txid_fake_" + str(len(self.calls)).zfill(8)
-
-    print("Testando L2Manager v1.1...")
-
-    db = FakeDB()
-    bc = FakeBlockchain()
-    l2 = L2Manager(db, blockchain=bc)
-
-    # ---------- 1. Cotação ----------
-    q = l2.quote(100_000)
-    print(f"  [info] quote: {q['btc_amount']} BTC → "
-          f"{q['brn_net']} BRN (fee {q['fee_percent']}%)")
-    assert Decimal(q["brn_net"]) > 0
-
-    # ---------- 2. Cria ordem ----------
-    buyer = "brn1qtestaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-    o = l2.create_order(100_000, buyer)
-    assert o["status"] == STATUS_OPEN
-    assert o["buyer"] == buyer
-    assert o["escrow_id"].startswith("esc_")
-    print(f"  [ok] create_order: {o['escrow_id']}")
-
-    # ---------- 3. Consulta ----------
-    o2 = l2.get_order(o["escrow_id"])
-    assert o2 is not None
-    assert o2["escrow_id"] == o["escrow_id"]
-    assert o2["btc_amount_sats"] == 100_000
-    assert o2["btc_expected_sats"] == 100_000  # alias
-    print("  [ok] get_order (com alias btc_expected_sats)")
-
-    # ---------- 4. Lista ----------
-    lst = l2.list_orders(buyer=buyer, status="OPEN")
-    assert len(lst) == 1
-    print(f"  [ok] list_orders: {len(lst)} aberta(s)")
-
-    # ---------- 5. Estatísticas ----------
-    s = l2.stats()
-    print(f"  [info] stats: open={s['open']} total={s['total']} rate={s['rate']}")
-    assert s["open"] == 1
-
-    # ---------- 6. Cancelamento ----------
-    r = l2.cancel_order(o["escrow_id"])
-    assert r["ok"]
-    print("  [ok] cancel_order")
-
-    # ---------- 7. Validações ----------
-    for bad_btc, bad_buyer in [(-1, buyer), (100_000, "not_brn")]:
-        try:
-            l2.create_order(bad_btc, bad_buyer)
-            raise AssertionError("deveria rejeitar")
-        except L2Error:
-            pass
-    print("  [ok] validações de entrada")
-
-    # ---------- 8. Depósito sem blockchain ----------
-    l2_nobc = L2Manager(db, blockchain=None)
-    o3 = l2.create_order(100_000, buyer)
-    r = l2_nobc.apply_btc_deposit(o3["escrow_id"], "txid_fake", 100_000)
-    assert not r["ok"]
-    print("  [ok] apply_btc_deposit rejeita sem blockchain")
-
-    # ---------- 9. [CRÍTICO] Depósito COM blockchain ----------
-    o4 = l2.create_order(100_000, buyer)
-    r = l2.apply_btc_deposit(o4["escrow_id"], "txid_real_001", 100_000)
-    assert r["ok"], f"esperado ok=True, obteve {r}"
-    assert r["txid"].startswith("txid_fake_")
-    assert len(bc.calls) == 1
-    l2_tx = bc.calls[0]
-    print(f"  [ok] apply_btc_deposit: {r['txid'][:16]}...")
-    print(f"       l2_tx.brn_amount = {l2_tx['brn_amount']} (int, não string)")
-    assert isinstance(l2_tx["brn_amount"], int), \
-        f"brn_amount deve ser int, recebeu {type(l2_tx['brn_amount'])}"
-    assert l2_tx["brn_amount"] > 0
-    assert l2_tx["btc_txid"] == "txid_real_001"
-
-    # ---------- 10. [CRÍTICO] Rejeita valor insuficiente ----------
-    o5 = l2.create_order(100_000, buyer)
-    r = l2.apply_btc_deposit(o5["escrow_id"], "txid_low_002", 50_000)
-    assert not r["ok"]
-    assert "insuficiente" in r["msg"].lower()
-    print(f"  [ok] rejeita BTC insuficiente: {r['msg']}")
-
-    # ---------- 11. [CRÍTICO] Rejeita escrow já pago ----------
-    # Marca o escrow como BTC_DETECTED e tenta pagar de novo
-    db.update_l2_escrow_status(o4["escrow_id"], STATUS_BTC_DETECTED)
-    r = l2.apply_btc_deposit(o4["escrow_id"], "txid_dup_003", 100_000)
-    assert not r["ok"]
-    assert "estado" in r["msg"].lower() or "BTC_DETECTED" in r["msg"]
-    print(f"  [ok] rejeita escrow já processado: {r['msg']}")
-
-    print("\n" + "=" * 60)
-    print(" L2Manager v1.1 OK — bugs críticos resolvidos.")
-    print("=" * 60)
+            "expires_at":        int(row
