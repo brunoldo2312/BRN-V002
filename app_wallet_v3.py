@@ -1,34 +1,20 @@
-"""app_wallet_v3.py — WalletApi (pywebview) + CLI (v2.5.0)
+"""app_wallet_v3.py — WalletApi (pywebview) + CLI (v2.5.1)
 ================================================================
-v2.5.0 (2026-12-16) — FUSÃO COMPLETA v2.1.1 + v2.4.0:
-  Preserva TODAS as funções de ambas as versões:
-  [KEEP v2.1.1] _cli_verify_sk() detalhado (lê .enc/.json/.validator_sk/
-                node_identity.enc e deriva pubkey/address)
-  [KEEP v2.1.1] save_wallet() original (payload dict completo)
-  [KEEP v2.1.1] get_network_status()/get_recent_blocks() (HTTP + fallback local)
-  [KEEP v2.1.1] get_balance() (HTTP + fallback db.get_utxos)
-  [KEEP v2.1.1] unlock_wallet() com warnings/errors estruturados
-  [NEW v2.4.0] __version__ = "2.5.0" no topo
-  [NEW v2.4.0] launch_gui() (module-level, para main.py abrir pywebview)
-  [NEW v2.4.0] import_wallet(password, sk_hex) — importar chave privada
-  [NEW v2.4.0] has_wallet() verifica .enc E .json; retorna source
-  [NEW v2.4.0] generate_wallet() só ok=True se secure_store salvar
-  [NEW v2.4.0] send_transaction(to, sats, fee=0)
-  [NEW v2.4.0] _build_and_submit_tx_local() (fallback sem HTTP)
-  [NEW v2.4.0] get_utxos() com flag spendable
-  [NEW v2.4.0] estimate_fee() baseado na mempool
-  [NEW v2.4.0] get_transactions() (histórico com direction/net_sats)
-  [NEW v2.4.0] validate_address() (bech32 best-effort)
-  [NEW v2.4.0] get_receive_address() (QR payload brn:<addr>)
-  [NEW v2.4.0] get_status() (snapshot completo)
-  [NEW v2.4.0] get_mempool_size(), get_peers_count()
-  [NEW v2.4.0] generate_access_link() (BRN_PUBLIC_URL + IP local)
-  [NEW v2.4.0] CLI args: --gui, --url, --send
+v2.5.1 (2026-12-16) — CORREÇÕES FINAIS DE ROBUSTEZ:
+  [FIX] has_wallet() agora verifica também wallets/current_wallet.enc
+        (backup automático criado pelo secure_store).
+  [FIX] _backup_current_wallet() faz backup do .enc (raiz + wallets/) 
+        e do .json antes de sobrescrever.
+  [FIX] generate_wallet(): mensagem de erro prioriza falha real do
+        secure_store em vez de mostrar aviso de backup como erro.
+  [FIX] import_wallet() e save_wallet() agora criam backup antes de
+        salvar e retornam 'saved' e 'pubkey' corretamente.
+  [KEEP] v2.5.0: fusão completa v2.1.1 + v2.4.0 (todas as funções).
 ================================================================
 """
 from __future__ import annotations
 
-__version__ = "2.5.0"
+__version__ = "2.5.1"
 
 import argparse
 import hashlib
@@ -92,7 +78,6 @@ def _install_sk_on_chain(sk_hex: str) -> tuple:
             from wallet import Wallet
             chain._local_validator_sk = Wallet(private_key_hex=sk_hex)
 
-        # [v2.0.1] Confirma que ficou instalada.
         sk_now = getattr(chain, "_local_validator_sk", None)
         if sk_now is None:
             return False, (
@@ -151,8 +136,7 @@ def _get_local_ip() -> str:
 
 
 def _http_get(path: str, timeout: float = 5.0) -> dict:
-    """GET em 127.0.0.1:<porta><path>. Retorna dict; em falha adiciona
-    '_http_failed': True."""
+    """GET em 127.0.0.1:<porta><path>."""
     try:
         url = f"http://127.0.0.1:{_web_port()}{path}"
         with urllib.request.urlopen(url, timeout=timeout) as r:
@@ -184,16 +168,12 @@ def _http_post(path: str, payload: dict, timeout: float = 10.0) -> dict:
 
 
 # ============================================================
-# Launcher da GUI nativa (pywebview) — v2.4.0
+# Launcher da GUI nativa (pywebview)
 # ============================================================
 def launch_gui(chain=None, url: str | None = None,
                title: str = "BRN Wallet",
                width: int = 1280, height: int = 860) -> bool:
-    """Sobe a janela nativa do pywebview apontando para /wallet.
-
-    NÃO é chamada automaticamente — main.py decide quando abrir.
-    Retorna True se a janela abriu normalmente, False se falhou.
-    """
+    """Sobe a janela nativa do pywebview apontando para /wallet."""
     try:
         import webview  # type: ignore
     except ImportError:
@@ -221,9 +201,7 @@ def launch_gui(chain=None, url: str | None = None,
 # WalletApi — exposta via pywebview.js_api
 # ============================================================
 class WalletApi:
-    """API JS exposta via pywebview.js_api.
-    TODOS os métodos que tocam em disco delegam para secure_store.
-    """
+    """API JS exposta via pywebview.js_api."""
 
     def __init__(self, chain=None):
         if chain is not None:
@@ -262,38 +240,41 @@ class WalletApi:
         return None
 
     def _backup_current_wallet(self) -> str:
-        """Copia current_wallet.json para .bak.<timestamp> se existir."""
-        p = BASE_DIR / "current_wallet.json"
-        if not p.exists():
-            return ""
-        try:
-            bak = BASE_DIR / f"current_wallet.json.bak.{int(time.time())}"
-            bak.write_bytes(p.read_bytes())
-            return str(bak)
-        except Exception as e:
-            log.warning("[WalletApi] backup falhou: %s", e)
-            return ""
+        """[FIX v2.5.1] Faz backup de .enc (raiz + wallets/) e .json antes
+        de sobrescrever. Retorna string com nomes dos backups criados."""
+        ts = int(time.time())
+        backed_up = []
+        targets = [
+            (BASE_DIR / "current_wallet.enc", "current_wallet.enc"),
+            (BASE_DIR / "wallets" / "current_wallet.enc", "wallets_current_wallet.enc"),
+            (BASE_DIR / "current_wallet.json", "current_wallet.json"),
+        ]
+        for src_path, label in targets:
+            if src_path.exists():
+                try:
+                    bak = src_path.with_name(f"{src_path.name}.bak.{ts}")
+                    bak.write_bytes(src_path.read_bytes())
+                    backed_up.append(f"{label}.bak.{ts}")
+                except Exception as e:
+                    log.warning("[WalletApi] backup de %s falhou: %s",
+                                src_path.name, e)
+        return ", ".join(backed_up)
 
-    # ---------------- detecção (vê .enc E .json) ----------------
+    # ---------------- detecção ----------------
     def has_wallet(self) -> dict:
-        """Verifica existência de .enc ou .json.
-
-        [v2.4.0] Retorna source correto ("current_wallet.enc" ou ".json").
-        """
-        enc_file = BASE_DIR / "current_wallet.enc"
-        json_file = BASE_DIR / "current_wallet.json"
-        if enc_file.exists():
-            return {
-                "exists": True,
-                "path": str(enc_file),
-                "source": "current_wallet.enc",
-            }
-        if json_file.exists():
-            return {
-                "exists": True,
-                "path": str(json_file),
-                "source": "current_wallet.json",
-            }
+        """[FIX v2.5.1] Verifica .enc (raiz e wallets/) e .json."""
+        candidates = [
+            (BASE_DIR / "current_wallet.enc", "current_wallet.enc"),
+            (BASE_DIR / "wallets" / "current_wallet.enc", "wallets/current_wallet.enc"),
+            (BASE_DIR / "current_wallet.json", "current_wallet.json"),
+        ]
+        for path, source in candidates:
+            if path.exists():
+                return {
+                    "exists": True,
+                    "path": str(path),
+                    "source": source,
+                }
         return {"exists": False, "path": "", "source": "none"}
 
     def get_active_wallet(self) -> dict:
@@ -308,11 +289,7 @@ class WalletApi:
 
     # ---------------- geração ----------------
     def generate_wallet(self, password: str = "") -> dict:
-        """Gera nova carteira. Se password, salva via secure_store.
-
-        [v2.4.0] Retorna ok=False se secure_store falhar ao salvar.
-        Antes retornava ok=True sempre, causando "carteira sumiu no F5".
-        """
+        """Gera nova carteira. Se password, salva via secure_store."""
         try:
             from wallet import Wallet
         except ImportError as e:
@@ -324,11 +301,11 @@ class WalletApi:
 
         warnings: list = []
         errors: list = []
+        save_errors: list = []
 
-        # Backup antes de sobrescrever
         backup_path = self._backup_current_wallet()
         if backup_path:
-            warnings.append(f"carteira anterior salva em {backup_path}")
+            warnings.append(f"backup da carteira anterior: {backup_path}")
 
         w = Wallet()
         address = w.address
@@ -339,7 +316,7 @@ class WalletApi:
         if password:
             ss = self._ss()
             if ss is None:
-                warnings.append("secure_store indisponível — carteira NÃO salva")
+                save_errors.append("secure_store indisponível — carteira NÃO salva")
             else:
                 try:
                     r = ss.save_current_wallet(password, {
@@ -352,11 +329,13 @@ class WalletApi:
                     if ok_saved:
                         saved = True
                     else:
-                        warnings.append(f"save_current_wallet: {r}")
+                        save_errors.append(f"save_current_wallet: {r}")
                 except Exception as e:
-                    warnings.append(f"save_current_wallet exception: {e}")
+                    save_errors.append(f"save_current_wallet exception: {e}")
         else:
             warnings.append("sem senha — carteira volátil (não salva em disco)")
+
+        warnings.extend(save_errors)
 
         sk_ok, sk_err = _install_sk_on_chain(priv_hex)
         if not sk_ok:
@@ -364,8 +343,17 @@ class WalletApi:
         else:
             self._set_active(address, pubkey, priv_hex)
 
-        # [v2.4.0] Só ok=True se realmente salvou (ou se senha vazia)
         is_success = saved if password else True
+
+        # [FIX v2.5.1] Prioriza erro real de save sobre aviso de backup
+        if is_success:
+            msg = "Carteira salva com sucesso."
+        elif save_errors:
+            msg = save_errors[0]
+        elif warnings:
+            msg = warnings[0]
+        else:
+            msg = "Erro ao salvar carteira."
 
         log.info("[WalletApi] generate_wallet addr=%s… saved=%s sk_ok=%s",
                  address[:16], saved, sk_ok)
@@ -377,26 +365,25 @@ class WalletApi:
             "public_key": pubkey,
             "saved": saved,
             "sk_installed": sk_ok,
-            "msg": ("Carteira salva com sucesso." if saved
-                    else (warnings[0] if warnings else "Erro ao salvar")),
+            "msg": msg,
             "warnings": warnings,
             "errors": errors,
         }
 
     # ---------------- importação ----------------
     def import_wallet(self, password: str, private_key_hex: str) -> dict:
-        """[v2.4.0] Importa uma carteira existente colando a chave privada."""
+        """[FIX v2.5.1] Importa carteira existente com backup prévio."""
         if not password or len(password) < 8:
-            return {"ok": False,
+            return {"ok": False, "saved": False,
                     "msg": "A senha deve ter pelo menos 8 caracteres."}
         sk_hex = (private_key_hex or "").strip()
         if not sk_hex or len(sk_hex) != 64:
-            return {"ok": False,
+            return {"ok": False, "saved": False,
                     "msg": "Chave privada inválida (deve ter 64 caracteres hex)."}
         try:
             int(sk_hex, 16)
         except ValueError:
-            return {"ok": False,
+            return {"ok": False, "saved": False,
                     "msg": "A chave privada contém caracteres não-hexadecimais."}
 
         try:
@@ -405,12 +392,16 @@ class WalletApi:
             address = w.address
             pubkey = w.pub_hex
         except Exception as e:
-            return {"ok": False,
+            return {"ok": False, "saved": False,
                     "msg": f"Erro ao derivar endereço da chave: {e}"}
 
         ss = self._ss()
         if ss is None:
-            return {"ok": False, "msg": "secure_store indisponível"}
+            return {"ok": False, "saved": False,
+                    "msg": "secure_store indisponível"}
+
+        # [FIX v2.5.1] Backup antes de importar
+        backup_path = self._backup_current_wallet()
 
         try:
             r = ss.save_current_wallet(password, {
@@ -419,46 +410,58 @@ class WalletApi:
                 "public_key": pubkey,
             })
             if r is None or (isinstance(r, dict) and r.get("ok", False)):
-                sk_ok, _ = _install_sk_on_chain(sk_hex)
+                sk_ok, sk_err = _install_sk_on_chain(sk_hex)
                 if sk_ok:
                     self._set_active(address, pubkey, sk_hex)
                 log.info("[WalletApi] import_wallet addr=%s… sk_ok=%s",
                          address[:16], sk_ok)
-                return {"ok": True, "address": address,
-                        "sk_installed": sk_ok,
-                        "msg": "Carteira importada e salva com sucesso!"}
-            return {"ok": False, "msg": f"Falha ao salvar: {r}"}
+                return {
+                    "ok": True,
+                    "address": address,
+                    "pubkey": pubkey,
+                    "saved": True,
+                    "sk_installed": sk_ok,
+                    "msg": "Carteira importada e salva com sucesso!",
+                    "backup": backup_path,
+                }
+            return {"ok": False, "saved": False,
+                    "msg": f"Falha ao salvar: {r}"}
         except Exception as e:
-            return {"ok": False, "msg": f"Erro ao salvar: {e}"}
+            return {"ok": False, "saved": False,
+                    "msg": f"Erro ao salvar: {e}"}
 
     # ---------------- save / load ----------------
     def save_wallet(self, password: str, data: dict) -> dict:
-        """Salva carteira via secure_store.
-
-        [KEEP v2.1.1] Mantém payload dict completo (address, private_key,
-        public_key). Aceita também sk_hex/pubkey.
-        """
+        """Salva carteira via secure_store."""
         ss = self._ss()
         if ss is None:
             return {"ok": False, "msg": "secure_store indisponível",
-                    "sk_installed": False, "warnings": [], "errors": []}
+                    "saved": False, "sk_installed": False,
+                    "warnings": [], "errors": []}
         if not password:
             return {"ok": False, "msg": "senha vazia",
-                    "sk_installed": False, "warnings": [], "errors": []}
+                    "saved": False, "sk_installed": False,
+                    "warnings": [], "errors": []}
         if not isinstance(data, dict) or not data.get("address"):
             return {"ok": False, "msg": "data inválido (sem address)",
-                    "sk_installed": False, "warnings": [], "errors": []}
+                    "saved": False, "sk_installed": False,
+                    "warnings": [], "errors": []}
 
         payload = {
             "address": data.get("address"),
             "private_key": data.get("private_key") or data.get("sk_hex", ""),
             "public_key": data.get("public_key") or data.get("pubkey", ""),
         }
+
+        # [FIX v2.5.1] Backup antes de salvar
+        backup_path = self._backup_current_wallet()
+
         try:
             r = ss.save_current_wallet(password, payload)
         except Exception as e:
             return {"ok": False, "msg": f"save exception: {e}",
-                    "sk_installed": False, "warnings": [], "errors": []}
+                    "saved": False, "sk_installed": False,
+                    "warnings": [], "errors": []}
 
         ok = ((r is None) or
               (isinstance(r, dict) and r.get("ok", False)))
@@ -476,22 +479,26 @@ class WalletApi:
                 self._set_active(payload["address"], payload["public_key"],
                                  payload["private_key"])
 
+        msg = ("Carteira salva com sucesso." if ok
+               else (warnings[0] if warnings else "Erro ao salvar"))
+
         log.info("[WalletApi] save_wallet addr=%s… saved=%s sk_ok=%s",
                  str(payload["address"])[:16], ok, sk_ok)
 
         return {
             "ok": ok,
             "address": payload["address"],
+            "pubkey": payload["public_key"],
+            "saved": ok,
             "sk_installed": sk_ok,
+            "msg": msg,
+            "backup": backup_path,
             "warnings": warnings,
             "errors": errors,
         }
 
     def unlock_wallet(self, password: str) -> dict:
-        """Desbloqueia carteira via secure_store.
-
-        [KEEP v2.1.1] warnings/errors estruturados + derivação + checagem.
-        """
+        """Desbloqueia carteira via secure_store."""
         warnings: list = []
         errors: list = []
 
@@ -525,7 +532,6 @@ class WalletApi:
                     "sk_installed": False,
                     "warnings": warnings, "errors": errors}
 
-        # Deriva pubkey e checa coerência address×sk
         try:
             pubkey_derived, addr_derived = _derive_pubkey_and_address(sk_hex)
             if not pubkey:
@@ -545,7 +551,6 @@ class WalletApi:
         else:
             self._set_active(address, pubkey, sk_hex)
 
-        # Aviso (não erro) se a carteira ainda não tem UTXOs
         try:
             chain = _discover_chain()
             if chain is not None:
@@ -577,7 +582,7 @@ class WalletApi:
 
     # ---------------- saldo (HTTP + fallback local) ----------------
     def get_balance(self, address: str = "") -> dict:
-        """[KEEP v2.1.1] HTTP /api/saldo/<addr> → fallback db.get_utxos."""
+        """HTTP /api/saldo/<addr> → fallback db.get_utxos."""
         if not address:
             address = _active_wallet.get("address", "")
         if not address:
@@ -600,7 +605,7 @@ class WalletApi:
 
     # ---------------- UTXOs ----------------
     def get_utxos(self, address: str = "") -> dict:
-        """[v2.4.0] Lista UTXOs individuais com flag spendable."""
+        """Lista UTXOs individuais com flag spendable."""
         if not address:
             address = _active_wallet.get("address", "")
         if not address:
@@ -642,14 +647,7 @@ class WalletApi:
 
     # ---------------- estimativa de taxa ----------------
     def estimate_fee(self) -> dict:
-        """[v2.4.0] Sugere taxa baseada no tamanho da mempool.
-
-        Regras (mínimo de 1000 sats):
-          mempool   0–9   -> 1.000 sats
-          mempool  10–49  -> 2.000 sats
-          mempool  50–199 -> 5.000 sats
-          mempool 200+    -> 10.000 sats
-        """
+        """Sugere taxa baseada no tamanho da mempool."""
         count = 0
         chain = _discover_chain()
         if chain is not None:
@@ -674,7 +672,6 @@ class WalletApi:
 
     # ---------------- status auxiliares ----------------
     def get_mempool_size(self) -> dict:
-        """[v2.4.0] Tamanho atual da mempool."""
         chain = _discover_chain()
         if chain is not None:
             try:
@@ -688,7 +685,6 @@ class WalletApi:
         return {"ok": False, "msg": "sem chain e sem HTTP"}
 
     def get_peers_count(self) -> dict:
-        """[v2.4.0] Contagem de peers ativos."""
         chain = _discover_chain()
         if chain is not None:
             try:
@@ -705,18 +701,11 @@ class WalletApi:
         return {"ok": False, "msg": "sem chain e sem HTTP"}
 
     # ============================================================
-    # ENVIO — send_transaction (v2.4.0)
+    # ENVIO — send_transaction
     # ============================================================
     def send_transaction(self, to_address: str, amount_sats: int,
                           fee_sats: int = 0) -> dict:
-        """Envia BRN. Requer carteira desbloqueada.
-
-        Estratégia:
-          1) HTTP POST /api/transfer (o server assina com a SK já instalada
-             via _install_sk_on_chain). Caminho normal.
-          2) Fallback: chain.create_transfer() se existir.
-          3) Fallback final: monta tx manual com get_utxos + Wallet.sign.
-        """
+        """Envia BRN. Requer carteira desbloqueada."""
         err = self._require_unlocked()
         if err:
             return err
@@ -739,7 +728,6 @@ class WalletApi:
 
         from_addr = _active_wallet["address"]
 
-        # Sanidade: saldo suficiente?
         bal = self.get_balance(from_addr)
         available = (int(bal.get("balance_sats") or
                          bal.get("balance_brn", 0) * 1e8)
@@ -749,7 +737,7 @@ class WalletApi:
                     "msg": f"saldo insuficiente: {available} sats "
                            f"< {amount_sats + fee_sats} sats (amount+fee)"}
 
-        # ---- Caminho 1: HTTP /api/transfer ----
+        # Caminho 1: HTTP /api/transfer
         payload = {
             "from": from_addr,
             "to": to_address,
@@ -767,7 +755,7 @@ class WalletApi:
                     "msg": r.get("error") or r.get("msg") or
                     "server recusou a tx", "raw": r}
 
-        # ---- Caminho 2: chain.create_transfer ----
+        # Caminho 2: chain.create_transfer
         chain = _discover_chain()
         if chain is not None and hasattr(chain, "create_transfer"):
             try:
@@ -782,13 +770,13 @@ class WalletApi:
             except Exception as e:
                 log.warning("[WalletApi] create_transfer falhou: %s", e)
 
-        # ---- Caminho 3: monta manualmente ----
+        # Caminho 3: monta manualmente
         return self._build_and_submit_tx_local(from_addr, to_address,
                                                 amount_sats, fee_sats)
 
     def _build_and_submit_tx_local(self, from_addr: str, to_addr: str,
                                     amount_sats: int, fee_sats: int) -> dict:
-        """[v2.4.0] Fallback: monta tx com UTXOs locais e tenta assinar."""
+        """Fallback: monta tx com UTXOs locais e tenta assinar."""
         chain = _discover_chain()
         if chain is None:
             return {"ok": False, "msg": "sem chain e sem HTTP"}
@@ -828,7 +816,6 @@ class WalletApi:
             tx = {"inputs": inputs, "outputs": outputs,
                   "timestamp": int(time.time())}
 
-            # Tenta assinar via Wallet ANTES de calcular txid final
             signed_ok = False
             try:
                 from wallet import Wallet
@@ -843,13 +830,11 @@ class WalletApi:
             except Exception as e:
                 log.debug("[WalletApi] assinatura local indisponível: %s", e)
 
-            # Recalcula txid APÓS assinatura (se ainda não existir)
             if "txid" not in tx or not tx.get("txid"):
                 tx["txid"] = hashlib.sha256(
                     json.dumps(tx, sort_keys=True).encode()
                 ).hexdigest()
 
-            # Submete via chain.add_mempool
             if hasattr(chain, "add_mempool"):
                 chain.add_mempool(tx, fee_sats)
                 return {"ok": True, "txid": tx["txid"],
@@ -864,7 +849,7 @@ class WalletApi:
             return {"ok": False, "msg": f"build tx falhou: {e}"}
 
     # ============================================================
-    # HISTÓRICO — get_transactions (v2.4.0)
+    # HISTÓRICO — get_transactions
     # ============================================================
     def get_transactions(self, address: str = "", limit: int = 100) -> dict:
         """Histórico de txs (confirmadas + mempool)."""
@@ -905,7 +890,6 @@ class WalletApi:
             except Exception as e:
                 return {"ok": False, "msg": str(e), "txs": []}
 
-        # Fallback HTTP
         r = _http_get(f"/api/minhas-txs?address={address}&limit={limit}")
         if not r.get("_http_failed"):
             return {"ok": True, "address": address,
@@ -913,7 +897,7 @@ class WalletApi:
         return {"ok": False, "msg": "sem chain e sem HTTP", "txs": []}
 
     # ============================================================
-    # VALIDAÇÃO E RECEBIMENTO (v2.4.0)
+    # VALIDAÇÃO E RECEBIMENTO
     # ============================================================
     def validate_address(self, address: str) -> dict:
         """Valida endereço bech32 do BRN (best-effort)."""
@@ -930,7 +914,6 @@ class WalletApi:
         except ImportError:
             return {"valid": True, "reason": "módulo bech32 ausente"}
 
-        # Tenta cada assinatura conhecida do módulo bech32 do projeto
         for fn_name in ("decode", "decode_address", "bech32_decode"):
             fn = getattr(bech32, fn_name, None)
             if not callable(fn):
@@ -944,7 +927,6 @@ class WalletApi:
             except Exception:
                 continue
 
-        # Tenta decode(hrp, addr) — assinatura alternativa
         fn = getattr(bech32, "decode", None)
         if callable(fn):
             try:
@@ -959,10 +941,10 @@ class WalletApi:
         return {"valid": True, "reason": "verificação bech32 indisponível"}
 
     def get_receive_address(self) -> dict:
-        """[v2.4.0] Endereço para receber BRN + payload de QR."""
+        """Endereço para receber BRN + payload de QR."""
         if not _active_wallet.get("address"):
-            p = BASE_DIR / "current_wallet.json"
-            if p.exists():
+            hw = self.has_wallet()
+            if hw.get("exists"):
                 return {"ok": False,
                         "msg": "carteira existe mas está bloqueada — desbloqueie",
                         "address": "", "qr_payload": ""}
@@ -974,7 +956,7 @@ class WalletApi:
 
     # ---------------- status snapshot ----------------
     def get_status(self) -> dict:
-        """[v2.4.0] Snapshot: altura, peers, mempool, saldo, versão."""
+        """Snapshot: altura, peers, mempool, saldo, versão."""
         return {
             "network": self.get_network_status(),
             "peers": self.get_peers_count(),
@@ -985,10 +967,10 @@ class WalletApi:
         }
 
     # ============================================================
-    # ABA EXPLORAR — Métodos restaurados (KEEP v2.1.1)
+    # ABA EXPLORAR
     # ============================================================
     def get_network_status(self) -> dict:
-        """[KEEP v2.1.1] Altura, work, dificuldade e status da rede."""
+        """Altura, work, dificuldade e status da rede."""
         r = _http_get("/api/chain-info")
         if not r.get("_http_failed"):
             return r
@@ -1011,7 +993,7 @@ class WalletApi:
             return {"error": str(e)}
 
     def get_recent_blocks(self, limite: int = 10) -> dict:
-        """[KEEP v2.1.1] Últimos N blocos (HTTP + fallback local)."""
+        """Últimos N blocos (HTTP + fallback local)."""
         r = _http_get(f"/api/recent-blocks?limit={limite}")
         if not r.get("_http_failed"):
             return {"success": True,
@@ -1042,10 +1024,10 @@ class WalletApi:
             return {"success": False, "error": str(e)}
 
     # ============================================================
-    # GERADOR DE LINK DE ACESSO (v2.4.0)
+    # GERADOR DE LINK DE ACESSO
     # ============================================================
     def generate_access_link(self) -> dict:
-        """[v2.4.0] URL HTTP com IP local e PEER_ID para acesso externo.
+        """URL HTTP com IP local e PEER_ID para acesso externo.
 
         Se BRN_PUBLIC_URL estiver setado (túnel Cloudflare/Ngrok), usa
         ele — permite acesso via 3G. Caso contrário, retorna IP local
@@ -1085,7 +1067,7 @@ class WalletApi:
 
 
 # ============================================================
-# CLI: --verify-sk (KEEP v2.1.1 — completo e detalhado)
+# CLI: --verify-sk
 # ============================================================
 def _cli_verify_sk() -> int:
     """Diagnóstico da SK em current_wallet.{enc,json} e .validator_sk."""
@@ -1093,17 +1075,19 @@ def _cli_verify_sk() -> int:
     print(f" BRN — verificação de SK (app_wallet_v3 v{__version__})")
     print("=" * 64)
 
-    # 1) current_wallet.json / .enc
     p_json = BASE_DIR / "current_wallet.json"
     p_enc = BASE_DIR / "current_wallet.enc"
+    p_sub = BASE_DIR / "wallets" / "current_wallet.enc"
     if p_enc.exists():
         print(f"\n[1] current_wallet.enc: EXISTE ({p_enc.stat().st_size} bytes)")
+    elif p_sub.exists():
+        print(f"\n[1] wallets/current_wallet.enc: EXISTE ({p_sub.stat().st_size} bytes)")
     elif p_json.exists():
         print(f"\n[1] current_wallet.json: EXISTE ({p_json.stat().st_size} bytes)")
     else:
         print("\n[1] current_wallet.{enc,json}: AUSENTE")
 
-    if p_enc.exists() or p_json.exists():
+    if p_enc.exists() or p_sub.exists() or p_json.exists():
         pw = (os.environ.get("BRN_WALLET_SESSION_PASS", "").strip()
               or os.environ.get("BRN_NODE_PASSWORD", "").strip())
         if not pw:
@@ -1133,7 +1117,6 @@ def _cli_verify_sk() -> int:
             except Exception as e:
                 print(f"    ERRO: {e}")
 
-    # 2) .validator_sk
     vp = BASE_DIR / ".validator_sk"
     print(f"\n[2] .validator_sk: {'EXISTE' if vp.exists() else 'ausente'}")
     if vp.exists():
@@ -1150,7 +1133,6 @@ def _cli_verify_sk() -> int:
         except Exception as e:
             print(f"    ERRO: {e}")
 
-    # 3) node_identity.enc (peer_id)
     nip = BASE_DIR / "node_identity.enc"
     print(f"\n[3] node_identity.enc: {'EXISTE' if nip.exists() else 'ausente'}")
     if nip.exists():
@@ -1175,7 +1157,6 @@ def _cli_verify_sk() -> int:
             except Exception as e:
                 print(f"    ERRO: {e}")
 
-    # 4) env
     print(f"\n[4] Variáveis de ambiente:")
     for k in ("BRN_VALIDATOR_SK_HEX", "BRN_VALIDATOR_SEED",
               "BRN_WALLET_SESSION_PASS", "BRN_NODE_PASSWORD",
@@ -1245,7 +1226,6 @@ def main(argv: list | None = None) -> int:
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return 0 if res.get("ok") else 1
 
-    # Modo teste básico (imprime snapshot)
     api = WalletApi()
     print(json.dumps({
         "wallet_api": api.get_version(),
