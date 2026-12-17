@@ -1,4 +1,16 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+upnp_brn.py — Configurador Automático de Portas (UPnP)
+================================================================
+Abre automaticamente no roteador:
+    5000 → BRN_API_HTTP
+    6001 → BRN_P2P
+    8080 → BRN_Explorer
 
+Também detecta IP local, IP público e avisa sobre CGNAT.
+================================================================
+"""
 import upnpclient
 import socket
 import sys
