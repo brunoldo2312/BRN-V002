@@ -1,371 +1,379 @@
 <!DOCTYPE html>
 <html lang="pt-BR">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>BRN Wallet</title>
-    <style>
-        :root {
-            --bg: #0d1117; --bg-card: #161b22; --bg-hover: #1c2128;
-            --border: #30363d; --text: #e6edf3; --text-muted: #8b949e;
-            --accent: #58a6ff; --green: #3fb950; --yellow: #d29922; --red: #f85149;
-        }
-        * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
-        body { background: var(--bg); color: var(--text); padding: 16px; font-size: 14px; line-height: 1.5; }
-        .container { max-width: 900px; margin: 0 auto; }
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>BRN Wallet v3.23 (Web)</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: #0d1117; color: #e6edf3; padding: 16px; font-size: 14px;
+    line-height: 1.5;
+  }
+  .wrap { max-width: 980px; margin: 0 auto; }
 
-        header { display: flex; justify-content: space-between; align-items: center; padding-bottom: 12px; border-bottom: 1px solid var(--border); margin-bottom: 16px; }
-        h1 { font-size: 1.4rem; color: var(--accent); }
-        .status-bar { display: flex; gap: 12px; font-size: 0.85rem; }
-        .status-item { display: flex; align-items: center; gap: 4px; }
-        .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--red); }
-        .dot.online { background: var(--green); }
+  header {
+    display: flex; justify-content: space-between; align-items: flex-start;
+    padding-bottom: 12px; border-bottom: 1px solid #30363d; margin-bottom: 14px;
+    flex-wrap: wrap; gap: 12px;
+  }
+  h1 { font-size: 1.25rem; }
+  h1 span { color: #58a6ff; }
 
-        .tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--border); margin-bottom: 16px; }
-        .tab { padding: 10px 16px; cursor: pointer; border-bottom: 2px solid transparent; color: var(--text-muted); transition: all 0.2s; }
-        .tab:hover { color: var(--text); }
-        .tab.active { color: var(--accent); border-bottom-color: var(--accent); font-weight: 600; }
+  .topbar {
+    display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
+    font-size: .82rem;
+  }
+  .topbar-item { display: flex; align-items: center; gap: 6px; }
+  .topbar-label { color: #8b949e; }
+  .topbar-strong { font-weight: 600; }
 
-        .tab-content { display: none; }
-        .tab-content.active { display: block; animation: fadeIn 0.3s; }
-        @keyframes fadeIn { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: translateY(0); } }
+  .dot { display:inline-block; width:9px; height:9px; border-radius:50%;
+         background:#8b949e; transition: background .3s; }
+  .dot.on  { background:#3fb950; animation: pulse 2s infinite; }
+  .dot.off { background:#f85149; }
+  .dot.fork { background:#f85149; animation: pulse 1s infinite; }
+  .dot.sync { background:#d29922; animation: pulse 1.5s infinite; }
+  @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:.35} }
 
-        .card { background: var(--bg-card); border: 1px solid var(--border); border-radius: 8px; padding: 20px; margin-bottom: 16px; }
-        .card h3 { margin-bottom: 12px; font-size: 1.1rem; color: var(--accent); }
-        .card h4 { margin-bottom: 8px; font-size: 0.95rem; color: var(--text); }
-        .card p { color: var(--text-muted); margin-bottom: 16px; font-size: 0.9rem; }
+  .sync-bar {
+    width: 110px; height: 8px; background: #21262d; border-radius: 4px;
+    overflow: hidden;
+  }
+  .sync-bar > div {
+    height: 100%; width: 100%; background: #3fb950;
+    transition: width .4s, background .4s;
+  }
 
-        .btn { background: var(--bg-hover); color: var(--text); border: 1px solid var(--border); padding: 8px 16px; border-radius: 6px; cursor: pointer; font-size: 0.9rem; transition: 0.2s; display: inline-flex; align-items: center; gap: 8px; }
-        .btn:hover { background: var(--border); }
-        .btn:disabled { opacity: 0.5; cursor: not-allowed; }
-        .btn-primary { background: #238636; border-color: #2ea043; color: white; }
-        .btn-primary:hover { background: #2ea043; }
-        .btn-accent { background: #1f6feb; border-color: #388bfd; color: white; }
-        .btn-accent:hover { background: #388bfd; }
+  .mode-badge {
+    display: inline-block; padding: 2px 8px; border-radius: 10px;
+    font-size: .68rem; font-weight: 700; text-transform: uppercase;
+    letter-spacing: .05em;
+  }
+  .mode-badge.origin { background:#1f2d1f; color:#7ee787; border:1px solid #238636; }
+  .mode-badge.client { background:#2d2200; color:#e3b341; border:1px solid #9e6a03; }
+  .mode-badge.unknown { background:#21262d; color:#8b949e; }
 
-        input[type="text"], input[type="password"], input[type="number"] { width: 100%; padding: 10px; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; color: var(--text); font-size: 0.9rem; margin-bottom: 12px; }
-        input:focus { outline: none; border-color: var(--accent); }
+  .gate-badge {
+    display: inline-block; padding: 2px 8px; border-radius: 10px;
+    font-size: .68rem; font-weight: 700; text-transform: uppercase;
+    letter-spacing: .05em;
+  }
+  .gate-badge.ok    { background:#0d2818; color:#7ee787; border:1px solid #238636; }
+  .gate-badge.block { background:#2d1416; color:#ffa198; border:1px solid #8b2424; }
 
-        .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-bottom: 16px; }
-        .info-box { background: var(--bg); border: 1px solid var(--border); padding: 12px; border-radius: 6px; }
-        .info-label { font-size: 0.75rem; text-transform: uppercase; color: var(--text-muted); margin-bottom: 4px; }
-        .info-value { font-size: 1.1rem; font-weight: 600; color: var(--text); word-break: break-all; }
+  .fork-banner {
+    display: none; padding: 12px 16px; margin-bottom: 14px;
+    background: linear-gradient(90deg, #8b2424 0%, #a52a2a 100%);
+    border: 2px solid #f85149; border-radius: 8px;
+    font-size: .9rem; font-weight: 600; color: #fff;
+    animation: pulse 1.5s infinite;
+  }
+  .fork-banner.show { display: block; }
 
-        .alert { padding: 12px; border-radius: 6px; margin-bottom: 16px; font-size: 0.9rem; display: none; }
-        .alert.success { background: rgba(63, 185, 80, 0.1); border: 1px solid var(--green); color: var(--green); display: block; }
-        .alert.error { background: rgba(248, 81, 73, 0.1); border: 1px solid var(--red); color: var(--red); display: block; }
+  .web-banner {
+    display: block; padding: 10px 14px; margin-bottom: 14px;
+    background: #0d1d2f; border: 1px solid #1f6feb; border-radius: 6px;
+    font-size: .82rem; color: #79c0ff;
+  }
+  .web-banner b { color: #58a6ff; }
 
-        .mobile-link-box { background: rgba(88, 166, 255, 0.1); border: 1px solid var(--accent); border-radius: 8px; padding: 16px; margin-top: 16px; }
-        .mobile-link-box .input-group { display: flex; gap: 8px; margin-top: 12px; }
-        .mobile-link-box input { margin-bottom: 0; background: var(--bg-card); color: var(--green); font-family: monospace; }
-        .mobile-link-box small { display: block; color: var(--text-muted); margin-top: 8px; }
-    </style>
+  .tabs { display:flex; gap:4px; margin-bottom:14px;
+          border-bottom:1px solid #30363d; flex-wrap: wrap; }
+  .tab { background:transparent; border:none; color:#8b949e; padding:8px 14px;
+         cursor:pointer; font-family:inherit; font-size:.9rem;
+         border-bottom:2px solid transparent; }
+  .tab:hover { color:#e6edf3; }
+  .tab.active { color:#58a6ff; border-bottom-color:#58a6ff; }
+
+  .panel { display:none; }
+  .panel.active { display:block; }
+
+  .card { background:#161b22; border:1px solid #30363d; border-radius:8px;
+          padding:16px; margin-bottom:12px; }
+  .card h2 { font-size:.82rem; color:#8b949e; text-transform:uppercase;
+             letter-spacing:.05em; margin-bottom:10px;
+             display: flex; justify-content: space-between; align-items: center; }
+
+  .grid3 { display:grid; grid-template-columns:repeat(3,1fr); gap:10px; }
+  @media (max-width: 640px) { .grid3 { grid-template-columns:1fr; } }
+  .stat { background:#0d1117; border:1px solid #21262d; border-radius:6px;
+          padding:10px 12px; }
+  .stat .lbl { font-size:.7rem; color:#8b949e; text-transform:uppercase; }
+  .stat .val { font-size:1.15rem; font-weight:600; color:#58a6ff; margin-top:2px;
+               word-break:break-all; }
+
+  label { display:block; font-size:.8rem; color:#8b949e; margin:8px 0 4px; }
+  input, select {
+    width:100%; background:#0d1117; border:1px solid #30363d; border-radius:6px;
+    color:#e6edf3; padding:8px 10px; font-family:inherit; font-size:.88rem;
+  }
+  input:focus, select:focus { outline:none; border-color:#58a6ff; }
+
+  .row { display:flex; gap:8px; margin-top:12px; flex-wrap:wrap; }
+
+  .btn { background:#21262d; color:#e6edf3; border:1px solid #30363d;
+         padding:8px 14px; border-radius:6px; cursor:pointer; font-family:inherit;
+         font-size:.85rem; }
+  .btn:hover { background:#30363d; }
+  .btn:disabled { opacity:.5; cursor:not-allowed; }
+  .btn.p { background:#238636; border-color:#2ea043; color:#fff; }
+  .btn.p:hover { background:#2ea043; }
+  .btn.danger { background:#8b2424; border-color:#a52a2a; color:#fff; }
+  .btn.danger:hover { background:#a52a2a; }
+  .btn.big { font-size:1rem; padding:12px 24px; font-weight:600; }
+  .btn.sm { padding: 4px 10px; font-size: .78rem; }
+
+  .addr { display:block; padding:8px 10px; margin-top:6px;
+          background:#0d1117; border:1px solid #21262d; border-radius:6px;
+          font-family:ui-monospace,Menlo,monospace; font-size:.78rem;
+          color:#79c0ff; word-break:break-all; }
+
+  .msg { margin-top:10px; padding:9px 11px; border-radius:6px;
+         font-size:.83rem; display:none; }
+  .msg.show { display:block; }
+  .msg.ok   { background:#0d2818; border:1px solid #238636; color:#7ee787; }
+  .msg.err  { background:#2d1416; border:1px solid #8b2424; color:#ffa198; }
+  .msg.info { background:#0d1d2f; border:1px solid #1f6feb; color:#79c0ff; }
+  .msg.warn { background:#2d2200; border:1px solid #9e6a03; color:#e3b341; }
+
+  table { width:100%; border-collapse:collapse; font-size:.82rem; }
+  th, td { padding:7px 8px; text-align:left; border-bottom:1px solid #21262d; }
+  th { color:#8b949e; font-size:.72rem; text-transform:uppercase; font-weight:500; }
+  tr:hover { background:#1c2128; }
+  tr.clickable { cursor:pointer; }
+  code { font-family:ui-monospace,Menlo,monospace; font-size:.75rem;
+         background:#0d1117; padding:2px 5px; border-radius:4px; color:#79c0ff; }
+
+  .footer { text-align:center; margin-top:20px; padding-top:12px;
+            border-top:1px solid #30363d; color:#8b949e; font-size:.75rem; }
+
+  .spin { display:inline-block; width:11px; height:11px;
+          border:2px solid #30363d; border-top-color:#58a6ff; border-radius:50%;
+          animation:sp .8s linear infinite; margin-right:6px; vertical-align:middle; }
+  @keyframes sp { to { transform:rotate(360deg) } }
+
+  .mining-box {
+    display:none; margin-top:10px; padding:10px;
+    background:#0d2818; border:1px solid #238636; border-radius:6px;
+    font-size:.82rem; color:#7ee787;
+  }
+  .mining-box.show { display:block; }
+
+  .badge { display:inline-block; padding:2px 8px; border-radius:10px;
+           font-size:.72rem; font-weight:600; }
+  .badge.sent     { background:#2d1416; color:#ffa198; border:1px solid #8b2424; }
+  .badge.received { background:#0d2818; color:#7ee787; border:1px solid #238636; }
+  .badge.self     { background:#2d2200; color:#e3b341; border:1px solid #9e6a03; }
+  .badge.pending  { background:#2d2200; color:#e3b341; border:1px solid #9e6a03; }
+  .badge.confirmed{ background:#0d2818; color:#7ee787; border:1px solid #238636; }
+  .badge.behind   { background:#2d2200; color:#e3b341; border:1px solid #9e6a03; }
+  .badge.trusted  { background:#1f2d1f; color:#7ee787; border:1px solid #238636; }
+  .badge.banned   { background:#2d1416; color:#ffa198; border:1px solid #8b2424; }
+
+  .sync-card {
+    background: linear-gradient(135deg, #0d1d2f 0%, #161b22 100%);
+    border: 2px solid #1f6feb;
+    border-radius: 8px;
+    padding: 18px;
+    margin-bottom: 14px;
+  }
+  .sync-card h2 {
+    font-size: .9rem; color: #58a6ff; text-transform: uppercase;
+    letter-spacing: .05em; margin-bottom: 14px;
+  }
+  .sync-actions { display: flex; gap: 10px; flex-wrap: wrap; }
+  .sync-progress { margin-top: 16px; display: none; }
+  .sync-progress.show { display: block; }
+  .sync-stats {
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px;
+  }
+  @media (max-width: 640px) { .sync-stats { grid-template-columns: 1fr; } }
+  .sync-stat {
+    background: #0d1117; border: 1px solid #21262d;
+    border-radius: 6px; padding: 10px 12px;
+  }
+  .sync-stat .lbl { font-size: .7rem; color: #8b949e; text-transform: uppercase; }
+  .sync-stat .val { font-size: 1.15rem; font-weight: 600;
+                    color: #58a6ff; margin-top: 2px; }
+  .sync-bar-big {
+    margin-top: 16px; height: 18px;
+    background: #21262d; border-radius: 9px; overflow: hidden;
+  }
+  .sync-bar-big > div {
+    height: 100%; width: 0%; background: #58a6ff;
+    transition: width .4s, background .4s;
+  }
+  .sync-status-line {
+    text-align: center; margin-top: 10px;
+    font-size: .9rem; color: #8b949e;
+  }
+  .sync-status-line b { color: #58a6ff; }
+
+  .sync-badge-ok {
+    display: none;
+    margin-top: 16px; padding: 20px;
+    background: linear-gradient(135deg, #0d2818 0%, #0d1d0f 100%);
+    border: 3px solid #238636;
+    border-radius: 10px; text-align: center;
+    animation: badgeAppear .6s ease-out;
+  }
+  .sync-badge-ok.show { display: block; }
+  @keyframes badgeAppear {
+    0% { opacity: 0; transform: scale(0.9); }
+    100% { opacity: 1; transform: scale(1); }
+  }
+  .sync-badge-ok .icon { font-size: 2.5rem; }
+  .sync-badge-ok .title {
+    color: #7ee787; font-size: 1.3rem;
+    font-weight: 700; margin-top: 8px;
+    letter-spacing: .05em;
+  }
+  .sync-badge-ok .info {
+    color: #8b949e; font-size: .85rem; margin-top: 8px;
+  }
+
+  .peers-summary {
+    display: flex; gap: 6px; align-items: center;
+    font-size: .75rem; color: #8b949e;
+  }
+  .peers-summary .pill {
+    padding: 1px 6px; border-radius: 8px;
+    background: #21262d;
+  }
+  .peers-summary .pill.warn { background: #2d2200; color: #e3b341; }
+  .peers-summary .pill.err { background: #2d1416; color: #ffa198; }
+
+  .wallet-hint {
+    font-size: .72rem; color: #8b949e; margin-top: 4px;
+    font-style: italic;
+  }
+
+  .unavailable {
+    background: #2d1416; border: 1px solid #8b2424; color: #ffa198;
+    padding: 10px 14px; border-radius: 6px; font-size: .85rem;
+    margin-top: 10px;
+  }
+
+  .miner-target {
+    font-size:.78rem; transition: color .2s;
+  }
+  .miner-target.idle  { color: #8b949e; }
+  .miner-target.solo  { color: #7ee787; }
+  .miner-target.pool  { color: #79c0ff; }
+
+  .gate-info {
+    background:#0d1117; border:1px solid #21262d; border-radius:6px;
+    padding:10px 12px; margin-top:10px; font-size:.78rem;
+  }
+  .gate-info .gl { color:#8b949e; }
+  .gate-info .gv { color:#e6edf3; font-weight:600; }
+</style>
 </head>
 <body>
-    <div class="container">
-        <header>
-            <h1>BRN Wallet</h1>
-            <div class="status-bar">
-                <div class="status-item"><span class="dot" id="nodeStatusDot"></span> <span id="nodeStatusText">Offline</span></div>
-                <div class="status-item">| <span>Peer: <b id="peerIdText">...</b></span></div>
-            </div>
-        </header>
+<div class="wrap">
 
-        <div class="tabs">
-            <div class="tab active" onclick="switchTab(event, 'tab-carteira')">Carteira</div>
-            <div class="tab" onclick="switchTab(event, 'tab-enviar')">Enviar</div>
-            <div class="tab" onclick="switchTab(event, 'tab-explorador')">Explorador</div>
+  <div class="web-banner">
+    🌐 <b>Versão Web</b> · A carteira fica apenas no seu navegador (criptografada).
+    A SK nunca é armazenada no servidor. Faça backup em <b>💾 Arquivo</b>.
+  </div>
+
+  <div id="forkBanner" class="fork-banner">
+    ⚠️ FORK DETECTADO — o nó está em reorg. Miner pausado até sincronizar.
+  </div>
+
+  <header>
+    <h1>🔷 <span>BRN</span> Wallet <span style="font-size:.7rem;color:#8b949e;">v3.23 web</span></h1>
+    <div class="topbar">
+      <div class="topbar-item">
+        <span class="dot" id="dot"></span>
+        <span id="statusTxt">Conectando…</span>
+      </div>
+      <div class="topbar-item">
+        <span class="mode-badge unknown" id="modeBadge">—</span>
+      </div>
+      <div class="topbar-item" title="Gate de mineração do servidor">
+        <span class="topbar-label">Miner:</span>
+        <span class="gate-badge block" id="gateBadge">—</span>
+      </div>
+      <div class="topbar-item">
+        <span class="topbar-label">Sync:</span>
+        <div class="sync-bar"><div id="syncBar"></div></div>
+        <span class="topbar-strong" id="syncPct" style="color:#3fb950;">100%</span>
+      </div>
+      <div class="topbar-item">
+        <span class="topbar-label">Peers:</span>
+        <span class="topbar-strong" id="peerCount">0</span>
+        <span id="peerScoreSummary" class="peers-summary"></span>
+      </div>
+      <div class="topbar-item" title="BTC → BRN (onramp)">
+        <span class="topbar-label">BTC→BRN</span>
+        <span id="brOnramp">⚪</span>
+      </div>
+      <div class="topbar-item" title="BRN → BTC (offramp)">
+        <span class="topbar-label">BRN→BTC</span>
+        <span id="brOfframp">⚪</span>
+      </div>
+    </div>
+  </header>
+
+  <div class="tabs">
+    <button class="tab" data-tab="explorer">🔍 Explorador</button>
+    <button class="tab" data-tab="carteira">💼 Carteira</button>
+    <button class="tab" data-tab="enviar">📤 Enviar</button>
+    <button class="tab" data-tab="verificar">🔎 Verificar</button>
+    <button class="tab" data-tab="bridge">🌉 Bridge</button>
+    <button class="tab" data-tab="arquivo">💾 Arquivo</button>
+  </div>
+
+  <div class="panel active" id="p-explorer">
+
+    <div class="sync-card">
+      <h2>🔄 Sincronização da Blockchain</h2>
+
+      <div class="sync-actions">
+        <button class="btn" id="bSyncCheck">🔍 Verificar Conexão</button>
+        <button class="btn p big" id="bSyncStart">▶️ Iniciar Sincronização</button>
+        <button class="btn danger" id="bSyncStop" style="display:none;">⏹️ Parar</button>
+      </div>
+
+      <div class="msg" id="mSync"></div>
+
+      <div class="sync-progress" id="syncProgress">
+        <div class="sync-stats">
+          <div class="sync-stat">
+            <div class="lbl">Blocos baixados</div>
+            <div class="val" id="syncHeight">0</div>
+          </div>
+          <div class="sync-stat">
+            <div class="lbl">Alvo (peer)</div>
+            <div class="val" id="syncTarget">0</div>
+          </div>
+          <div class="sync-stat">
+            <div class="lbl">Peers</div>
+            <div class="val" id="syncPeers">0</div>
+          </div>
         </div>
 
-        <!-- ABA CARTEIRA -->
-        <div id="tab-carteira" class="tab-content active">
-            <div class="card">
-                <h3>Minha Carteira</h3>
-                <div id="walletStatusAlert" class="alert"></div>
-
-                <div class="grid" id="walletInfo" style="display:none;">
-                    <div class="info-box">
-                        <div class="info-label">Endereço</div>
-                        <div class="info-value" id="walletAddress" style="font-size: 0.8rem;">Não carregada</div>
-                    </div>
-                    <div class="info-box">
-                        <div class="info-label">Saldo</div>
-                        <div class="info-value" id="walletBalance">0.00 BRN</div>
-                    </div>
-                </div>
-
-                <!-- Desbloquear (se já existe carteira) -->
-                <div id="unlockSection" style="display: none;">
-                    <p>Digite a senha para desbloquear a carteira:</p>
-                    <input type="password" id="inputSenhaUnlock" placeholder="Senha da carteira">
-                    <button class="btn btn-primary" id="btnUnlock" onclick="desbloquearCarteira()">Desbloquear</button>
-                </div>
-
-                <!-- Criar ou Importar (se não existe) -->
-                <div id="createOrImportSection" style="display: none;">
-                    <p>Nenhuma carteira encontrada. Escolha uma opção:</p>
-
-                    <div style="border-bottom: 1px solid var(--border); padding-bottom: 16px; margin-bottom: 16px;">
-                        <h4>Criar Nova</h4>
-                        <input type="password" id="inputSenhaNova" placeholder="Crie uma senha forte (mínimo 8 caracteres)">
-                        <button class="btn btn-primary" id="btnGenerate" onclick="gerarCarteira()">Gerar Nova Carteira</button>
-                    </div>
-
-                    <div>
-                        <h4>Importar Existente</h4>
-                        <input type="password" id="inputSenhaImport" placeholder="Crie uma senha para proteger (min 8 chars)">
-                        <input type="text" id="inputPrivKey" placeholder="Cole a Chave Privada (64 caracteres hex)">
-                        <button class="btn btn-accent" id="btnImport" onclick="importarCarteira()">Importar Carteira</button>
-                    </div>
-                </div>
-
-                <div id="walletLoadedActions" style="display:none; margin-top: 16px;">
-                    <button class="btn" onclick="bloquearCarteira()">Bloquear Carteira</button>
-                </div>
-            </div>
-
-            <div class="card">
-                <h3>📱 Acesso pelo Celular</h3>
-                <p>Gere um link para acessar esta carteira pelo navegador.</p>
-                <button class="btn btn-accent" id="btnMobileLink" onclick="gerarLinkAcesso()">Gerar Link Móvel</button>
-                <div id="mobileLinkResult" style="display: none; margin-top: 12px;">
-                    <div class="input-group">
-                        <input type="text" id="inputLinkAcesso" readonly placeholder="O link aparecerá aqui...">
-                        <button class="btn" onclick="copiarLink()">Copiar</button>
-                    </div>
-                    <small>Para funcionar no 3G, o celular precisa estar conectado à mesma rede Tailscale, ou use um túnel (Cloudflare/Ngrok) configurado no servidor.</small>
-                </div>
-            </div>
+        <div class="sync-bar-big">
+          <div id="syncProgressBar"></div>
+        </div>
+        <div class="sync-status-line">
+          <b id="syncPercent">0%</b>
+          <span id="syncStatusText" style="margin-left:10px;">—</span>
         </div>
 
-        <!-- ABA ENVIAR -->
-        <div id="tab-enviar" class="tab-content">
-            <div class="card">
-                <h3>Enviar BRN</h3>
-                <p>As transferências são processadas pelo nó local.</p>
-                <input type="text" id="sendTo" placeholder="Endereço de destino (brn1...)">
-                <input type="number" id="sendAmount" placeholder="Valor (ex: 1.5)" step="0.00000001" min="0.00000001">
-                <button class="btn btn-primary" id="btnSend" onclick="enviarBRN()">Enviar Transação</button>
-                <div id="sendStatus" class="alert" style="margin-top: 12px;"></div>
-            </div>
+        <div class="sync-badge-ok" id="syncBadgeOk">
+          <div class="icon">✅</div>
+          <div class="title">BLOCKCHAIN SINCRONIZADA</div>
+          <div class="info" id="syncCompleteInfo">—</div>
         </div>
-
-        <!-- ABA EXPLORADOR -->
-        <div id="tab-explorador" class="tab-content">
-            <div class="card">
-                <h3>Status da Rede</h3>
-                <div class="grid">
-                    <div class="info-box">
-                        <div class="info-label">Altura do Bloco</div>
-                        <div class="info-value" id="netHeight">-</div>
-                    </div>
-                    <div class="info-box">
-                        <div class="info-label">Dificuldade</div>
-                        <div class="info-value" id="netDiff">-</div>
-                    </div>
-                    <div class="info-box">
-                        <div class="info-label">Rede Descentralizada</div>
-                        <div class="info-value" id="netDesc">-</div>
-                    </div>
-                </div>
-                <button class="btn" id="btnRefreshExplorer" onclick="carregarExplorador()">Atualizar Dados</button>
-            </div>
-        </div>
-
+      </div>
     </div>
 
-    <script>
-        function switchTab(evt, tabId) {
-            document.querySelectorAll('.tab-content').forEach(el => el.classList.remove('active'));
-            document.querySelectorAll('.tab').forEach(el => el.classList.remove('active'));
-            document.getElementById(tabId).classList.add('active');
-            if (evt && evt.currentTarget) evt.currentTarget.classList.add('active');
-            if (tabId === 'tab-explorador') carregarExplorador();
-        }
-
-        function showAlert(id, msg, type) {
-            const el = document.getElementById(id);
-            el.textContent = msg;
-            el.className = `alert ${type}`;
-            if (type === 'success') setTimeout(() => { el.className = 'alert'; }, 5000);
-        }
-
-        async function initApp() {
-            if (!window.pywebview) { setTimeout(initApp, 100); return; }
-            try {
-                const ver = await window.pywebview.api.get_version();
-                const peerId = await window.pywebview.api.get_peer_id();
-                document.getElementById('nodeStatusDot').classList.add('online');
-                document.getElementById('nodeStatusText').textContent = 'Online';
-                document.getElementById('peerIdText').textContent = peerId ? peerId.substring(0,8) : 'N/A';
-
-                const hasWallet = await window.pywebview.api.has_wallet();
-                const active = await window.pywebview.api.get_active_wallet();
-
-                if (active.ok) {
-                    mostrarCarteiraAtiva(active.address);
-                } else if (hasWallet.exists) {
-                    document.getElementById('unlockSection').style.display = 'block';
-                    document.getElementById('createOrImportSection').style.display = 'none';
-                } else {
-                    document.getElementById('unlockSection').style.display = 'none';
-                    document.getElementById('createOrImportSection').style.display = 'block';
-                }
-            } catch (e) {
-                console.error("Erro init:", e);
-                document.getElementById('nodeStatusText').textContent = 'Erro API';
-            }
-        }
-
-        function mostrarCarteiraAtiva(address) {
-            document.getElementById('unlockSection').style.display = 'none';
-            document.getElementById('createOrImportSection').style.display = 'none';
-            document.getElementById('walletInfo').style.display = 'grid';
-            document.getElementById('walletLoadedActions').style.display = 'block';
-            document.getElementById('walletAddress').textContent = address;
-            atualizarSaldo(address);
-        }
-
-        async function desbloquearCarteira() {
-            const senha = document.getElementById('inputSenhaUnlock').value;
-            if (!senha) return showAlert('walletStatusAlert', 'Digite a senha.', 'error');
-            const btn = document.getElementById('btnUnlock');
-            btn.disabled = true; btn.textContent = 'Abrindo...';
-            try {
-                const res = await window.pywebview.api.unlock_wallet(senha);
-                if (res.ok) {
-                    showAlert('walletStatusAlert', 'Carteira desbloqueada!', 'success');
-                    mostrarCarteiraAtiva(res.address);
-                } else {
-                    const msg = res.msg || (res.warnings && res.warnings[0]) || 'Senha incorreta.';
-                    showAlert('walletStatusAlert', msg, 'error');
-                }
-            } catch (e) { showAlert('walletStatusAlert', 'Erro: ' + e, 'error'); }
-            finally { btn.disabled = false; btn.textContent = 'Desbloquear'; }
-        }
-
-        async function gerarCarteira() {
-            const senha = document.getElementById('inputSenhaNova').value;
-            if (!senha || senha.length < 8) return showAlert('walletStatusAlert', 'A senha deve ter pelo menos 8 caracteres.', 'error');
-            const btn = document.getElementById('btnGenerate');
-            btn.disabled = true; btn.textContent = 'Gerando...';
-            try {
-                const res = await window.pywebview.api.generate_wallet(senha);
-                if (res.ok) {
-                    showAlert('walletStatusAlert', 'Carteira criada e salva!', 'success');
-                    mostrarCarteiraAtiva(res.address);
-                } else {
-                    const msg = res.msg || (res.warnings && res.warnings[0]) || 'Erro ao criar carteira.';
-                    showAlert('walletStatusAlert', msg, 'error');
-                }
-            } catch (e) { showAlert('walletStatusAlert', 'Erro: ' + e, 'error'); }
-            finally { btn.disabled = false; btn.textContent = 'Gerar Nova Carteira'; }
-        }
-
-        async function importarCarteira() {
-            const senha = document.getElementById('inputSenhaImport').value;
-            const privKey = document.getElementById('inputPrivKey').value.trim();
-            if (senha.length < 8) return showAlert('walletStatusAlert', 'A senha deve ter pelo menos 8 caracteres.', 'error');
-            if (privKey.length !== 64) return showAlert('walletStatusAlert', 'A chave privada deve ter 64 caracteres hex.', 'error');
-            const btn = document.getElementById('btnImport');
-            btn.disabled = true; btn.textContent = 'Importando...';
-            try {
-                const res = await window.pywebview.api.import_wallet(senha, privKey);
-                if (res.ok) {
-                    showAlert('walletStatusAlert', 'Carteira importada com sucesso!', 'success');
-                    mostrarCarteiraAtiva(res.address);
-                } else {
-                    showAlert('walletStatusAlert', res.msg || 'Erro ao importar.', 'error');
-                }
-            } catch (e) { showAlert('walletStatusAlert', 'Erro: ' + e, 'error'); }
-            finally { btn.disabled = false; btn.textContent = 'Importar Carteira'; }
-        }
-
-        async function bloquearCarteira() {
-            await window.pywebview.api.lock_wallet();
-            document.getElementById('walletInfo').style.display = 'none';
-            document.getElementById('walletLoadedActions').style.display = 'none';
-            document.getElementById('unlockSection').style.display = 'block';
-            document.getElementById('inputSenhaUnlock').value = '';
-        }
-
-        async function atualizarSaldo(address) {
-            try {
-                const res = await window.pywebview.api.get_balance(address);
-                if (res.success) document.getElementById('walletBalance').textContent = res.balance_brn.toFixed(8) + ' BRN';
-            } catch (e) { console.error("Erro ao buscar saldo:", e); }
-        }
-
-        async function gerarLinkAcesso() {
-            const btn = document.getElementById('btnMobileLink');
-            btn.disabled = true; btn.textContent = 'Gerando...';
-            try {
-                if (!window.pywebview.api.generate_access_link) {
-                    alert("Método generate_access_link não existe. Atualize app_wallet_v3.py para v2.4.0.");
-                    return;
-                }
-                const res = await window.pywebview.api.generate_access_link();
-                if (res.ok) {
-                    document.getElementById('mobileLinkResult').style.display = 'block';
-                    document.getElementById('inputLinkAcesso').value = res.url;
-                    navigator.clipboard.writeText(res.url).then(() => alert("Link copiado!\n\n" + res.url)).catch(() => {});
-                } else alert("Erro: " + (res.msg || 'Desconhecido'));
-            } catch (e) { alert("Erro de comunicação: " + e); }
-            finally { btn.disabled = false; btn.textContent = 'Gerar Link Móvel'; }
-        }
-
-        function copiarLink() {
-            const input = document.getElementById('inputLinkAcesso');
-            input.select(); input.setSelectionRange(0, 99999);
-            navigator.clipboard.writeText(input.value).then(() => alert("Link copiado!")).catch(() => alert("Copie manualmente."));
-        }
-
-        async function enviarBRN() {
-            const to = document.getElementById('sendTo').value.trim();
-            const amountBRN = parseFloat(document.getElementById('sendAmount').value);
-            if (!to) return showAlert('sendStatus', 'Digite o endereço de destino.', 'error');
-            if (isNaN(amountBRN) || amountBRN <= 0) return showAlert('sendStatus', 'Digite um valor válido.', 'error');
-            const amountSats = Math.floor(amountBRN * 1e8);
-            const btn = document.getElementById('btnSend');
-            btn.disabled = true; btn.textContent = 'Enviando...';
-            try {
-                if (!window.pywebview.api.send_transaction) {
-                    showAlert('sendStatus', 'Método send_transaction não existe. Atualize app_wallet_v3.py para v2.4.0.', 'error');
-                    return;
-                }
-                const res = await window.pywebview.api.send_transaction(to, amountSats);
-                if (res.ok) {
-                    showAlert('sendStatus', `Transação enviada! TXID: ${res.txid.substring(0,16)}...`, 'success');
-                    document.getElementById('sendTo').value = '';
-                    document.getElementById('sendAmount').value = '';
-                    const active = await window.pywebview.api.get_active_wallet();
-                    if (active.ok) atualizarSaldo(active.address);
-                } else {
-                    const msg = res.msg || (res.warnings && res.warnings[0]) || 'Erro ao enviar.';
-                    showAlert('sendStatus', msg, 'error');
-                }
-            } catch (e) { showAlert('sendStatus', 'Erro: ' + e, 'error'); }
-            finally { btn.disabled = false; btn.textContent = 'Enviar Transação'; }
-        }
-
-        async function carregarExplorador() {
-            const btn = document.getElementById('btnRefreshExplorer');
-            btn.disabled = true; btn.textContent = 'Atualizando...';
-            try {
-                const res = await window.pywebview.api.get_network_status();
-                if (res && res.height !== undefined) {
-                    document.getElementById('netHeight').textContent = res.height;
-                    document.getElementById('netDiff').textContent = res.difficulty;
-                    document.getElementById('netDesc').textContent = res.decentralized ? 'SIM' : 'NÃO';
-                } else {
-                    document.getElementById('netHeight').textContent = 'Offline';
-                }
-            } catch (e) { console.error("Erro no explorador:", e); }
-            finally { btn.disabled = false; btn.textContent = 'Atualizar Dados'; }
-        }
-
-        window.addEventListener('pywebviewready', initApp);
-        if (window.pywebview) initApp();
-    </script>
-</body>
-</html>
+    <div class="card">
+      <h2>Estado do nó</h2>
+      <div class="grid3">
+        <div class="stat"><div class="lbl">Altura</div><div class="val" id="eHeight">—</div></div>
+        <div class="stat"><div class="lbl">Mempool</div><div class="val
