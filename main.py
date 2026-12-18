@@ -3,13 +3,11 @@
 """
 main.py — BRN Blockchain Node — ARQUIVO PRINCIPAL INTEGRADO
 ================================================================
-Integra:
-  • auto_wire.py          → Auto-configuração de SK, TrustNetwork e SignCollector
-  • auto_trust_daemon.py  → Daemon que mantém a Trust Network sincronizada
-  • verify_cosign.py      → Verificador de assinaturas e quórum multi-sig / PBFT
-  • upnp_brn.py           → Abertura automática de portas UPnP
-  • API Flask completa    → /api/latest, /api/consensus/validators, /api/trust/download
-  • P2P, mineração, sincronização, banco de dados
+v1.1 (2026-12-18) — FIX DO ENDPOINT COLLISION:
+  [FIX] require_rate_limit() agora usa @functools.wraps(f).
+        Sem isso, wrapper.__name__ = "wrapper" em todas as rotas,
+        causando "View function mapping is overwriting an existing
+        endpoint function: wrapper" no segundo @app.route.
 ================================================================
 """
 from __future__ import annotations
@@ -23,6 +21,7 @@ import logging
 import hashlib
 import urllib.request
 from pathlib import Path
+from functools import wraps                    # [FIX] import adicionado
 from flask import Flask, jsonify, request
 
 # ============================================================
@@ -84,7 +83,14 @@ def _get_trust_network():
     return _trust_instance
 
 def require_rate_limit(name):
+    """Decorator stub de rate limiting.
+
+    [FIX] Usa @wraps(f) para preservar __name__ da função decorada.
+    Sem isso, todas as rotas registram endpoint "wrapper" e Flask
+    levanta AssertionError na segunda rota.
+    """
     def decorator(f):
+        @wraps(f)
         def wrapper(*args, **kwargs):
             return f(*args, **kwargs)
         return wrapper
@@ -116,7 +122,7 @@ def consensus_validators():
         trust = _get_trust_network()
         if trust is None:
             return jsonify({"ok": False, "msg": "TrustNetwork indisponível"}), 503
-        
+
         top5 = trust.get_top_validators(count=5)
         nodes = list(trust.nodes.values())
         validators = [
@@ -132,7 +138,7 @@ def consensus_validators():
             for n in sorted(nodes, key=lambda n: -n.trust_score)
             if n.public_key and not n.banned
         ][:5]
-        
+
         return jsonify({
             "ok": True,
             "required_sigs": len(top5),
