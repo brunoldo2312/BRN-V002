@@ -292,15 +292,51 @@ class Database:
                 brn_amount_sats INTEGER NOT NULL DEFAULT 0,
                 created_at INTEGER NOT NULL DEFAULT 0,
                 expires_at INTEGER NOT NULL DEFAULT 0,
-                l2_hash TEXT NOT NULL DEFAULT ''
+                l2_hash TEXT NOT NULL DEFAULT '',
+                direction TEXT NOT NULL DEFAULT '',
+                btc_dest TEXT NOT NULL DEFAULT '',
+                brn_txid TEXT NOT NULL DEFAULT '',
+                btc_expected_sats INTEGER NOT NULL DEFAULT 0,
+                btc_sent_sats INTEGER NOT NULL DEFAULT 0,
+                btc_fee_sats INTEGER NOT NULL DEFAULT 0,
+                btc_sent_at INTEGER NOT NULL DEFAULT 0,
+                brn_locked_at INTEGER NOT NULL DEFAULT 0,
+                status_reason TEXT NOT NULL DEFAULT '',
+                updated_at INTEGER NOT NULL DEFAULT 0
             )
         """)
+        columns = {
+            row[1] for row in conn.execute(
+                "PRAGMA table_info(l2_escrows)"
+            ).fetchall()
+        }
+        migrations = {
+            "direction": "TEXT NOT NULL DEFAULT ''",
+            "btc_dest": "TEXT NOT NULL DEFAULT ''",
+            "brn_txid": "TEXT NOT NULL DEFAULT ''",
+            "btc_expected_sats": "INTEGER NOT NULL DEFAULT 0",
+            "btc_sent_sats": "INTEGER NOT NULL DEFAULT 0",
+            "btc_fee_sats": "INTEGER NOT NULL DEFAULT 0",
+            "btc_sent_at": "INTEGER NOT NULL DEFAULT 0",
+            "brn_locked_at": "INTEGER NOT NULL DEFAULT 0",
+            "status_reason": "TEXT NOT NULL DEFAULT ''",
+            "updated_at": "INTEGER NOT NULL DEFAULT 0",
+        }
+        for name, definition in migrations.items():
+            if name not in columns:
+                conn.execute(
+                    f"ALTER TABLE l2_escrows ADD COLUMN {name} {definition}"
+                )
         conn.execute("""
             CREATE TABLE IF NOT EXISTS btc_txids_used (
                 btc_txid TEXT PRIMARY KEY,
                 escrow_id TEXT NOT NULL DEFAULT '',
                 used_at INTEGER NOT NULL DEFAULT 0
             )
+        """)
+        conn.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_l2_brn_txid_unique
+            ON l2_escrows(brn_txid) WHERE brn_txid != ''
         """)
         # [v9.8.1] peers com coluna 'score'
         conn.execute("""
@@ -1028,15 +1064,51 @@ class Database:
                     brn_amount_sats INTEGER NOT NULL DEFAULT 0,
                     created_at INTEGER NOT NULL DEFAULT 0,
                     expires_at INTEGER NOT NULL DEFAULT 0,
-                    l2_hash TEXT NOT NULL DEFAULT ''
+                    l2_hash TEXT NOT NULL DEFAULT '',
+                    direction TEXT NOT NULL DEFAULT '',
+                    btc_dest TEXT NOT NULL DEFAULT '',
+                    brn_txid TEXT NOT NULL DEFAULT '',
+                    btc_expected_sats INTEGER NOT NULL DEFAULT 0,
+                    btc_sent_sats INTEGER NOT NULL DEFAULT 0,
+                    btc_fee_sats INTEGER NOT NULL DEFAULT 0,
+                    btc_sent_at INTEGER NOT NULL DEFAULT 0,
+                    brn_locked_at INTEGER NOT NULL DEFAULT 0,
+                    status_reason TEXT NOT NULL DEFAULT '',
+                    updated_at INTEGER NOT NULL DEFAULT 0
                 )
             """)
+            columns = {
+                row[1] for row in conn.execute(
+                    "PRAGMA table_info(l2_escrows)"
+                ).fetchall()
+            }
+            migrations = {
+                "direction": "TEXT NOT NULL DEFAULT ''",
+                "btc_dest": "TEXT NOT NULL DEFAULT ''",
+                "brn_txid": "TEXT NOT NULL DEFAULT ''",
+                "btc_expected_sats": "INTEGER NOT NULL DEFAULT 0",
+                "btc_sent_sats": "INTEGER NOT NULL DEFAULT 0",
+                "btc_fee_sats": "INTEGER NOT NULL DEFAULT 0",
+                "btc_sent_at": "INTEGER NOT NULL DEFAULT 0",
+                "brn_locked_at": "INTEGER NOT NULL DEFAULT 0",
+                "status_reason": "TEXT NOT NULL DEFAULT ''",
+                "updated_at": "INTEGER NOT NULL DEFAULT 0",
+            }
+            for name, definition in migrations.items():
+                if name not in columns:
+                    conn.execute(
+                        f"ALTER TABLE l2_escrows ADD COLUMN {name} {definition}"
+                    )
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS btc_txids_used (
                     btc_txid TEXT PRIMARY KEY,
                     escrow_id TEXT NOT NULL DEFAULT '',
                     used_at INTEGER NOT NULL DEFAULT 0
                 )
+            """)
+            conn.execute("""
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_l2_brn_txid_unique
+                ON l2_escrows(brn_txid) WHERE brn_txid != ''
             """)
 
     def save_l2_escrow(self, d: dict) -> None:
@@ -1045,8 +1117,10 @@ class Database:
             conn.execute("""
                 INSERT INTO l2_escrows
                 (escrow_id, creator, buyer, status, btc_address, btc_txid,
-                 btc_amount_sats, brn_amount_sats, created_at, expires_at, l2_hash)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 btc_amount_sats, brn_amount_sats, created_at, expires_at, l2_hash,
+                 direction, btc_dest, brn_txid, btc_expected_sats, btc_sent_sats,
+                 btc_fee_sats, btc_sent_at, brn_locked_at, status_reason, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(escrow_id) DO UPDATE SET
                     creator=excluded.creator, buyer=excluded.buyer,
                     status=excluded.status, btc_address=excluded.btc_address,
@@ -1054,12 +1128,27 @@ class Database:
                     btc_amount_sats=excluded.btc_amount_sats,
                     brn_amount_sats=excluded.brn_amount_sats,
                     created_at=excluded.created_at, expires_at=excluded.expires_at,
-                    l2_hash=excluded.l2_hash
+                    l2_hash=excluded.l2_hash, direction=excluded.direction,
+                    btc_dest=excluded.btc_dest, brn_txid=excluded.brn_txid,
+                    btc_expected_sats=excluded.btc_expected_sats,
+                    btc_sent_sats=excluded.btc_sent_sats,
+                    btc_fee_sats=excluded.btc_fee_sats,
+                    btc_sent_at=excluded.btc_sent_at,
+                    brn_locked_at=excluded.brn_locked_at,
+                    status_reason=excluded.status_reason,
+                    updated_at=excluded.updated_at
             """, (d.get("escrow_id", ""), d.get("creator", ""), d.get("buyer", ""),
                   d.get("status", "OPEN"), d.get("btc_address", ""), d.get("btc_txid", ""),
                   int(d.get("btc_amount_sats") or 0), int(d.get("brn_amount_sats") or 0),
                   int(d.get("created_at") or 0), int(d.get("expires_at") or 0),
-                  d.get("l2_hash", "")))
+                  d.get("l2_hash", ""), d.get("direction", ""),
+                  d.get("btc_dest", ""), d.get("brn_txid", ""),
+                  int(d.get("btc_expected_sats") or 0),
+                  int(d.get("btc_sent_sats") or 0),
+                  int(d.get("btc_fee_sats") or 0),
+                  int(d.get("btc_sent_at") or 0),
+                  int(d.get("brn_locked_at") or 0),
+                  d.get("status_reason", ""), int(d.get("updated_at") or 0)))
 
     def get_l2_escrow_by_id(self, escrow_id: str):
         self._ensure_l2_tables()

@@ -46,10 +46,11 @@ BTC_SEND_RETRY_DELAY_S = 3.0
 
 STATUS_DESCRIPTIONS = {
     "OPEN":       "Aguardando bloqueio de BRN",
+    "BRN_PENDING": "Pagamento BRN aguardando confirmações",
     "BRN_LOCKED": "BRN bloqueado — enviando BTC",
     "BTC_SENT":   "BTC enviado — aguardando confirmação",
     "RELEASED":   "Concluído — BTC confirmado",
-    "FAILED":     "Falhou — BRN será reembolsado",
+    "FAILED":     "Falhou — requer resolução manual; sem reembolso automático",
     "EXPIRED":    "Expirado (TTL sem ação)",
     "CANCELLED":  "Cancelado pelo usuário",
 }
@@ -87,7 +88,8 @@ class OfframpManager:
                  min_btc_sats: int = 5000,
                  ttl_s: int = 1800,
                  treasury_brn: str = "",
-                 poll_interval_s: float = 10.0):
+                 poll_interval_s: float = 10.0,
+                 min_brn_confirmations: int = 2):
         if btc_sender is None:
             raise OfframpError("BTCSender obrigatório (WIF ausente?)")
         if db is None:
@@ -110,6 +112,7 @@ class OfframpManager:
         self.ttl_s = int(ttl_s)
         self.treasury_brn = (treasury_brn or "").strip()
         self.poll_interval_s = max(1.0, float(poll_interval_s))
+        self.min_brn_confirmations = max(1, int(min_brn_confirmations))
 
         self._lock = threading.RLock()
         self._rate_last: dict = {}
@@ -217,7 +220,9 @@ class OfframpManager:
                 if e.get("direction") != "BRN_TO_BTC":
                     continue
                 status = e.get("status")
-                if status == "BRN_LOCKED":
+                if status == "BRN_PENDING":
+                    self._confirm_brn_payment(e)
+                elif status == "BRN_LOCKED":
                     self._send_btc(e)
                 elif status == "BTC_SENT":
                     self._check_confirmation(e)
@@ -239,7 +244,9 @@ class OfframpManager:
             if not fresh or fresh.get("status") != "BRN_LOCKED":
                 return
 
-            brn_amount_sats = int(fresh.get("brn_amount") or 0)
+            brn_amount_sats = int(
+                fresh.get("brn_amount") or fresh.get("brn_amount_sats") or 0
+            )
             if brn_amount_sats <= 0:
                 self._mark(fresh["escrow_id"], "FAILED", "brn_amount<=0")
                 return
@@ -351,6 +358,14 @@ class OfframpManager:
     def quote(self, brn_amount_sats: int) -> dict:
         if not isinstance(brn_amount_sats, int) or brn_amount_sats <= 0:
             raise OfframpError("brn_amount_sats deve ser int > 0")
+        if brn_amount_sats < self.min_brn_sats:
+            raise OfframpError(
+                f"abaixo do minimo ({self.min_brn_sats/1e8:.8f} BRN)"
+            )
+        if brn_amount_sats > self.max_brn_sats:
+            raise OfframpError(
+                f"acima do maximo ({self.max_brn_sats/1e8:.8f} BRN)"
+            )
 
         amounts = self._brn_sats_to_btc_sats(brn_amount_sats)
 
@@ -369,6 +384,7 @@ class OfframpManager:
             "cofre_btc":     self.sender.get_address(),
             "cofre_brn":     self.treasury_brn,
             "network":       self.sender.network,
+            "min_confirmations": self.min_brn_confirmations,
         }
 
     # ============================================================
@@ -422,7 +438,7 @@ class OfframpManager:
             return {"ok": False,
                     "msg": f"net BTC {net_btc_sats} sats < dust {DUST_SATS}"}
 
-        escrow_id = "off_" + uuid.uuid4().hex[:16]
+        escrow_id = "off_" + uuid.uuid4().hex
         now = int(time.time())
         escrow = {
             "escrow_id":         escrow_id,
@@ -430,24 +446,33 @@ class OfframpManager:
             "creator":           buyer_brn,
             "buyer":             buyer_brn,
             "brn_amount":        brn_amount_sats,
+            "brn_amount_sats":   brn_amount_sats,
             "btc_dest":          btc_dest_clean,
             "btc_expected_sats": net_btc_sats,
             "btc_address":       self.sender.get_address(),
+            "btc_amount_sats":   net_btc_sats,
             "btc_txid":          "",
             "status":            "OPEN",
             "created_at":        now,
             "expires_at":        now + self.ttl_s,
             "l2_hash":           "",
+            "updated_at":        now,
         }
         self.db.save_l2_escrow(escrow)
 
         with self._lock:
             self._rate_last[buyer_brn] = now
 
-        return {"ok": True, "escrow": escrow}
+        return {
+            "ok": True,
+            "escrow": escrow,
+            "treasury_brn": self.treasury_brn,
+        }
 
     def mark_brn_locked(self, escrow_id: str, brn_txid: str) -> dict:
-        if not brn_txid or len(brn_txid) != 64:
+        """Attach a BRN payment txid; payout waits for verified confirmations."""
+        brn_txid = (brn_txid or "").strip().lower()
+        if len(brn_txid) != 64 or any(c not in "0123456789abcdef" for c in brn_txid):
             return {"ok": False, "msg": "brn_txid invalido"}
         with self._lock:
             e = self.db.get_l2_escrow_by_id(escrow_id)
@@ -457,11 +482,87 @@ class OfframpManager:
                 return {"ok": False, "msg": "escrow nao e BRN_TO_BTC"}
             if e.get("status") != "OPEN":
                 return {"ok": False, "msg": f"status {e.get('status')}"}
-            e["status"] = "BRN_LOCKED"
+            for existing in self.db.get_l2_escrows():
+                if existing.get("brn_txid") == brn_txid:
+                    return {"ok": False, "msg": "TXID BRN ja associado a outra ordem"}
+            e["status"] = "BRN_PENDING"
             e["brn_txid"] = brn_txid
-            e["brn_locked_at"] = int(time.time())
-            self.db.save_l2_escrow(e)
+            e["updated_at"] = int(time.time())
+            try:
+                self.db.save_l2_escrow(e)
+            except Exception:
+                log.exception("[OFFRAMP] falha ao associar pagamento BRN")
+                return {"ok": False, "msg": "nao foi possivel associar o TXID"}
             return {"ok": True}
+
+    def _confirm_brn_payment(self, escrow: dict) -> None:
+        txid = escrow.get("brn_txid", "")
+        if not txid or not self.treasury_brn:
+            return
+        try:
+            tx, block_height = self.db.get_tx_by_txid(txid)
+            if not tx or block_height is None or block_height < 0:
+                return
+
+            received = sum(
+                int(output.get("amount", 0) or 0)
+                for output in (tx.get("outputs") or [])
+                if output.get("address") == self.treasury_brn
+            )
+            expected = int(escrow.get("brn_amount") or escrow.get("brn_amount_sats") or 0)
+            if received != expected:
+                self._mark(
+                    escrow["escrow_id"], "FAILED",
+                    f"pagamento BRN invalido: esperado {expected}, recebido {received}",
+                )
+                return
+
+            buyer_inputs = 0
+            for tx_input in tx.get("inputs") or []:
+                prev_txid = tx_input.get("txid", "")
+                if not prev_txid or prev_txid == "0" * 64:
+                    continue
+                try:
+                    vout = int(tx_input.get("vout", -1))
+                except (TypeError, ValueError):
+                    continue
+                if vout < 0:
+                    continue
+                prev_tx, _ = self.db.get_tx_by_txid(prev_txid)
+                if not prev_tx:
+                    continue
+                try:
+                    prev_output = (prev_tx.get("outputs") or [])[vout]
+                except IndexError:
+                    continue
+                if prev_output.get("address") == escrow.get("buyer"):
+                    buyer_inputs += int(prev_output.get("amount", 0) or 0)
+            if buyer_inputs < expected:
+                self._mark(
+                    escrow["escrow_id"], "FAILED",
+                    "pagamento nao financiado pela carteira BRN informada",
+                )
+                return
+
+            confirmations = max(
+                0, int(self.db.height()) - int(block_height) + 1
+            )
+            if confirmations < self.min_brn_confirmations:
+                return
+
+            fresh = self.db.get_l2_escrow_by_id(escrow["escrow_id"])
+            if not fresh or fresh.get("status") != "BRN_PENDING":
+                return
+            fresh["status"] = "BRN_LOCKED"
+            fresh["brn_locked_at"] = int(time.time())
+            fresh["updated_at"] = int(time.time())
+            self.db.save_l2_escrow(fresh)
+            log.info(
+                "[OFFRAMP] pagamento BRN confirmado: escrow=%s tx=%s conf=%d",
+                fresh["escrow_id"], txid[:16], confirmations,
+            )
+        except Exception as exc:
+            log.warning("[OFFRAMP] verificacao BRN %s falhou: %s", txid[:16], exc)
 
     def cancel(self, escrow_id: str) -> dict:
         with self._lock:
@@ -506,6 +607,7 @@ class OfframpManager:
         out = {
             "total":          len(orders),
             "open":           0,
+            "brn_pending":    0,
             "brn_locked":     0,
             "btc_sent":       0,
             "released":       0,
@@ -528,6 +630,24 @@ class OfframpManager:
         except Exception:
             pass
         return out
+
+    def status(self) -> dict:
+        """Snapshot consumed by the bridge status API."""
+        orders = self.list_orders()
+        return {
+            "active": True,
+            "running": bool(self._thread and self._thread.is_alive()),
+            "taxa": self.rate,
+            "rate": f"1 BTC = {self.rate} BRN",
+            "cofre_btc": self.sender.get_address(),
+            "cofre_brn": self.treasury_brn,
+            "total": len(orders),
+            "processados": sum(1 for o in orders if o.get("status") == "RELEASED"),
+            "last_updated": max(
+                (int(o.get("updated_at", 0) or 0) for o in orders),
+                default=0,
+            ),
+        }
 
 
 # ============================================================

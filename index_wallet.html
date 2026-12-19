@@ -629,13 +629,48 @@
     </div>
 
     <div class="card">
-      <h2>Conversão BTC ↔ BRN</h2>
+      <h2>Conversão BRN → BTC pela tesouraria</h2>
       <div class="unavailable" style="background:#0d1d2f;border-color:#1f6feb;color:#79c0ff;">
-        ℹ️ Este nó <b>não expõe</b> os endpoints <code>/api/l2/quote</code> nem
-        <code>/api/l2/list</code>. A bridge BTC→BRN está disponível somente
-        via <b>GUI desktop</b> (<code>main.py</code>) ou via <code>bridge_manager.py</code>
-        embarcado no Origin. O status acima (onramp/offramp/taxa) é lido de
-        <code>/api/sync-info</code>.
+        ℹ️ Esta conversão paga BTC do <b>cofre comum do nó</b> após confirmar
+        o pagamento BRN à tesouraria. Não há reserva BTC individual por ordem,
+        garantia de liquidez, reembolso automático ou liquidação P2P.
+        Ordens são locais a este nó, não replicadas pela rede. Use apenas um nó
+        confiável e HTTPS: como no envio BRN, a chave privada é enviada ao nó
+        para autorizar a operação.
+      </div>
+      <div class="grid3">
+        <div>
+          <label>Valor em BRN</label>
+          <input id="bridgeBrnAmount" type="text" inputmode="decimal"
+                 placeholder="1.5" autocomplete="off">
+        </div>
+        <div>
+          <label>Endereço BTC de destino</label>
+          <input id="bridgeBtcDest" type="text" placeholder="Endereço da sua carteira BTC">
+        </div>
+        <div class="stat">
+          <div class="lbl">Estimativa BTC líquido</div>
+          <div class="val" id="bridgeBtcQuote">—</div>
+        </div>
+      </div>
+      <div class="row">
+        <button class="btn p" id="bBridgeCreate">Criar ordem e pagar BRN</button>
+        <button class="btn" id="bBridgeOrders">Atualizar ordens</button>
+      </div>
+      <div class="msg" id="mBridgeOrder"></div>
+    </div>
+
+    <div class="card">
+      <h2>Ordens recentes deste nó</h2>
+      <div style="overflow-x:auto;">
+        <table>
+          <thead>
+            <tr><th>Ordem</th><th>BRN</th><th>BTC líquido</th><th>Status</th><th>TXID BTC</th></tr>
+          </thead>
+          <tbody id="tbodyBridgeOrders">
+            <tr><td colspan="5" style="color:#8b949e;">Carregue as ordens.</td></tr>
+          </tbody>
+        </table>
       </div>
     </div>
   </div>
@@ -922,6 +957,37 @@ async function api(method, ...args) {
 
       case "sync_info":
         return await getJSON("/api/sync-info");
+
+      case "bridge_status":
+        return await getJSON("/api/bridge/offramp/status");
+
+      case "bridge_quote":
+        return await getJSON(
+          "/api/bridge/offramp/quote?brn_amount_sats=" + encodeURIComponent(args[0])
+        );
+
+      case "bridge_orders":
+        return await getJSON("/api/bridge/offramp/orders");
+
+      case "bridge_create_order":
+        return await postJSON("/api/bridge/offramp/orders", {
+          buyer_brn: args[0],
+          brn_amount_sats: args[1],
+          btc_dest: args[2],
+          private_key: args[3],
+        });
+
+      case "bridge_submit_payment":
+        return await postJSON(
+          "/api/bridge/offramp/orders/" + encodeURIComponent(args[0]) + "/payment",
+          {buyer_brn: args[1], brn_txid: args[2], private_key: args[3]}
+        );
+
+      case "bridge_cancel_order":
+        return await postJSON(
+          "/api/bridge/offramp/orders/" + encodeURIComponent(args[0]) + "/cancel",
+          {buyer_brn: args[1], private_key: args[2]}
+        );
 
       case "sync_status":
         return await getJSON("/api/sync/status");
@@ -1749,10 +1815,143 @@ async function txStatusQuery() {
 // ============================================================
 // BRIDGE
 // ============================================================
+function bridgeAmountSats() {
+  const raw = $("bridgeBrnAmount").value.trim().replace(",", ".");
+  if (!/^\d+(\.\d{1,8})?$/.test(raw)) return 0;
+  const [whole, fraction = ""] = raw.split(".");
+  return Number(whole) * 100000000 + Number((fraction + "00000000").slice(0, 8));
+}
+
+async function updateBridgeQuote() {
+  const sats = bridgeAmountSats();
+  if (!sats) {
+    $("bridgeBtcQuote").textContent = "—";
+    return;
+  }
+  const quote = await api("bridge_quote", sats);
+  $("bridgeBtcQuote").textContent = quote.ok
+    ? Number(quote.btc_net).toFixed(8) + " BTC"
+    : (quote.msg || "indisponível");
+}
+
+async function loadBridgeOrders() {
+  const result = await api("bridge_orders");
+  const tbody = $("tbodyBridgeOrders");
+  tbody.replaceChildren();
+  if (!result.ok) {
+    const row = tbody.insertRow();
+    const cell = row.insertCell();
+    cell.colSpan = 5;
+    cell.textContent = result.msg || "Ordens indisponíveis.";
+    return;
+  }
+  const orders = result.orders || [];
+  if (!orders.length) {
+    const row = tbody.insertRow();
+    const cell = row.insertCell();
+    cell.colSpan = 5;
+    cell.textContent = "Nenhuma ordem recente neste nó.";
+    return;
+  }
+  for (const order of orders) {
+    const row = tbody.insertRow();
+    const id = order.escrow_id || "";
+    row.insertCell().textContent = id.slice(0, 12) + "…";
+    row.insertCell().textContent =
+      (Number(order.brn_amount_sats || order.brn_amount || 0) / 1e8).toFixed(8);
+    row.insertCell().textContent =
+      (Number(order.btc_expected_sats || 0) / 1e8).toFixed(8);
+    row.insertCell().textContent = order.status_desc || order.status || "—";
+    const txCell = row.insertCell();
+    const txid = order.btc_txid || "";
+    txCell.textContent = txid ? txid.slice(0, 16) + "…" : "—";
+    if (txid) txCell.title = txid;
+  }
+}
+
 async function refreshBridge() {
   clearMsg("mBridge");
   await refreshSyncInfo();
-  msg("mBridge", "🔄 Status atualizado.", "ok", 3000);
+  const status = await api("bridge_status");
+  if (!status.ok) {
+    msg("mBridgeOrder", status.msg || "Conversão indisponível neste nó.", "warn");
+  } else {
+    msg("mBridgeOrder", status.running
+      ? "Tesouraria conectada · " + (status.rate || "cotação ativa")
+      : "Worker de pagamento não está executando.", status.running ? "ok" : "warn");
+  }
+  await Promise.all([updateBridgeQuote(), loadBridgeOrders()]);
+}
+
+async function createBridgeOrder() {
+  clearMsg("mBridgeOrder");
+  if (!wallet.address || !wallet.private_key) {
+    msg("mBridgeOrder", "Carregue uma carteira BRN antes de continuar.", "err");
+    return;
+  }
+  const amount = bridgeAmountSats();
+  const btcDest = $("bridgeBtcDest").value.trim();
+  if (!amount || !btcDest) {
+    msg("mBridgeOrder", "Informe valor BRN e endereço BTC.", "err");
+    return;
+  }
+  const quote = await api("bridge_quote", amount);
+  if (!quote.ok) {
+    msg("mBridgeOrder", quote.msg || "Não foi possível cotar esta ordem.", "err");
+    return;
+  }
+  if (!window.confirm(
+    "Você vai enviar " + (amount / 1e8).toFixed(8) +
+    " BRN da carteira " + wallet.address +
+    " para a tesouraria. Após " + quote.min_confirmations +
+    " confirmações, o cofre comum tentará enviar " +
+    Number(quote.btc_net).toFixed(8) + " BTC para " + btcDest +
+    ". A liquidez não é reservada e não há reembolso automático. Continuar?"
+  )) return;
+
+  const button = $("bBridgeCreate");
+  button.disabled = true;
+  try {
+    const created = await api(
+      "bridge_create_order", wallet.address, amount, btcDest, wallet.private_key
+    );
+    if (!created.ok || !created.escrow) {
+      msg("mBridgeOrder", created.msg || "Falha ao criar ordem.", "err");
+      return;
+    }
+
+    const order = created.escrow;
+    const brnValue = $("bridgeBrnAmount").value.trim().replace(",", ".");
+    const payment = await api(
+      "transfer", wallet.address, order.btc_address_brn || created.treasury_brn || "",
+      "BRN", brnValue, wallet.private_key, wallet.public_key
+    );
+    if (!payment.ok || !payment.txid) {
+      await api("bridge_cancel_order", order.escrow_id, wallet.address, wallet.private_key);
+      msg("mBridgeOrder", payment.msg || "Ordem cancelada: pagamento BRN não foi enviado.", "err");
+      return;
+    }
+
+    const attached = await api(
+      "bridge_submit_payment", order.escrow_id, wallet.address, payment.txid,
+      wallet.private_key
+    );
+    if (!attached.ok) {
+      msg("mBridgeOrder",
+        "BRN enviado, mas não foi possível vincular o pagamento. TXID: " +
+        payment.txid + " · Ordem: " + order.escrow_id, "err", 20000);
+      return;
+    }
+    msg("mBridgeOrder",
+      "Pagamento enviado. TXID BRN: " + payment.txid +
+      " · Aguardando confirmações antes do envio BTC.", "ok", 15000);
+    await loadBridgeOrders();
+    await updateBridgeQuote();
+  } catch (e) {
+    msg("mBridgeOrder", "Falha na conversão: " + e.message, "err");
+  } finally {
+    button.disabled = false;
+  }
 }
 
 // ============================================================
@@ -1947,6 +2146,12 @@ function bindEvents() {
 
   // Bridge
   bind("bBridgeRefresh", refreshBridge);
+  bind("bBridgeOrders", loadBridgeOrders);
+  bind("bBridgeCreate", createBridgeOrder);
+  const bridgeBrnAmount = $("bridgeBrnAmount");
+  if (bridgeBrnAmount) {
+    bridgeBrnAmount.addEventListener("input", updateBridgeQuote);
+  }
 
   // Archive
   bind("bSalvar",    salvarSessao);

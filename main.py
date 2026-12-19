@@ -734,6 +734,75 @@ def _start_web_server(chain, p2p, pool, sync_mgr, trust, web_port: int,
     if hasattr(srv, "set_peer_id"):
         srv.set_peer_id(os.environ.get("BRN_PEER_ID", ""))
 
+    if hasattr(srv, "set_offramp_manager"):
+        try:
+            srv.set_offramp_manager(None)
+            if os.environ.get("BRN_OFFRAMP_ENABLED", "").strip() == "1":
+                import btc_config
+                config = btc_config.validate()
+                errors = [
+                    error for error in config.get("errors", [])
+                    if "BTC_RECEIVE_ADDRESS" not in error
+                ]
+                from wallet import WalletManager
+                if (
+                    errors
+                    or not btc_config.BTC_WIF
+                    or not WalletManager.validate_address(
+                        btc_config.BRN_TREASURY_ADDRESS
+                    )
+                ):
+                    log.error(
+                        "[offramp] habilitado, mas configuração inválida: %s %s",
+                        errors or ["WIF BTC ou endereço BRN da tesouraria inválido"],
+                        config.get("warnings", []),
+                    )
+                else:
+                    from btc_sender import BTCSender
+                    from offramp_manager import OfframpManager
+
+                    btc_sender = BTCSender(
+                        btc_config.BTC_WIF, btc_config.BTC_NETWORK
+                    )
+                    offramp = OfframpManager(
+                        db=chain.db,
+                        blockchain=chain,
+                        btc_sender=btc_sender,
+                        rate_brn_per_btc=btc_config.BRN_PER_BTC,
+                        fee_pct=btc_config.FEE_PERCENT,
+                        min_brn_sats=btc_config.MIN_OFFRAMP_BRN_SATS,
+                        max_brn_sats=btc_config.MAX_OFFRAMP_BRN_SATS,
+                        min_btc_sats=btc_config.MIN_OFFRAMP_BTC_SATS,
+                        ttl_s=btc_config.OFFRAMP_TTL_S,
+                        treasury_brn=btc_config.BRN_TREASURY_ADDRESS,
+                        poll_interval_s=float(
+                            os.environ.get("BRN_OFFRAMP_POLL_SECONDS", "10")
+                        ),
+                        min_brn_confirmations=int(os.environ.get(
+                            "BRN_BRIDGE_MIN_CONFIRMATIONS", "2"
+                        )),
+                    )
+                    srv.set_offramp_manager(offramp)
+                    offramp.start()
+                    log.info("[offramp] worker da tesouraria iniciado")
+
+                    if stop_evt is not None:
+                        def _stop_offramp():
+                            stop_evt.wait()
+                            offramp.stop()
+                        threading.Thread(
+                            target=_stop_offramp,
+                            daemon=True,
+                            name="OfframpShutdown",
+                        ).start()
+            else:
+                log.info(
+                    "[offramp] desativado; defina BRN_OFFRAMP_ENABLED=1 "
+                    "para habilitar envios BTC automáticos"
+                )
+        except Exception as e:
+            log.exception("[offramp] inicialização falhou: %s", e)
+
     for fn_name, obj in (
         ("set_p2p_manager", p2p),
         ("set_pool_manager", pool),

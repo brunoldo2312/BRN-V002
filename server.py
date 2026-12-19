@@ -58,6 +58,7 @@ _chain = None
 _p2p_manager = None
 _pool_manager = None
 _sync_manager = None
+_offramp_manager = None
 _trust_network = None
 _sk_validation_state: Dict[str, Any] = {}
 _http_sync_state: Dict[str, Any] = {}
@@ -100,6 +101,11 @@ def set_sync_manager(sync) -> None:
     _sync_manager = sync
 
 
+def set_offramp_manager(manager) -> None:
+    global _offramp_manager
+    _offramp_manager = manager
+
+
 def set_trust_network(trust) -> None:
     global _trust_network
     _trust_network = trust
@@ -131,6 +137,10 @@ def _get_pool_manager():
 
 def _get_sync_manager():
     return _sync_manager
+
+
+def _get_offramp_manager():
+    return _offramp_manager
 
 
 def _get_trust_network():
@@ -669,10 +679,9 @@ def _bridge_status_snapshot() -> Dict[str, Any]:
     except Exception as e:
         log.debug("[bridge] btc_watcher: %s", e)
 
-    # Tenta enriquecer com offramp_manager (offramp)
+    # Tenta enriquecer com o manager injetado pelo processo do nó.
     try:
-        import offramp_manager
-        om = offramp_manager.get_manager() if hasattr(offramp_manager, "get_manager") else None
+        om = _get_offramp_manager()
         if om is not None:
             st = om.status() if hasattr(om, "status") else {}
             out["offramp_ativo"] = bool(
@@ -682,6 +691,8 @@ def _bridge_status_snapshot() -> Dict[str, Any]:
                     out["taxa"] = int(st["taxa"])
             except (ValueError, TypeError):
                 pass
+            if st.get("cofre_btc"):
+                out["btc_cofre"] = str(st["cofre_btc"])
     except Exception as e:
         log.debug("[bridge] offramp_manager: %s", e)
 
@@ -708,16 +719,159 @@ def _bridge_offramp_snapshot() -> Dict[str, Any]:
     """Contadores do offramp (processados/ultima_sync). Best-effort."""
     out = {"processados": 0, "ultima_sync": "—"}
     try:
-        import offramp_manager
-        om = offramp_manager.get_manager() if hasattr(offramp_manager, "get_manager") else None
+        om = _get_offramp_manager()
         if om is not None:
             st = om.status() if hasattr(om, "status") else {}
             out["processados"] = int(st.get("processados", 0) or 0)
-            if st.get("ultima_sync"):
-                out["ultima_sync"] = str(st["ultima_sync"])
+            out["ultima_sync"] = str(st.get("last_updated", "—"))
     except Exception:
         pass
     return out
+
+
+def _bridge_wallet_authorized(address: str, private_key: str) -> bool:
+    if not address or not private_key:
+        return False
+    try:
+        from wallet import Wallet
+        wallet = Wallet(private_key_hex=private_key)
+        return wallet.address == address
+    except Exception as e:
+        log.debug("[bridge] autorização de carteira falhou: %s", e)
+        return False
+
+
+@app.route("/api/bridge/offramp/status", methods=["GET"])
+def api_bridge_offramp_status():
+    manager = _get_offramp_manager()
+    if manager is None:
+        return jsonify({"ok": False, "msg": "offramp indisponivel"}), 503
+    try:
+        return jsonify({"ok": True, **manager.status()})
+    except Exception as e:
+        log.exception("api_bridge_offramp_status falhou")
+        return jsonify({"ok": False, "msg": str(e)}), 500
+
+
+@app.route("/api/bridge/offramp/quote", methods=["GET"])
+def api_bridge_offramp_quote():
+    manager = _get_offramp_manager()
+    if manager is None:
+        return jsonify({"ok": False, "msg": "offramp indisponivel"}), 503
+    from offramp_manager import OfframpError
+    try:
+        amount = int(request.args.get("brn_amount_sats", "0"))
+        if amount <= 0:
+            return jsonify({"ok": False, "msg": "valor BRN invalido"}), 400
+        return jsonify({"ok": True, **manager.quote(amount)})
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "msg": "valor BRN invalido"}), 400
+    except OfframpError as e:
+        return jsonify({"ok": False, "msg": str(e)}), 400
+    except Exception as e:
+        log.exception("api_bridge_offramp_quote falhou")
+        return jsonify({"ok": False, "msg": str(e)}), 500
+
+
+@app.route("/api/bridge/offramp/orders", methods=["GET", "POST"])
+def api_bridge_offramp_orders():
+    manager = _get_offramp_manager()
+    if manager is None:
+        return jsonify({"ok": False, "msg": "offramp indisponivel"}), 503
+
+    if request.method == "GET":
+        status = (request.args.get("status") or "").strip().upper() or None
+        buyer = (request.args.get("buyer") or "").strip() or None
+        if status and status not in {
+            "OPEN", "BRN_PENDING", "BRN_LOCKED", "BTC_SENT",
+            "RELEASED", "FAILED", "EXPIRED", "CANCELLED",
+        }:
+            return jsonify({"ok": False, "msg": "status invalido"}), 400
+        try:
+            orders = manager.list_orders(buyer=buyer, status=status)
+            return jsonify({"ok": True, "orders": orders})
+        except Exception as e:
+            log.exception("api_bridge_offramp_orders GET falhou")
+            return jsonify({"ok": False, "msg": str(e)}), 500
+
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"ok": False, "msg": "JSON invalido"}), 400
+    amount = data.get("brn_amount_sats")
+    buyer = (data.get("buyer_brn") or "").strip()
+    private_key = (data.get("private_key") or "").strip()
+    btc_dest = (data.get("btc_dest") or "").strip()
+    if type(amount) is not int or amount <= 0:
+        return jsonify({"ok": False, "msg": "brn_amount_sats deve ser inteiro positivo"}), 400
+    if not _bridge_wallet_authorized(buyer, private_key):
+        return jsonify({"ok": False, "msg": "carteira BRN nao autorizada"}), 403
+    try:
+        from wallet import WalletManager
+        if not WalletManager.validate_address(buyer):
+            return jsonify({"ok": False, "msg": "endereco BRN invalido"}), 400
+    except Exception as e:
+        log.exception("validacao de endereco BRN falhou")
+        return jsonify({"ok": False, "msg": "nao foi possivel validar endereco BRN"}), 500
+    if not btc_dest:
+        return jsonify({"ok": False, "msg": "btc_dest obrigatorio"}), 400
+    try:
+        result = manager.create_escrow(buyer, amount, btc_dest)
+        if not result.get("ok"):
+            return jsonify(result), 400
+        return jsonify(result), 201
+    except Exception as e:
+        log.exception("api_bridge_offramp_orders POST falhou")
+        return jsonify({"ok": False, "msg": str(e)}), 500
+
+
+@app.route(
+    "/api/bridge/offramp/orders/<escrow_id>/payment",
+    methods=["POST"],
+)
+def api_bridge_offramp_payment(escrow_id: str):
+    manager = _get_offramp_manager()
+    if manager is None:
+        return jsonify({"ok": False, "msg": "offramp indisponivel"}), 503
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"ok": False, "msg": "JSON invalido"}), 400
+    buyer = (data.get("buyer_brn") or "").strip()
+    private_key = (data.get("private_key") or "").strip()
+    order = manager.db.get_l2_escrow_by_id(escrow_id)
+    if not order or order.get("direction") != "BRN_TO_BTC":
+        return jsonify({"ok": False, "msg": "ordem nao encontrada"}), 404
+    if not buyer or order.get("buyer") != buyer:
+        return jsonify({"ok": False, "msg": "ordem nao pertence a esta carteira"}), 403
+    if not _bridge_wallet_authorized(buyer, private_key):
+        return jsonify({"ok": False, "msg": "carteira BRN nao autorizada"}), 403
+    result = manager.mark_brn_locked(
+        escrow_id, (data.get("brn_txid") or "").strip()
+    )
+    return jsonify(result), (200 if result.get("ok") else 400)
+
+
+@app.route(
+    "/api/bridge/offramp/orders/<escrow_id>/cancel",
+    methods=["POST"],
+)
+def api_bridge_offramp_cancel(escrow_id: str):
+    manager = _get_offramp_manager()
+    if manager is None:
+        return jsonify({"ok": False, "msg": "offramp indisponivel"}), 503
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"ok": False, "msg": "JSON invalido"}), 400
+    buyer = (data.get("buyer_brn") or "").strip()
+    private_key = (data.get("private_key") or "").strip()
+    order = manager.db.get_l2_escrow_by_id(escrow_id)
+    if not order or order.get("direction") != "BRN_TO_BTC":
+        return jsonify({"ok": False, "msg": "ordem nao encontrada"}), 404
+    if not buyer or order.get("buyer") != buyer:
+        return jsonify({"ok": False, "msg": "ordem nao pertence a esta carteira"}), 403
+    if not _bridge_wallet_authorized(buyer, private_key):
+        return jsonify({"ok": False, "msg": "carteira BRN nao autorizada"}), 403
+    result = manager.cancel(escrow_id)
+    return jsonify(result), (200 if result.get("ok") else 400)
 
 
 # ============================================================
