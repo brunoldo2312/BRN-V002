@@ -1,20 +1,23 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""main.py — Entrypoint do nó BRN (v13.9.28)
+"""main.py — Entrypoint do nó BRN (v13.9.29)
 ================================================================
-v13.9.28 (2026-12-19) — P2P DEFENSIVO:
-  [FIX CRÍTICO] _setup_p2p agora tenta MÚLTIPLAS assinaturas de
-        P2PManager (kwargs variadas e posicionais) até uma funcionar.
-        Antes falhava com:
-          "P2PManager.__init__() got an unexpected keyword argument
-           'node_id_priv'"
-        que deixava o nó SEM P2P → sem peers → altura -1 para sempre.
-  [KEEP] 100% do v13.9.27.
+v13.9.29 (2026-12-19) — P2P COMPATÍVEL COM v6.7.16:
+  [FIX] _setup_p2p detecta assinatura real do p2p_unified:
+        P2PManager(chain, trust_net, port) em vez de
+        P2PManager(chain, node_id_priv=, tcp_port=).
+  [FIX] Se o p2p tem start_server()/accept_loop()/discovery_loop(),
+        main.py chama cada um como thread (p2p_unified v6.7.16 não
+        tem start() unificado).
+  [FIX] Bootstrap peers são adicionados via p2p.add_discovered_peer().
+  [FIX] _wallet_watchdog_loop: guard defensivo para p2p sem .discovery.
+  [FIX] _peer_healer_loop: guard para p2p sem P2PClient.
+  [KEEP] 100% do v13.9.28.
 ================================================================
 """
 from __future__ import annotations
 
-__version__ = "13.9.28"
+__version__ = "13.9.29"
 
 import argparse
 import hashlib
@@ -35,7 +38,7 @@ os.chdir(BASE_DIR)
 try:
     from version import VERSION, BUILD_DATE
 except ImportError:
-    VERSION = "13.9.28"
+    VERSION = "13.9.29"
     BUILD_DATE = "2026-12-19"
 
 try:
@@ -90,10 +93,8 @@ def parse_args():
     p = argparse.ArgumentParser(prog="main.py")
     p.add_argument("--headless", action="store_true")
     p.add_argument("--no-gui", action="store_true")
-    p.add_argument("--web", action="store_true",
-                   help="Modo WEB: não tenta pywebview; abre o navegador")
-    p.add_argument("--open-browser", action="store_true",
-                   help="Abre o navegador automaticamente na URL da wallet")
+    p.add_argument("--web", action="store_true")
+    p.add_argument("--open-browser", action="store_true")
     p.add_argument("--client-mode", action="store_true")
     p.add_argument("--origem", action="store_true")
     p.add_argument("--no-pool-client", action="store_true")
@@ -106,8 +107,7 @@ def parse_args():
     p.add_argument("--p2p-port", type=int, default=None)
     p.add_argument("--version", action="store_true")
     p.add_argument("--skip-verify", action="store_true")
-    p.add_argument("--force-http-resync", action="store_true",
-                   help="renomeia o DB para .bak.TIMESTAMP e sai")
+    p.add_argument("--force-http-resync", action="store_true")
     p.add_argument("--fast-sync-until", type=int, default=None)
     p.add_argument("--no-fast-sync", action="store_true")
     return p.parse_args()
@@ -298,15 +298,25 @@ def _verify_validators_synced(chain, min_validators: int = 1,
 
 
 # ============================================================
-# PEER HEALER
+# PEER HEALER (guard: só roda se P2PClient existir)
 # ============================================================
 def _peer_healer_loop(chain, p2p, stop_evt: threading.Event, interval: int = 15):
     log = logging.getLogger("main")
     log.info("[Peer-Healer] iniciado (interval=%ds)", interval)
     if not p2p:
+        log.info("[Peer-Healer] P2P ausente — healer inativo")
         return
     if not hasattr(chain.db, "upsert_peer"):
+        log.info("[Peer-Healer] db sem upsert_peer — inativo")
         return
+    try:
+        from p2p_unified import P2PClient
+        _has_client = True
+    except ImportError:
+        log.info("[Peer-Healer] p2p_unified sem P2PClient — healer inativo "
+                 "(sync só via HTTP)")
+        return
+
     while not stop_evt.wait(interval):
         try:
             local_h = int(chain.db.height())
@@ -322,7 +332,6 @@ def _peer_healer_loop(chain, p2p, stop_evt: threading.Event, interval: int = 15)
                     continue
                 try:
                     port = int(port_s)
-                    from p2p_unified import P2PClient
                     resp, _ = P2PClient.send_message(
                         ip, port, {"type": "get_chain_height"}, timeout=3.0)
                     if resp:
@@ -462,16 +471,13 @@ def _setup_trust(chain, node_id_priv, is_origin: bool):
 
 
 def _setup_p2p(chain, node_id_priv, p2p_port: int):
-    """[v13.9.28] DEFENSIVE: tenta múltiplas assinaturas de P2PManager.
+    """[v13.9.29] Compatível com p2p_unified v6.7.16.
 
-    O P2PManager variou entre versões do p2p_unified.py:
-      - v6.x: P2PManager(chain, node_id_priv=..., tcp_port=...)
-      - outras: P2PManager(chain, node_id_priv=...)
-      - outras: P2PManager(chain, port=...)
-      - outras: P2PManager(chain, ...) posicional
+    Assinatura real do p2p_unified.py v6.7.16:
+        P2PManager(chain, trust_net, port=DEFAULT_PORT)
 
-    Tenta cada uma em ordem até uma funcionar. Loga qual assinatura
-    funcionou para facilitar debugging futuro.
+    Não tem start() — tem start_server() + accept_loop() + discovery_loop()
+    como threads separadas. main.py v13.9.29 inicia cada thread aqui.
     """
     log = logging.getLogger("main")
     try:
@@ -480,68 +486,33 @@ def _setup_p2p(chain, node_id_priv, p2p_port: int):
         log.error("[p2p] p2p_unified indisponível: %s", e)
         return None
 
+    trust = getattr(chain, "trust_net", None)
     p2p = None
-    tried = []
+    used_sig = ""
 
-    # 1) kwargs (ordem: mais específica → mais genérica)
-    kwarg_variants = [
-        {"node_id_priv": node_id_priv, "tcp_port": p2p_port},
-        {"node_id_priv": node_id_priv, "port": p2p_port},
-        {"node_priv": node_id_priv, "tcp_port": p2p_port},
-        {"node_priv": node_id_priv, "port": p2p_port},
-        {"identity": node_id_priv, "tcp_port": p2p_port},
-        {"identity": node_id_priv, "port": p2p_port},
-        {"node_id": node_id_priv, "tcp_port": p2p_port},
-        {"node_id": node_id_priv, "port": p2p_port},
-        {"node_id_priv": node_id_priv},
-        {"node_priv": node_id_priv},
-        {"identity": node_id_priv},
-        {"tcp_port": p2p_port},
-        {"port": p2p_port},
-        {},
+    # Variantes: (chain, trust_net, port) é o mais comum
+    variants = [
+        ("chain, trust, port", lambda: P2PManager(chain, trust, p2p_port)),
+        ("chain, trust_net=, port=", lambda: P2PManager(chain, trust_net=trust, port=p2p_port)),
+        ("chain, trust", lambda: P2PManager(chain, trust)),
+        ("chain, port=", lambda: P2PManager(chain, port=p2p_port)),
     ]
-    for kwargs in kwarg_variants:
-        tried.append("kwargs=" + ",".join(kwargs.keys() or ["<vazio>"]))
+    for label, fn in variants:
         try:
-            p2p = P2PManager(chain, **kwargs)
-            log.info("[p2p] init OK com kwargs=%s",
-                     list(kwargs.keys()) or "<vazio>")
+            p2p = fn()
+            used_sig = label
+            log.info("[p2p] P2PManager instanciado: %s", label)
             break
-        except TypeError:
+        except TypeError as e:
+            log.debug("[p2p] %s falhou: %s", label, e)
             continue
         except Exception as e:
-            log.debug("[p2p] kwargs=%s erro: %s", list(kwargs.keys()), e)
+            log.warning("[p2p] %s exception: %s", label, e)
             continue
 
-    # 2) posicionais
     if p2p is None:
-        positional_variants = [
-            (chain, node_id_priv, p2p_port),
-            (chain, node_id_priv, p2p_port, None),
-            (chain, p2p_port, node_id_priv),
-            (chain, p2p_port),
-            (chain, node_id_priv),
-            (chain,),
-        ]
-        for args_t in positional_variants:
-            tried.append(f"pos({len(args_t)} args)")
-            try:
-                p2p = P2PManager(*args_t)
-                log.info("[p2p] init OK com posicional(%d args)", len(args_t))
-                break
-            except TypeError:
-                continue
-            except Exception as e:
-                log.debug("[p2p] pos(%d) erro: %s", len(args_t), e)
-                continue
-
-    if p2p is None:
-        log.error("[p2p] TODAS as %d tentativas falharam. Tentei:", len(tried))
-        for t in tried:
-            log.error("  - %s", t)
-        log.error("[p2p] Rode: python -c \"import inspect, p2p_unified; "
-                  "print(inspect.signature(p2p_unified.P2PManager.__init__))\"")
-        log.error("[p2p] e me mande a saída.")
+        log.error("[p2p] não consegui instanciar P2PManager (todas as "
+                  "assinaturas falharam)")
         return None
 
     try:
@@ -549,12 +520,58 @@ def _setup_p2p(chain, node_id_priv, p2p_port: int):
     except Exception as e:
         log.warning("[p2p] chain.set_p2p falhou: %s", e)
 
-    try:
-        if hasattr(p2p, "start"):
+    # Carrega bootstrap peers via add_discovered_peer (p2p v6.7.16)
+    bootstrap = (os.environ.get("BRN_BOOTSTRAP_PEERS", "").strip()
+                 or _read_bootstrap_json().strip())
+    if bootstrap and hasattr(p2p, "add_discovered_peer"):
+        n = 0
+        for addr in bootstrap.split(","):
+            addr = addr.strip()
+            if addr and ":" in addr:
+                try:
+                    p2p.add_discovered_peer(addr)
+                    n += 1
+                except Exception as e:
+                    log.debug("[p2p] add_discovered_peer(%s): %s", addr, e)
+        log.info("[p2p] %d peer(s) do bootstrap adicionados", n)
+
+    # Inicia o "start": no v6.7.16 é start_server() + threads separadas.
+    # Se for uma versão que tem start() unificado, usa ele.
+    if hasattr(p2p, "start_server"):
+        try:
+            p2p.start_server()
+            log.info("[p2p] start_server() OK (porta %d)", p2p_port)
+        except Exception as e:
+            log.error("[p2p] start_server falhou: %s", e)
+            return None
+        # accept_loop em thread
+        if hasattr(p2p, "accept_loop"):
+            try:
+                threading.Thread(target=p2p.accept_loop, daemon=True,
+                                  name="P2P-Accept").start()
+                log.info("[p2p] accept_loop thread iniciada")
+            except Exception as e:
+                log.error("[p2p] accept_loop thread falhou: %s", e)
+    elif hasattr(p2p, "start"):
+        try:
             p2p.start()
-    except Exception as e:
-        log.error("[p2p] p2p.start() falhou: %s", e)
+            log.info("[p2p] start() OK")
+        except Exception as e:
+            log.error("[p2p] start falhou: %s", e)
+            return None
+    else:
+        log.error("[p2p] P2PManager sem start() nem start_server() — "
+                  "não consegui iniciar")
         return None
+
+    # discovery_loop em thread
+    if hasattr(p2p, "discovery_loop"):
+        try:
+            threading.Thread(target=p2p.discovery_loop, daemon=True,
+                              name="P2P-Discovery").start()
+            log.info("[p2p] discovery_loop thread iniciada")
+        except Exception as e:
+            log.warning("[p2p] discovery_loop falhou: %s", e)
 
     return p2p
 
@@ -638,15 +655,25 @@ def _wallet_watchdog_loop(chain, p2p, trust, stop_evt: threading.Event,
     log.info("[watchdog] iniciado (interval=%ds)", interval)
     detector = IsolationDetector() if _HAS_ISOLATION else None
     while not stop_evt.wait(interval):
+        # Isolation detector só se p2p tiver .discovery.listar_peers
         if detector is not None and p2p is not None:
             try:
-                peers = p2p.discovery.listar_peers()
-                for addr in peers:
-                    detector.on_peer_seen(addr)
-                alert = detector.check(chain.db.height(), peers)
-                if alert is not None:
-                    log.warning("[ISOLATION] %s: %s",
-                                alert.severity.upper(), alert.reason)
+                disc = getattr(p2p, "discovery", None)
+                peers = []
+                if disc is not None and hasattr(disc, "listar_peers"):
+                    peers = disc.listar_peers() or []
+                elif hasattr(p2p, "get_all_peer_addrs"):
+                    peers = p2p.get_all_peer_addrs() or []
+                if peers:
+                    for addr in peers:
+                        try:
+                            detector.on_peer_seen(addr)
+                        except Exception:
+                            pass
+                    alert = detector.check(chain.db.height(), peers)
+                    if alert is not None:
+                        log.warning("[ISOLATION] %s: %s",
+                                    alert.severity.upper(), alert.reason)
             except Exception as _e:
                 log.debug("[ISOLATION] check falhou: %s", _e)
         try:
@@ -911,7 +938,7 @@ def _ping_origin(timeout: float = 3.0) -> bool:
         try:
             import urllib.request
             req = urllib.request.Request(f"{pool_url}/api/status",
-                                         headers={"User-Agent": "brn-main/13.9.28"})
+                                         headers={"User-Agent": "brn-main/13.9.29"})
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 return r.status == 200
         except Exception:
@@ -1347,7 +1374,7 @@ def _auto_configure(chain, p2p, trust, web_port: int, is_origin: bool,
         "error": "" if sk_hex else "não foi possível resolver SK",
     })
     log.info("=" * 64)
-    log.info(" [SK RESOLUTION v13.9.28]")
+    log.info(" [SK RESOLUTION v13.9.29]")
     log.info("  source     : %s", source or "(nenhum)")
     log.info("  ADDRESS    : %s", (address[:40] + "…") if address else "(vazio)")
     log.info("  PUBKEY     : %s", (pubkey[:40] + "…") if pubkey else "(vazio)")
