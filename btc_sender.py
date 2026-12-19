@@ -74,7 +74,8 @@ class BTCSender:
 
     def get_fee_rate(self, priority: str = "halfHourFee") -> int:
         try:
-            r = requests.get(f"{MEMPOOL_MAINNET}/v1/fees/recommended", timeout=5)
+            base = MEMPOOL_TESTNET if self.network == "testnet" else MEMPOOL_MAINNET
+            r = requests.get(f"{base}/v1/fees/recommended", timeout=5)
             if r.status_code == 200:
                 data = r.json()
                 return int(data.get(priority) or data.get("halfHourFee") or 10)

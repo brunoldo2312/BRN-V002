@@ -21,6 +21,7 @@
 - [6. HD Wallet (BIP39/BIP44)](#-seção-6--hd-wallet-bip39bip44)
 - [7. Contratos](#-seção-7--contratos)
 - [8. L2 (BTC → BRN)](#-seção-8--l2-btc--brn)
+- [8.7 BRN → BTC via tesouraria](#87-brn--btc-via-tesouraria)
 - [9. Explorer e Painel](#️-seção-9--explorer-e-painel-porta-8080)
 - [10. Coleção de Testes](#-seção-10--coleção-de-testes-rápidos)
 - [11. Erros Comuns](#-seção-11--erros-comuns)
@@ -781,6 +782,37 @@ GET /api/l2/list?buyer=brn1q...&status=OPEN
 ```
 POST /api/l2/cancel/<escrow_id>
 ```
+
+### 8.7 BRN → BTC via tesouraria
+
+O off-ramp usa o cofre BTC comum do nó; não reserva BTC por ordem, não é um
+order book P2P distribuído e não oferece reembolso automático. Ordens ficam no
+banco local do nó. Falhas após o pagamento BRN podem exigir resolução manual.
+O recurso é desativado por padrão. Para habilitá-lo, configure
+`BRN_OFFRAMP_ENABLED=1`, `BRN_TREASURY_ADDRESS`, a rede BTC e a chave do cofre
+(`BRN_BTC_WIF` ou `btc_wif.enc`). Prefira armazenar a chave cifrada; não a
+publique em arquivos versionados. `BRN_BRIDGE_MIN_CONFIRMATIONS` define as
+confirmações mínimas do pagamento BRN (padrão: 2).
+
+```
+GET /api/bridge/offramp/quote?brn_amount_sats=150000000
+GET /api/bridge/offramp/orders
+GET /api/bridge/offramp/status
+POST /api/bridge/offramp/orders
+POST /api/bridge/offramp/orders/<escrow_id>/payment
+POST /api/bridge/offramp/orders/<escrow_id>/cancel
+```
+
+Criação usa `{"buyer_brn":"brn1...","brn_amount_sats":150000000,"btc_dest":"...","private_key":"..."}`.
+Depois de enviar exatamente esse valor BRN para a tesouraria, associe o TXID
+com `{"buyer_brn":"brn1...","brn_txid":"<64 hex>","private_key":"..."}`. O worker verifica na
+blockchain o valor recebido, a carteira que financiou as entradas e as
+confirmações antes de solicitar o envio BTC ao cofre. Cancelamento só é
+permitido antes de associar pagamento. As rotas que alteram ordens também
+exigem `private_key` para provar controle da carteira; ela não é persistida.
+Como a carteira web já envia a chave ao endpoint de transferência, use apenas
+um nó confiável por localhost ou HTTPS — nunca envie a chave por HTTP não
+confiável.
 
 ---
 

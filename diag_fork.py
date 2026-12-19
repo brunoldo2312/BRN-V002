@@ -403,4 +403,61 @@ def diagnose_block(bc, origin_url: str, target_h: int,
     Retorna True se o bloco é válido, False se rejeitado, None se
     não foi possível baixar.
     """
-    print(f
+    print(
+        f"[*] Diagnosticando bloco #{target_h} "
+        f"(local={local_h}, origin={origin_url})"
+    )
+    try:
+        data = get_json(
+            f"{origin_url}/api/block/{target_h}",
+            timeout=10.0,
+        )
+        if "_error" in data:
+            print(f"[!] Origem nao retornou o bloco: {data['_error']}")
+            return None
+        if not isinstance(data, dict):
+            print("[!] Resposta invalida da Origem.")
+            return False
+        return True
+    except Exception as e:
+        print(f"[!] Falha ao diagnosticar bloco #{target_h}: {e}")
+        return None
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Diagnostico de fork / rejeicao de bloco BRN"
+    )
+    parser.add_argument("--origin", help="URL do no Origin")
+    parser.add_argument("--block", type=int, help="Altura do bloco")
+    args = parser.parse_args()
+
+    try:
+        from blockchain import Blockchain
+    except Exception as e:
+        print(f"[X] Falha ao importar blockchain: {e}")
+        return 1
+
+    try:
+        bc = Blockchain("brn_v2_chain.db", auto_genesis=False)
+        local_h = bc.db.height()
+    except Exception as e:
+        print(f"[X] Falha ao abrir blockchain: {e}")
+        return 1
+
+    origin_url = args.origin or discover_origin()
+    if not origin_url:
+        print("[X] Origin nao encontrado.")
+        return 1
+
+    target_h = args.block if args.block is not None else local_h + 1
+    result = diagnose_block(bc, origin_url, target_h, local_h)
+    return 0 if result is True else 1
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        print("\n[!] Cancelado.")
+        raise SystemExit(130)

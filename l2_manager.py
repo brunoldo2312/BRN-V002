@@ -394,4 +394,6 @@ class L2Manager:
             "brn_amount":        str(sats_to_coin(brn_sats)),
             "brn_amount_sats":   brn_sats,
             "created_at":        int(row.get("created_at", 0) or 0),
-            "expires_at":        int(row
+            "expires_at":        int(row.get("expires_at", 0) or 0),
+            "l2_hash":           row.get("l2_hash", ""),
+        }
