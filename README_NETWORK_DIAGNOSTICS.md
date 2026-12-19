@@ -11,10 +11,10 @@ Este documento acompanha as correções de `check_network.py`.
 
 ## Teste
 ```bash
-python -m pip install requests
-python -m py_compile check_network.py
-python check_network.py
-python check_network.py --json
+python3 -m pip install -r requirements.txt
+python3 -m py_compile check_network.py
+python3 check_network.py
+python3 check_network.py --json
 ```
 
 ## Limitações

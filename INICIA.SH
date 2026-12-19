@@ -34,29 +34,28 @@ echo -e "${CYAN}[2/5] Verificando e instalando dependencias...${NC}"
 # Garante que o pip esta atualizado
 python3 -m pip install --upgrade pip --quiet 2>/dev/null
 
-# Lista de pacotes (uvloop e otimo para Linux)
-PKGS="fastapi uvicorn uvloop flask flask-cors waitress requests orjson cryptography argon2-cffi mnemonic pymongo"
-
-for PKG in $PKGS; do
-    # Verifica se o pacote ja esta instalado
-    if ! python3 -c "import $PKG" &> /dev/null; then
-        echo -e "${YELLOW}       Instalando $PKG...${NC}"
-        python3 -m pip install --quiet "$PKG"
-        if [ $? -ne 0 ]; then
-            echo -e "${YELLOW}       [AVISO] Falha ao instalar $PKG. Tentando com --user...${NC}"
-            python3 -m pip install --quiet --user "$PKG"
-        fi
+# Usa o mesmo conjunto base de dependencias versionado pelo Docker e pelo README.
+# Isso cobre os imports opcionais usados pelo node (pysocks, pymongo,
+# bitcoinlib e zeroconf), sem manter uma lista duplicada no script.
+if ! python3 -m pip install --quiet -r requirements.txt; then
+    echo -e "${YELLOW}[AVISO] Instalacao no ambiente padrao falhou; tentando --user...${NC}"
+    if ! python3 -m pip install --quiet --user -r requirements.txt; then
+        echo -e "${RED}[ERRO] Falha ao instalar dependencias de requirements.txt.${NC}"
+        echo "       Corrija o ambiente Python e execute: python3 -m pip install -r requirements.txt"
+        exit 1
     fi
-done
+fi
 
-# Tenta instalar pywebview apenas se for usar GUI
+# Instala o frontend nativo apenas em ambiente grafico.
 if [ -n "$DISPLAY" ]; then
     if ! python3 -c "import webview" &> /dev/null; then
         echo -e "${YELLOW}       Instalando pywebview (Ambiente grafico detectado)...${NC}"
-        python3 -m pip install --quiet pywebview
+        if ! python3 -m pip install --quiet pywebview; then
+            echo -e "${YELLOW}[AVISO] Falha ao instalar pywebview; o main.py usara o fallback web.${NC}"
+        fi
     fi
 else
-    echo -e "       (Modo Headless detectado - pulando pywebview)"
+    echo -e "       (Modo Headless detectado)"
 fi
 
 echo -e "${GREEN}[ok] Dependencias verificadas.${NC}\n"
@@ -87,15 +86,7 @@ fi
 echo -e "       Altura local: $DB_HEIGHT"
 
 if [ "$DB_HEIGHT" == "-1" ]; then
-    echo -e "${YELLOW}       DB vazio - tentando sincronizar...${NC}"
-    if [ -f "sync_direct.py" ]; then
-        python3 sync_direct.py http://100.111.253.8:5000
-        if [ $? -ne 0 ]; then
-            echo -e "${YELLOW}[AVISO] sync_direct falhou. O main.py tentara sync automatico.${NC}"
-        fi
-    else
-        echo -e "       sync_direct.py nao encontrado. O main.py tentara via HTTP."
-    fi
+    echo -e "${YELLOW}       DB vazio - o main.py fara a sincronizacao HTTP configurada...${NC}"
 else
     echo -e "${GREEN}[ok] Blockchain ja sincronizada.${NC}"
 fi
