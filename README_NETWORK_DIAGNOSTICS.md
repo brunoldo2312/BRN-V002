@@ -36,7 +36,7 @@ Execute `python auto_config_network.py` em cada computador:
 
 ## Portas padrão
 
-- Tracker HTTP: `9000` (configurável por `BRN_TRACKER_PORT`).
+- Tracker HTTP: `10000` (configurável por `BRN_TRACKER_PORT`).
 - P2P: `6001` (configurável por `BRN_P2P_PORT`).
 - API HTTP local para diagnóstico: `5000` (configurável por `BRN_PEER_API_PORT`).
 
