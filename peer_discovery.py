@@ -368,4 +368,28 @@ class PeerDiscovery:
         if not self._is_self(origin_host):
             with self._lock:
                 self._known_peers[origin_host] = {
-                    "address
+                    "address": origin_host,
+                    "discovered_at": time.time(),
+                    "online": None,
+                }
+
+        self._thread = threading.Thread(
+            target=self._discovery_loop,
+            name="PeerDiscovery",
+            daemon=True,
+        )
+        self._thread.start()
+
+        self._check_thread = threading.Thread(
+            target=self._check_loop,
+            name="PeerCheck",
+            daemon=True,
+        )
+        self._check_thread.start()
+
+        logger.info("[PEERS] Descoberta e verificacao iniciadas")
+
+    def stop(self):
+        """Para os loops de descoberta e verificacao."""
+        self._running = False
+        logger.info("[PEERS] Descoberta e verificacao paradas")

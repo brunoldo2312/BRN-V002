@@ -496,4 +496,4 @@ if __name__ == "__main__":
              "allow_private=%s",
              TTL, CLEANUP_INTERVAL, MAX_PEERS, MAX_PER_IP, RATE_LIMIT,
              ALLOW_PRIVATE)
-    app.run(host="0.0.0.0", port=PORT, debug=False, threaded=True)1
+    app.run(host="0.0.0.0", port=PORT, debug=False, threaded=True)

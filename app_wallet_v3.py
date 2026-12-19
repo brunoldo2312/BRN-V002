@@ -396,4 +396,16 @@ class WalletApi:
                     "address": w["address"],
                     "public_key": w.get("public_key", ""),
                     "private_key": w.get("private_key", ""),
-                    "name": w.get
+                    "name": w.get("name", ""),
+                    "created_at": w.get("created_at", ""),
+                }
+                result = ss.save_wallet(password, payload)
+                if isinstance(result, dict) and result.get("ok"):
+                    count += 1
+                else:
+                    msg = result.get("msg", "erro desconhecido") if isinstance(result, dict) else str(result)
+                    return {"ok": False, "msg": msg, "count": count}
+            return {"ok": True, "count": count}
+        except Exception as e:
+            log.exception("[WalletApi] Falha ao salvar lista de carteiras")
+            return {"ok": False, "msg": str(e)}
