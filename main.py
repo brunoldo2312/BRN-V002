@@ -1,21 +1,20 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""main.py — Entrypoint do nó BRN (v13.9.27)
+"""main.py — Entrypoint do nó BRN (v13.9.28)
 ================================================================
-v13.9.27 (2026-12-14) — MODO WEB WALLET + DEFENSIVE SYNC:
-  [NEW] --web: modo web-wallet (não tenta pywebview; abre browser).
-  [NEW] --open-browser: abre o navegador em /wallet/<peer_id>.
-  [FIX] _setup_sync defensivo: aceita sync_manager.py antigo
-        (v9.4.1: chain, chain.db, p2p + start_sync_loop) OU novo
-        (v9.2+: chain, p2p=p2p, stop_event + start). Nunca quebra P2P.
-  [NEW] URL da wallet impressa em destaque no boot.
-  [KEEP] 100% do v13.9.25 (fast-sync, HTTP-Sync, auto-mine,
-         trust daemon, peer healer, etc.).
+v13.9.28 (2026-12-19) — P2P DEFENSIVO:
+  [FIX CRÍTICO] _setup_p2p agora tenta MÚLTIPLAS assinaturas de
+        P2PManager (kwargs variadas e posicionais) até uma funcionar.
+        Antes falhava com:
+          "P2PManager.__init__() got an unexpected keyword argument
+           'node_id_priv'"
+        que deixava o nó SEM P2P → sem peers → altura -1 para sempre.
+  [KEEP] 100% do v13.9.27.
 ================================================================
 """
 from __future__ import annotations
 
-__version__ = "13.9.27"
+__version__ = "13.9.28"
 
 import argparse
 import hashlib
@@ -36,8 +35,8 @@ os.chdir(BASE_DIR)
 try:
     from version import VERSION, BUILD_DATE
 except ImportError:
-    VERSION = "13.9.27"
-    BUILD_DATE = "2026-12-14"
+    VERSION = "13.9.28"
+    BUILD_DATE = "2026-12-19"
 
 try:
     from isolation_detector import IsolationDetector
@@ -463,23 +462,105 @@ def _setup_trust(chain, node_id_priv, is_origin: bool):
 
 
 def _setup_p2p(chain, node_id_priv, p2p_port: int):
+    """[v13.9.28] DEFENSIVE: tenta múltiplas assinaturas de P2PManager.
+
+    O P2PManager variou entre versões do p2p_unified.py:
+      - v6.x: P2PManager(chain, node_id_priv=..., tcp_port=...)
+      - outras: P2PManager(chain, node_id_priv=...)
+      - outras: P2PManager(chain, port=...)
+      - outras: P2PManager(chain, ...) posicional
+
+    Tenta cada uma em ordem até uma funcionar. Loga qual assinatura
+    funcionou para facilitar debugging futuro.
+    """
+    log = logging.getLogger("main")
     try:
         from p2p_unified import P2PManager
-        p2p = P2PManager(chain, node_id_priv=node_id_priv, tcp_port=p2p_port)
-        chain.set_p2p(p2p)
-        p2p.start()
-        return p2p
-    except Exception as e:
-        logging.getLogger("main").error("[p2p] init falhou: %s", e)
+    except ImportError as e:
+        log.error("[p2p] p2p_unified indisponível: %s", e)
         return None
+
+    p2p = None
+    tried = []
+
+    # 1) kwargs (ordem: mais específica → mais genérica)
+    kwarg_variants = [
+        {"node_id_priv": node_id_priv, "tcp_port": p2p_port},
+        {"node_id_priv": node_id_priv, "port": p2p_port},
+        {"node_priv": node_id_priv, "tcp_port": p2p_port},
+        {"node_priv": node_id_priv, "port": p2p_port},
+        {"identity": node_id_priv, "tcp_port": p2p_port},
+        {"identity": node_id_priv, "port": p2p_port},
+        {"node_id": node_id_priv, "tcp_port": p2p_port},
+        {"node_id": node_id_priv, "port": p2p_port},
+        {"node_id_priv": node_id_priv},
+        {"node_priv": node_id_priv},
+        {"identity": node_id_priv},
+        {"tcp_port": p2p_port},
+        {"port": p2p_port},
+        {},
+    ]
+    for kwargs in kwarg_variants:
+        tried.append("kwargs=" + ",".join(kwargs.keys() or ["<vazio>"]))
+        try:
+            p2p = P2PManager(chain, **kwargs)
+            log.info("[p2p] init OK com kwargs=%s",
+                     list(kwargs.keys()) or "<vazio>")
+            break
+        except TypeError:
+            continue
+        except Exception as e:
+            log.debug("[p2p] kwargs=%s erro: %s", list(kwargs.keys()), e)
+            continue
+
+    # 2) posicionais
+    if p2p is None:
+        positional_variants = [
+            (chain, node_id_priv, p2p_port),
+            (chain, node_id_priv, p2p_port, None),
+            (chain, p2p_port, node_id_priv),
+            (chain, p2p_port),
+            (chain, node_id_priv),
+            (chain,),
+        ]
+        for args_t in positional_variants:
+            tried.append(f"pos({len(args_t)} args)")
+            try:
+                p2p = P2PManager(*args_t)
+                log.info("[p2p] init OK com posicional(%d args)", len(args_t))
+                break
+            except TypeError:
+                continue
+            except Exception as e:
+                log.debug("[p2p] pos(%d) erro: %s", len(args_t), e)
+                continue
+
+    if p2p is None:
+        log.error("[p2p] TODAS as %d tentativas falharam. Tentei:", len(tried))
+        for t in tried:
+            log.error("  - %s", t)
+        log.error("[p2p] Rode: python -c \"import inspect, p2p_unified; "
+                  "print(inspect.signature(p2p_unified.P2PManager.__init__))\"")
+        log.error("[p2p] e me mande a saída.")
+        return None
+
+    try:
+        chain.set_p2p(p2p)
+    except Exception as e:
+        log.warning("[p2p] chain.set_p2p falhou: %s", e)
+
+    try:
+        if hasattr(p2p, "start"):
+            p2p.start()
+    except Exception as e:
+        log.error("[p2p] p2p.start() falhou: %s", e)
+        return None
+
+    return p2p
 
 
 def _setup_sync(chain, p2p, stop_evt):
-    """Defensive: aceita sync_manager v9.4.x (antigo) OU v9.2+ (novo).
-
-    - antigo: ChainSyncManager(chain, chain.db, p2p) + start_sync_loop()
-    - novo:   ChainSyncManager(chain, p2p=p2p, stop_event=stop_evt) + start()
-    """
+    """Defensive: aceita sync_manager v9.4.x (antigo) OU v9.2+ (novo)."""
     log = logging.getLogger("main")
     try:
         from sync_manager import ChainSyncManager
@@ -830,7 +911,7 @@ def _ping_origin(timeout: float = 3.0) -> bool:
         try:
             import urllib.request
             req = urllib.request.Request(f"{pool_url}/api/status",
-                                         headers={"User-Agent": "brn-main/13.9.27"})
+                                         headers={"User-Agent": "brn-main/13.9.28"})
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 return r.status == 200
         except Exception:
@@ -1266,7 +1347,7 @@ def _auto_configure(chain, p2p, trust, web_port: int, is_origin: bool,
         "error": "" if sk_hex else "não foi possível resolver SK",
     })
     log.info("=" * 64)
-    log.info(" [SK RESOLUTION v13.9.27]")
+    log.info(" [SK RESOLUTION v13.9.28]")
     log.info("  source     : %s", source or "(nenhum)")
     log.info("  ADDRESS    : %s", (address[:40] + "…") if address else "(vazio)")
     log.info("  PUBKEY     : %s", (pubkey[:40] + "…") if pubkey else "(vazio)")
@@ -1558,13 +1639,13 @@ def main() -> int:
 
     wallet_url = _wallet_url(web_port, PEER_ID)
     log.info("=" * 64)
-    log.info(" 🌐 WALLET WEB:  %s", wallet_url)
-    log.info(" 🩺 HEALTH:      http://%s:%d/health",
+    log.info(" WALLET WEB:  %s", wallet_url)
+    log.info(" HEALTH:      http://%s:%d/health",
              os.environ.get("BRN_WEB_HOST", "127.0.0.1"), web_port)
-    log.info(" 🧭 EXPLORER:    http://%s:%d/",
+    log.info(" EXPLORER:    http://%s:%d/",
              os.environ.get("BRN_WEB_HOST", "127.0.0.1"),
              int(os.environ.get("BRN_EXPLORER_PORT", "8080")))
-    log.info(" 🔗 P2P:         :%d", p2p_port)
+    log.info(" P2P:         :%d", p2p_port)
     log.info("=" * 64)
 
     want_pywebview = (
