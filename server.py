@@ -1,31 +1,33 @@
 """server.py — Servidor Web/API do nó BRN
-Versão: 13.9.30 | Data: 16/12/2026
+Versão: 13.9.31 | Data: 18/12/2026
 ================================================================
-v13.9.30 (2026-12-16) — COMPAT TOTAL COM WEB WALLET v3.23:
-  [NEW] __version__ = "13.9.30" no topo (para verify.py)
-  [NEW] /api/sync/status retorna `peers_known`, `peers_synced`,
-        `fast_sync_active`, `fast_sync_until`, `fast_sync_percent`
-        (web wallet v3.23 lê `peers_known` para o top bar)
-  [NEW] /api/sync-info retorna subobjeto `sync: {percent, peers,
-        syncing, local_height, target_height, best_peer}` — top bar
-        do web wallet lê sync.percent e sync.peers
-  [NEW] /api/sync-info retorna `bridge: {onramp_ativo, offramp_ativo,
-        taxa, btc_cofre, wif_configured, receive_address, network}`
-        — aba Bridge do web wallet lê esses campos
-  [NEW] /api/sync-info retorna `bridge_onramp` e `bridge_offramp`
-        no top-level (com `processados` e `ultima_sync`)
-  [NEW] /api/recent-blocks?limit=N (rota nova — fallback do
-        app_wallet_v3.py v2.5.0 e da web wallet)
-  [KEEP] 100% do v13.9.29: gate manual 3 peers, wallet/integrate,
-        wallet/set_validator_sk guard, api_nova_carteira com guard,
+v13.9.31 (2026-12-18) — FIXES CRÍTICOS DO REVIEW v13.9.30:
+  [FIX CRÍTICO] api_transfer: se private_key/sk ausentes no body,
+        cai para chain._local_validator_sk (SK já instalada via
+        app_wallet_v3._install_sk_on_chain). Antes retornava 400
+        "Chave privada invalida" e o app_wallet_v3 caía no fallback
+        que também falhava ("chain sem add_mempool").
+  [NEW] /api/chain-info — rota faltante usada por curador_peers.py
+        (fetch_peer_info) e app_wallet_v3.get_network_status().
+        Inclui aliases: tip/tip_hash e decentralized/rede_descentralizada.
+  [NEW] /api/minhas-txs (variante query-string ?address=X) — antes
+        só existia /api/minhas-txs/<address> (path param). O
+        app_wallet_v3 fallback usava ?address=X e tomava 404.
+        Delega para a mesma implementação existente.
+  [KEEP] 100% do v13.9.30: __version__ no topo, /api/sync/status
+        (peers_known, fast_sync_*), /api/sync-info (sync+bridge),
+        /api/recent-blocks, /api/wallet/integrate, /api/wallet/
+        set_validator_sk guard, /api/nova-carteira guard,
         /api/consensus/validators, /api/block/<h>/signatures,
-        /api/transfer (com private_key no body), /api/miner/start|stop,
-        /api/pool/local_status|start_local|stop_local, /wallet/<peer_id>
+        /api/miner/start|stop, /api/pool/*, /wallet/<peer_id>,
+        /api/mine/gate, /api/verificar-recebimento, /api/fee-estimate,
+        /api/work, /api/blocks, /api/latest, /api/block/<h>,
+        /api/peers, /api/sync/peer-max|force|auto.
 ================================================================
 """
 from __future__ import annotations
 
-__version__ = "13.9.30"
+__version__ = "13.9.31"
 
 import json
 import logging
@@ -639,12 +641,6 @@ def _do_force_sync(peer_addr: Optional[str] = None,
 # HELPERS DO BRIDGE (v13.9.30)
 # ============================================================
 def _bridge_status_snapshot() -> Dict[str, Any]:
-    """Status do bridge BTC <-> BRN (best-effort).
-
-    [v13.9.30] Retorna TODOS os campos que o web wallet v3.23 lê:
-      onramp_ativo, offramp_ativo, taxa, btc_cofre, wif_configured,
-      receive_address, network.
-    """
     out = {
         "onramp_ativo": False,
         "offramp_ativo": False,
@@ -654,7 +650,6 @@ def _bridge_status_snapshot() -> Dict[str, Any]:
         "receive_address": os.environ.get("BRN_BTC_RECEIVE_ADDRESS", ""),
         "network": os.environ.get("BRN_BTC_NETWORK", "testnet"),
     }
-    # Tenta enriquecer com btc_watcher (onramp)
     try:
         import btc_watcher
         w = btc_watcher.get_watcher() if hasattr(btc_watcher, "get_watcher") else None
@@ -669,7 +664,6 @@ def _bridge_status_snapshot() -> Dict[str, Any]:
     except Exception as e:
         log.debug("[bridge] btc_watcher: %s", e)
 
-    # Tenta enriquecer com offramp_manager (offramp)
     try:
         import offramp_manager
         om = offramp_manager.get_manager() if hasattr(offramp_manager, "get_manager") else None
@@ -689,7 +683,6 @@ def _bridge_status_snapshot() -> Dict[str, Any]:
 
 
 def _bridge_onramp_snapshot() -> Dict[str, Any]:
-    """Contadores do onramp (processados/ultima_sync). Best-effort."""
     out = {"processados": 0, "ultima_sync": "—"}
     try:
         import btc_watcher
@@ -705,7 +698,6 @@ def _bridge_onramp_snapshot() -> Dict[str, Any]:
 
 
 def _bridge_offramp_snapshot() -> Dict[str, Any]:
-    """Contadores do offramp (processados/ultima_sync). Best-effort."""
     out = {"processados": 0, "ultima_sync": "—"}
     try:
         import offramp_manager
@@ -777,6 +769,41 @@ def health():
 @app.route("/api/peer_id", methods=["GET"])
 def api_peer_id():
     return jsonify({"ok": True, "peer_id": _BRN_PEER_ID})
+
+
+@app.route("/api/chain-info", methods=["GET"])
+def api_chain_info():
+    """[NEW v13.9.31] Compat com curador_peers.py + app_wallet_v3.get_network_status.
+
+    Retorna height, tip_hash (alias tip), difficulty, cumulative_work,
+    decentralized (alias rede_descentralizada). Usado por:
+      - curador_peers.py::fetch_peer_info
+      - app_wallet_v3.py::get_network_status (fallback)
+      - explorer.py proxy /api/chain-info
+    """
+    if _chain is None:
+        return jsonify({"ok": False, "msg": "chain nao injetada"}), 503
+    try:
+        h = int(_chain.db.height())
+        tip = _chain.db.tip_hash()
+        last = _chain.db.get_last_block() if h >= 0 else None
+        return jsonify({
+            "ok": True,
+            "height": h,
+            "tip_hash": tip,
+            "tip": tip,
+            "difficulty": last.get("difficulty", 0) if last else 0,
+            "cumulative_work": last.get("cumulative_work", 0) if last else 0,
+            "decentralized": bool(
+                getattr(_chain, "rede_descentralizada", False)),
+            "rede_descentralizada": bool(
+                getattr(_chain, "rede_descentralizada", False)),
+            "peer_id": _BRN_PEER_ID,
+            "version": __version__,
+        })
+    except Exception as e:
+        log.exception("api_chain_info falhou")
+        return jsonify({"ok": False, "msg": str(e)}), 500
 
 
 @app.route("/api/status", methods=["GET"])
@@ -1492,6 +1519,20 @@ def api_minhas_txs(address: str):
         return jsonify({"ok": False, "msg": str(e)}), 500
 
 
+@app.route("/api/minhas-txs", methods=["GET"])
+def api_minhas_txs_qs():
+    """[NEW v13.9.31] Variante query-string de /api/minhas-txs/<address>.
+
+    Compat com app_wallet_v3.py fallback (chama ?address=X&limit=N)
+    e com explorer.py proxy. Delega para api_minhas_txs().
+    """
+    addr = (request.args.get("address") or "").strip()
+    if not addr:
+        return jsonify({"ok": False,
+                        "msg": "address obrigatório na query string"}), 400
+    return api_minhas_txs(addr)
+
+
 @app.route("/api/tx-status/<txid>", methods=["GET"])
 def api_tx_status(txid: str):
     if _chain is None:
@@ -1600,7 +1641,7 @@ def api_verificar_recebimento(address: str, txid: str):
 
 
 # ============================================================
-# ROTAS — TRANSFERIR
+# ROTAS — TRANSFERIR  (FIX v13.9.31: SK fallback)
 # ============================================================
 class _NoopCM:
     def __enter__(self):
@@ -1612,6 +1653,42 @@ class _NoopCM:
 
 def _noop_cm():
     return _NoopCM()
+
+
+def _resolve_transfer_sk(data: dict) -> tuple:
+    """[v13.9.31] Resolve a SK para /api/transfer.
+
+    Ordem:
+      1. Header X-BRN-Sk
+      2. Body private_key / sk
+      3. chain._local_validator_sk.priv_hex (SK já instalada pelo
+         app_wallet_v3._install_sk_on_chain após unlock)
+
+    Retorna (sk_hex, err_dict_or_None).
+    """
+    sk = (request.headers.get("X-BRN-Sk", "")
+          or data.get("private_key", "")
+          or data.get("sk", "")
+          or "").strip()
+    if sk:
+        return sk, None
+
+    chain_sk = getattr(_chain, "_local_validator_sk", None) if _chain else None
+    if chain_sk is None:
+        return "", {
+            "ok": False,
+            "msg": "Nenhuma SK no body (private_key/sk) e chain sem "
+                   "_local_validator_sk instalada. Desbloqueie a "
+                   "carteira ou envie private_key no body.",
+        }
+    try:
+        sk_hex = getattr(chain_sk, "priv_hex", "") or ""
+        if not sk_hex:
+            raise ValueError("chain_sk sem priv_hex")
+        return sk_hex, None
+    except Exception as e:
+        return "", {"ok": False,
+                    "msg": f"SK do chain inválida: {e}"}
 
 
 @app.route("/api/transfer", methods=["POST"])
@@ -1626,16 +1703,15 @@ def api_transfer():
         to = (data.get("to") or "").strip()
         amount_raw = data.get("amount")
         asset_id = (data.get("asset_id") or "BRN").strip().upper()
-        sk = (request.headers.get("X-BRN-Sk", "")
-              or data.get("private_key", "")
-              or data.get("sk", ""))
-        pk_payload = (data.get("pubkey", "")
-                      or data.get("public_key", "")
-                      or data.get("miner_pubkey", ""))
 
         if asset_id and asset_id != "BRN":
             return jsonify({"ok": False,
                             "msg": f"asset_id '{asset_id}' não suportado. Use 'BRN'."}), 400
+
+        # [FIX v13.9.31] SK com fallback para chain._local_validator_sk
+        sk, sk_err = _resolve_transfer_sk(data)
+        if sk_err is not None:
+            return jsonify(sk_err), 400
 
         from wallet import Wallet as _W
         from wallet import WalletManager
@@ -2033,7 +2109,6 @@ def api_latest():
         return jsonify([])
 
 
-# [NEW v13.9.30] /api/recent-blocks?limit=N — compat com app_wallet_v3 v2.5.0
 @app.route("/api/recent-blocks", methods=["GET"])
 def api_recent_blocks():
     if _chain is None:
@@ -2156,14 +2231,6 @@ def api_peers():
 
 @app.route("/api/sync-info", methods=["GET"])
 def api_sync_info():
-    """[v13.9.30] Resposta completa para o web wallet v3.23 + pywebview.
-
-    Inclui:
-      - top-level: sk_installed, validators_ready, auto_mine_status, height
-      - sync: subobjeto para o top bar do web wallet
-      - bridge: subobjeto com onramp_ativo, offramp_ativo, taxa, btc_cofre
-      - bridge_onramp / bridge_offramp: contadores no top-level
-    """
     state = dict(_http_sync_state) if _http_sync_state else {}
     h = -1
     if _chain is not None:
@@ -2172,7 +2239,6 @@ def api_sync_info():
         except Exception:
             pass
 
-    # Subobjeto sync (top bar do web wallet)
     try:
         sync_percent = float(state.get("percent", 100.0))
     except (ValueError, TypeError):
@@ -2186,7 +2252,6 @@ def api_sync_info():
         "best_peer": state.get("best_peer", ""),
     }
 
-    # Bridge snapshot (aba Bridge do web wallet)
     bridge_snap = _bridge_status_snapshot()
 
     state.update({
@@ -2206,7 +2271,6 @@ def api_sync_info():
 
 @app.route("/api/sync/status", methods=["GET"])
 def api_sync_status():
-    """[v13.9.30] Inclui peers_known, fast_sync_* para o web wallet."""
     if _chain is None:
         return jsonify({"ok": False, "msg": "chain nao injetada"}), 503
     try:
@@ -2250,7 +2314,6 @@ def api_sync_status():
                 "fast_sync_percent": fast_pct,
                 "last_force_sync": _last_force_sync,
             })
-        # Fallback: sem sync_manager
         return jsonify({
             "ok": True, "synced": True, "syncing": False, "forking": False,
             "progress": 100.0, "local_height": h, "target_height": h,
