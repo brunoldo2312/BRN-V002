@@ -1,30 +1,43 @@
-"""verify.py — Verificação completa do ambiente BRN (v2.1)
+"""verify.py — Verificação completa do ambiente BRN (v2.2)
 ================================================================
-v2.1 (2026-12-13) — ALINHAMENTO COM db.py 9.9.0 + server.py 13.9.29:
-  [FIX] EXPECTED_DB_COLUMNS estava congelado no schema pré-9.7.
-        7 tabelas verificadas erradas (mempool, transactions, peers,
-        blocks, utxos, l2_escrows, btc_used). Substituídas pelo schema
-        REAL do db.py 9.9.0. verify.py não dá mais falso-positivo.
-  [FIX] MODULES["server"] exigia `auto_registrar_carteira_atual`, que
-        NÃO existe no server.py 13.9.29 (substituído por
-        _install_sk_with_guard + api_nova_carteira +
-        api_wallet_set_validator_sk). Movido para optional (compat com
-        v13.9.27 e anteriores).
-  [FIX] MODULES["server"] required atualizado para incluir todos os
-        setters: set_peer_id, set_p2p_manager, set_pool_manager,
-        set_trust_network, set_sk_validation_state, set_http_sync_state.
-  [NEW] FILES: adicionados app_wallet_v3.py, crypto_native.py,
-        trust_daemon.py, validator_manager.py, update_peers.py.
-  [NEW] MODULES: trust_network (TrustNetwork, NodeRecord).
-  [NEW] ENV_OPTIONAL: BRN_ORIGIN_PUBKEY, BRN_LOCAL_PUBKEY,
-        BRN_WALLET_SK_OVERWRITE, BRN_FAST_SYNC_UNTIL,
-        BRN_TRUST_PROBE_ENABLED.
-  [KEEP] 100% do v2.0: carrega .env antes de importar; relay opcional;
-        RelayManager como fallback em p2p_relay; assinatura de funções
-        críticas; --strict; --no-db.
+v2.2 (2026-12-21) — DETECTA FALHAS SILENCIOSAS DO ECOSSISTEMA v3.x:
+  [NEW] FILES: adiciona 5 arquivos críticos que faltavam:
+        wallet_integrator.py (main.py importa), auto_wire.py
+        (blockchain.py importa), brn_multisig.py (wallet_integrator
+        importa), reorg.py (blockchain.py lazy-importa),
+        miner_pool_client.py (server.py lazy-importa).
+        Sem esses, o nó sobe mas multi-sig/consenso falha silencioso.
+  [NEW] FILES_OPTIONAL: isolation_detector, mining_pool,
+        pbft_consensus, auto_discovery, brn_miner, port_guard,
+        server_fastapi — ausentes só geram warning (não erro).
+  [NEW] MODULES: wallet_integrator, auto_wire, brn_multisig,
+        reorg, auto_discovery, miner_pool_client.
+  [NEW] MODULES_OPTIONAL: isolation_detector, mining_pool,
+        pbft_consensus (import ausente vira warning).
+  [FIX] P2PManager.__init__ aceita os dois padrões:
+        v6.7.16 (chain, trust_net, port) e legacy
+        (blockchain, node_id_priv, ...). Antes rejeitava v6.7.16
+        com falso warning.
+  [NEW] _check_crypto_native_sig_len(): teste funcional que
+        detecta o bug de 65 bytes do crypto_native.py
+        (out.raw sem [:64]). Sem isso, TODA assinatura ECDSA/Schnorr
+        falha silenciosamente quando libbrn_crypto.so está presente.
+  [NEW] _check_wallet_empty_rejection(): teste funcional que
+        detecta o bug do wallet.py v3.1 (Wallet("") gerava chave
+        nova silenciosamente). Fix é wallet.py v3.2.
+  [FIX] MODULES["main"] optional: símbolos atualizados para os
+        nomes reais do main.py v13.9.29 (_load_or_create_node_identity,
+        _setup_p2p, _setup_trust, _setup_web_server).
+  [NEW] ENV_OPTIONAL: BRN_PUBLIC_URL (túnel 3G), BRN_IS_ORIGIN,
+        BRN_SEU_ENDERECO, BRN_SIG_SCHEME, BRN_STRICT_MULTISIG,
+        BRN_VALIDATOR_SK_HEX.
+  [KEEP] 100% do v2.1: schema db.py 9.9.0, server setters,
+        TrustNetwork, save_current_wallet both-orders, etc.
 ================================================================
 """
 from __future__ import annotations
+
+__version__ = "2.2"
 
 import argparse
 import importlib
@@ -66,12 +79,12 @@ def _load_env_file() -> int:
 
 
 # ============================================================
-# 1) ARQUIVOS ESPERADOS
+# 1) ARQUIVOS ESPERADOS (CRÍTICOS — ausentes = erro)
 # ============================================================
 FILES = [
     # Núcleo
     ("crypto.py",               1500),
-    ("crypto_native.py",        2500),   # [NEW v2.1] bindings C (opcional)
+    ("crypto_native.py",        2500),   # bindings C (opcional em runtime)
     ("bech32.py",               1000),
     ("secure_store.py",         3000),
     ("wallet.py",               4000),
@@ -105,11 +118,18 @@ FILES = [
     ("security.py",             1000),
     ("mongo_client.py",         1500),
 
+    # [NEW v2.2] Integradores e auto-wiring (críticos — sem eles o nó sobe mas quebra silencioso)
+    ("wallet_integrator.py",    8000),   # main.py + server.py importam
+    ("auto_wire.py",            3000),   # blockchain.py importa em Blockchain.__init__
+    ("brn_multisig.py",         4000),   # wallet_integrator importa (ensure_multisig)
+    ("reorg.py",                5000),   # blockchain.py lazy-importa em reorg_to
+    ("miner_pool_client.py",    3000),   # server.py lazy-importa
+
     # Carteira / Daemons / Utilitários
-    ("app_wallet_v3.py",       20000),   # [NEW v2.1] GUI pywebview
-    ("trust_daemon.py",         3000),   # [NEW v2.1]
-    ("validator_manager.py",   15000),   # [NEW v2.1]
-    ("update_peers.py",         4000),   # [NEW v2.1]
+    ("app_wallet_v3.py",       20000),   # GUI pywebview
+    ("trust_daemon.py",         3000),
+    ("validator_manager.py",   15000),
+    ("update_peers.py",         4000),
 
     # Entrypoint / Metadata
     ("main.py",                 8000),
@@ -118,7 +138,21 @@ FILES = [
 
 
 # ============================================================
-# 2) MÓDULOS E SÍMBOLOS ESPERADOS
+# 1b) ARQUIVOS OPCIONAIS (ausentes = warning, não erro)
+# ============================================================
+FILES_OPTIONAL = [
+    ("isolation_detector.py",   2000),   # main.py faz try/except ImportError
+    ("mining_pool.py",          4000),   # só usado se is_origin=True
+    ("pbft_consensus.py",       3000),   # só se BRN_PBFT_ENABLED=1
+    ("auto_discovery.py",       1000),   # tailscale discovery (opcional)
+    ("brn_miner.py",            1000),   # aceleração C do PoW (fallback Python existe)
+    ("port_guard.py",            500),   # checagem de portas (opcional)
+    ("server_fastapi.py",       3000),   # fallback FastAPI (usa Flask se ausente)
+]
+
+
+# ============================================================
+# 2) MÓDULOS E SÍMBOLOS ESPERADOS (CRÍTICOS)
 # ============================================================
 MODULES = {
     "crypto": (
@@ -163,7 +197,7 @@ MODULES = {
          "save_checkpoints"],
         ["merge_checkpoints", "merge_from_file"],
     ),
-    "trust_network": (                                         # [NEW v2.1]
+    "trust_network": (
         ["TrustNetwork", "NodeRecord"],
         ["MAX_VALIDATORS", "DEFAULT_DATA_FILE"],
     ),
@@ -181,8 +215,8 @@ MODULES = {
         ["info"],
     ),
     "p2p_unified": (
-        ["P2PManager", "P2PServer", "P2PClient"],
-        ["PeerDiscovery"],
+        ["P2PManager", "P2PClient"],
+        ["P2PServer", "PeerDiscovery", "Metrics"],
     ),
     "discovery_v2": (
         ["UDPDiscovery", "get_primary_ip", "get_all_local_ips",
@@ -220,16 +254,13 @@ MODULES = {
         ["get_watcher"],
     ),
     "server": (
-        # [FIX v2.1] Removeu `auto_registrar_carteira_atual` de
-        # required — não existe no server.py 13.9.29. Adicionou
-        # todos os setters da API de injeção.
         ["app", "set_chain", "set_peer_id",
          "set_p2p_manager", "set_pool_manager", "set_sync_manager",
          "set_trust_network", "set_sk_validation_state",
          "set_http_sync_state"],
-        # Compat com versões anteriores (opcional, não bloqueia)
         ["auto_registrar_carteira_atual",
-         "_install_sk_with_guard", "_add_validator_to_trust"],
+         "_install_sk_with_guard", "_add_validator_to_trust",
+         "_manual_mining_gate_payload"],
     ),
     "explorer": (
         ["app"],
@@ -256,14 +287,49 @@ MODULES = {
         ["mongo"],
         ["Mongo"],
     ),
+    # [NEW v2.2] Integradores críticos
+    "wallet_integrator": (
+        ["integrate", "integrate_and_propagate",
+         "persist_sk_for_reboot", "needs_integration"],
+        ["__version__"],
+    ),
+    "auto_wire": (
+        ["wire_all"],
+        ["make_default_collector"],
+    ),
+    "brn_multisig": (
+        ["ensure_multisig"],
+        [],
+    ),
+    "reorg": (
+        ["reorg_to", "find_fork_point"],
+        ["ReorgResult", "DEFAULT_MAX_DEPTH"],
+    ),
+    "miner_pool_client": (
+        ["PoolClient", "get_pool_client"],
+        ["set_pool_client"],
+    ),
     "main": (
         ["parse_args", "main"],
-        ["load_or_create_node_identity", "_setup_relay", "_setup_sync"],
+        ["_load_or_create_node_identity", "_setup_sync",
+         "_setup_p2p", "_setup_trust", "_setup_trust_daemon",
+         "_start_web_server", "_auto_configure"],
     ),
     "version": (
         ["VERSION", "BUILD_DATE", "GITHUB_USER", "GITHUB_REPO"],
         [],
     ),
+}
+
+
+# ============================================================
+# 2b) MÓDULOS OPCIONAIS
+# ============================================================
+MODULES_OPTIONAL = {
+    "isolation_detector": (["IsolationDetector"], []),
+    "mining_pool":        (["PoolManager"], []),
+    "pbft_consensus":     (["PBFTConsensus"], []),
+    "auto_discovery":     (["get_tailscale_peers", "auto_configure_bootstrap"], []),
 }
 
 
@@ -283,11 +349,18 @@ ENV_OPTIONAL = [
     ("BRN_TRACKER",             "URL do tracker HTTP (opcional)"),
     ("BRN_RENDEZVOUS_URL",      "URL do rendezvous HTTP (opcional)"),
     ("BRN_POOL_URL",            "URL do pool (auto-mine)"),
-    ("BRN_ORIGIN_PUBKEY",       "pubkey do Origin (pinagem forte do trust)"),  # [NEW]
-    ("BRN_LOCAL_PUBKEY",        "pubkey local (pinagem do trust)"),            # [NEW]
-    ("BRN_WALLET_SK_OVERWRITE", "1 = permite api_nova_carteira trocar SK"),    # [NEW]
-    ("BRN_FAST_SYNC_UNTIL",     "altura até a qual pular validação completa"), # [NEW]
-    ("BRN_TRUST_PROBE_ENABLED", "1 = TrustDaemon faz probe ativo"),           # [NEW]
+    ("BRN_PUBLIC_URL",          "URL pública p/ 3G (Cloudflare/Ngrok)"),         # [NEW v2.2]
+    ("BRN_IS_ORIGIN",           "1 = este nó é o Origin (pinned trust)"),         # [NEW v2.2]
+    ("BRN_SEU_ENDERECO",        "IP:porta deste nó (update_peers + integrator)"), # [NEW v2.2]
+    ("BRN_SIG_SCHEME",          "auto|schnorr|ecdsa (default auto)"),             # [NEW v2.2]
+    ("BRN_STRICT_MULTISIG",     "1 = desativa todos os bypass de consenso"),      # [NEW v2.2]
+    ("BRN_CONSENSUS_STRICT_FROM","altura a partir da qual consenso é estrito"),   # [NEW v2.2]
+    ("BRN_VALIDATOR_SK_HEX",    "SK hex 64 chars (alt. a .validator_sk)"),        # [NEW v2.2]
+    ("BRN_ORIGIN_PUBKEY",       "pubkey do Origin (pinagem forte do trust)"),
+    ("BRN_LOCAL_PUBKEY",        "pubkey local (pinagem do trust)"),
+    ("BRN_WALLET_SK_OVERWRITE", "1 = permite api_nova_carteira trocar SK"),
+    ("BRN_FAST_SYNC_UNTIL",     "altura até a qual pular validação completa"),
+    ("BRN_TRUST_PROBE_ENABLED", "1 = TrustDaemon faz probe ativo"),
     ("MONGO_PASS",              "senha do MongoDB Atlas (opcional)"),
     ("MONGO_HOST",              "host do MongoDB Atlas (opcional)"),
     ("MONGO_USER",              "usuário do MongoDB Atlas (opcional)"),
@@ -300,10 +373,6 @@ ENV_OPTIONAL = [
 # ============================================================
 # 4) SCHEMA ESPERADO DO DB — ALINHADO COM db.py 9.9.0
 # ============================================================
-# [FIX v2.1] Schema anterior era pré-9.7 (tabela transactions,
-# coluna raw em blocks, spent/spent_by em utxos, btc_used em vez
-# de btc_txids_used, etc). Substituído pelo schema REAL de db.py
-# 9.9.0 (verificado em _create_tables + _migrate_schema).
 EXPECTED_DB_COLUMNS = {
     "blocks": {
         "height", "hash", "prev_hash", "timestamp", "nonce", "merkle",
@@ -348,7 +417,6 @@ EXPECTED_DB_COLUMNS = {
     },
 }
 
-# Tabelas que DEVEM existir (para detectar DB pré-9.7 não migrado)
 EXPECTED_TABLES = set(EXPECTED_DB_COLUMNS.keys())
 
 
@@ -375,7 +443,7 @@ class Result:
 # 1) ARQUIVOS
 # ============================================================
 def check_files(r: Result):
-    print("\n1) Arquivos no disco")
+    print("\n1) Arquivos no disco (críticos)")
     print("-" * 64)
     for nome, min_bytes in FILES:
         p = BASE / nome
@@ -401,12 +469,26 @@ def check_files(r: Result):
         print(f"  [!] contracts/                    NÃO EXISTE")
         r.warn("pasta contracts/ nao existe")
 
+    print("\n1b) Arquivos opcionais")
+    print("-" * 64)
+    for nome, min_bytes in FILES_OPTIONAL:
+        p = BASE / nome
+        if not p.exists():
+            print(f"  [ ] {nome:<28} (opcional, ausente)")
+            continue
+        size = p.stat().st_size
+        if size < min_bytes:
+            print(f"  [!] {nome:<28} {size} bytes (esperado >= {min_bytes})")
+            r.warn(f"{nome} tem {size} bytes (minimo {min_bytes})")
+        else:
+            print(f"  [ok] {nome:<28} {size} bytes")
+
 
 # ============================================================
 # 2) MÓDULOS
 # ============================================================
 def check_modules(r: Result):
-    print("\n2) Importação de módulos e símbolos")
+    print("\n2) Importação de módulos e símbolos (críticos)")
     print("-" * 64)
 
     if str(BASE) not in sys.path:
@@ -436,6 +518,26 @@ def check_modules(r: Result):
         else:
             print(f"  [ok] {modname:<24} todos os símbolos OK")
 
+    print("\n2b) Módulos opcionais")
+    print("-" * 64)
+    for modname, (required, optional) in MODULES_OPTIONAL.items():
+        try:
+            mod = importlib.import_module(modname)
+        except ImportError:
+            print(f"  [ ] {modname:<24} (opcional, ausente)")
+            continue
+        except Exception as e:
+            print(f"  [!] {modname:<24} {type(e).__name__}: {e}")
+            r.warn(f"{modname}: {type(e).__name__} {e}")
+            continue
+
+        faltando = [s for s in required if not hasattr(mod, s)]
+        if faltando:
+            print(f"  [!] {modname:<24} faltam: {faltando}")
+            r.warn(f"{modname}: simbolos faltando {faltando}")
+        else:
+            print(f"  [ok] {modname:<24} OK")
+
 
 # ============================================================
 # 3) ASSINATURAS CRÍTICAS
@@ -464,13 +566,12 @@ def check_signatures(r: Result):
         print(f"  [!] secure_store: {e}")
         r.warn(f"nao consegui verificar secure_store: {e}")
 
-    # secure_store.save_current_wallet — aceita AMBAS as ordens (v2026-11-08)
     try:
         from secure_store import save_current_wallet
         params = list(inspect.signature(save_current_wallet).parameters)
         if len(params) < 2:
             print(f"  [X] save_current_wallet{tuple(params)} — esperado (arg1, arg2)")
-            r.err("save_current_wallet precisa aceitar 2 argumentos (password,data) ou (data,password)")
+            r.err("save_current_wallet precisa aceitar 2 argumentos")
         else:
             print(f"  [ok] secure_store.save_current_wallet{tuple(params)}")
     except Exception as e:
@@ -500,7 +601,7 @@ def check_signatures(r: Result):
         print(f"  [!] Wallet: {e}")
         r.warn(f"Wallet: {e}")
 
-    # server.py — v13.9.29 tem 9 setters de injeção
+    # server.py setters
     try:
         import server
         required_setters = [
@@ -509,8 +610,7 @@ def check_signatures(r: Result):
             "set_trust_network", "set_sk_validation_state",
             "set_http_sync_state",
         ]
-        missing = [s for s in required_setters
-                   if not hasattr(server, s)]
+        missing = [s for s in required_setters if not hasattr(server, s)]
         if missing:
             print(f"  [X] server: setters faltando: {missing}")
             r.err(f"server sem setters: {missing}")
@@ -520,20 +620,35 @@ def check_signatures(r: Result):
         print(f"  [!] server: {e}")
         r.warn(f"server: {e}")
 
+    # [FIX v2.2] P2PManager aceita v6.7.16 (chain, trust_net, port) e legacy
     try:
         from p2p_unified import P2PManager
         params = set(inspect.signature(P2PManager.__init__).parameters)
-        required = {"blockchain", "node_id_priv"}
-        if not required.issubset(params):
-            print(f"  [!] P2PManager.__init__{tuple(sorted(params))}")
+        has_chain = ("chain" in params) or ("blockchain" in params)
+        has_trust_or_priv = (
+            ("trust_net" in params) or ("trust" in params)
+            or ("node_id_priv" in params)
+        )
+        if not (has_chain and has_trust_or_priv):
+            print(f"  [!] P2PManager.__init__{tuple(sorted(params))} — "
+                  f"esperado (chain, trust_net, ...) ou (blockchain, node_id_priv, ...)")
             r.warn(f"P2PManager.__init__ tem parametros inesperados")
         else:
-            print(f"  [ok] P2PManager.__init__ aceita {sorted(required)}")
+            matched = []
+            if "chain" in params:
+                matched.append("chain")
+            elif "blockchain" in params:
+                matched.append("blockchain")
+            for n in ("trust_net", "trust", "node_id_priv"):
+                if n in params:
+                    matched.append(n)
+                    break
+            print(f"  [ok] P2PManager.__init__ aceita {matched}")
     except Exception as e:
         print(f"  [!] P2PManager: {e}")
         r.warn(f"P2PManager: {e}")
 
-    # trust_network.TrustNetwork — assinatura esperada
+    # trust_network.TrustNetwork
     try:
         from trust_network import TrustNetwork
         params = set(inspect.signature(TrustNetwork.__init__).parameters)
@@ -545,7 +660,6 @@ def check_signatures(r: Result):
         else:
             print(f"  [ok] TrustNetwork.__init__ aceita {sorted(required)}")
 
-        # Métodos de runtime
         required_methods = [
             "probe_and_prune", "get_top_validators",
             "get_active_validators", "heartbeat", "sync_local_validator",
@@ -562,9 +676,86 @@ def check_signatures(r: Result):
         print(f"  [!] TrustNetwork: {e}")
         r.warn(f"TrustNetwork: {e}")
 
+    # [NEW v2.2] Teste funcional: crypto_native retorna 64 bytes?
+    _check_crypto_native_sig_len(r)
+
+    # [NEW v2.2] Teste funcional: Wallet("") é rejeitado?
+    _check_wallet_empty_rejection(r)
+
+
+def _check_crypto_native_sig_len(r: Result):
+    """[NEW v2.2] Detecta o bug de 65 bytes do crypto_native.py.
+
+    ctypes.create_string_buffer(64) aloca 64+1 bytes (terminador NUL).
+    .raw retorna 65. crypto.py rejeita len != 64 → TODA assinatura
+    ECDSA/Schnorr falha silenciosamente quando a lib C está presente.
+    Fix: out.raw[:64] (crypto_native.py v2).
+    """
+    try:
+        import crypto_native
+    except ImportError:
+        return
+    try:
+        if not crypto_native.is_available():
+            return
+    except Exception:
+        return
+
+    try:
+        from crypto import generate_private_key, sha256
+        priv = generate_private_key()
+        msg = sha256(b"verify.py crypto_native check")
+        sig_e = crypto_native.sign_ecdsa(priv, msg)
+        sig_s = crypto_native.sign_schnorr(priv, msg)
+        problems = []
+        if len(sig_e) != 64:
+            problems.append(f"sign_ecdsa len={len(sig_e)}")
+        if len(sig_s) != 64:
+            problems.append(f"sign_schnorr len={len(sig_s)}")
+        if problems:
+            print(f"  [X] crypto_native: {' / '.join(problems)} "
+                  f"(esperado 64 bytes)")
+            print(f"      → FIX: aplicar crypto_native.py v2 (out.raw[:64])")
+            print(f"      → Sintoma sem fix: toda assinatura falha no verify")
+            r.err(f"crypto_native sig len != 64: {problems}")
+        else:
+            print(f"  [ok] crypto_native: sign_ecdsa e sign_schnorr = 64 bytes")
+    except Exception as e:
+        print(f"  [!] crypto_native check: {e}")
+        r.warn(f"crypto_native check: {e}")
+
+
+def _check_wallet_empty_rejection(r: Result):
+    """[NEW v2.2] Detecta o bug do wallet.py v3.1.
+
+    Bug v3.1: Wallet(private_key_hex="") caía no `else` (generate_private_key)
+    em vez de rejeitar. Resultado: current_wallet.json com private_key=""
+    descartava a chave antiga silenciosamente e gerava nova aleatória.
+    Fix: wallet.py v3.2 distingue None de "".
+    """
+    try:
+        from wallet import Wallet
+    except Exception:
+        return
+
+    try:
+        try:
+            w = Wallet(private_key_hex="")
+            # Não levantou — bug v3.1 presente
+            print(f"  [X] Wallet('') gerou chave nova silenciosamente (bug v3.1)")
+            print(f"      → FIX: aplicar wallet.py v3.2")
+            r.err("Wallet('') não rejeitado (bug v3.1)")
+        except ValueError:
+            print(f"  [ok] Wallet('') rejeitado (v3.2 fix ativo)")
+        except Exception as e:
+            print(f"  [!] Wallet('') exception inesperada: {e}")
+            r.warn(f"Wallet('') comportamento inesperado: {type(e).__name__}: {e}")
+    except Exception:
+        pass
+
 
 # ============================================================
-# 4) DB SCHEMA — alinhado com db.py 9.9.0
+# 4) DB SCHEMA
 # ============================================================
 def check_db_schema(r: Result, db_path: str):
     print(f"\n4) Schema do DB: {db_path}")
@@ -582,7 +773,6 @@ def check_db_schema(r: Result, db_path: str):
         r.err(f"DB abrir: {e}")
         return
 
-    # Quais tabelas existem de fato?
     try:
         existentes = {
             row[0] for row in conn.execute(
@@ -601,10 +791,9 @@ def check_db_schema(r: Result, db_path: str):
             print(f"  [!] {t:<16} TABELA AUSENTE")
             r.warn(f"tabela {t} ausente")
 
-    # Verifica colunas de cada tabela que existe
     for table, expected in EXPECTED_DB_COLUMNS.items():
         if table not in existentes:
-            continue  # já avisado acima
+            continue
         try:
             rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
             cols = {r[1] for r in rows}
@@ -622,7 +811,6 @@ def check_db_schema(r: Result, db_path: str):
             print(f"  [!] {table:<16} erro: {e}")
             r.warn(f"{table}: {e}")
 
-    # Info extra: altura e versão do schema
     try:
         row = conn.execute("SELECT MAX(height) FROM blocks").fetchone()
         h = row[0] if row else None
@@ -679,12 +867,16 @@ def print_summary(r: Result) -> int:
         print(f"  OK com {len(r.warnings)} aviso(s):")
         for w in r.warnings[:20]:
             print(f"    - {w}")
+        if len(r.warnings) > 20:
+            print(f"    ... e mais {len(r.warnings) - 20}")
         print("=" * 64)
         return 0
 
     print(f"  {len(r.errors)} erro(s) — corrija antes de rodar")
     for e in r.errors[:20]:
         print(f"    [X] {e}")
+    if len(r.errors) > 20:
+        print(f"    ... e mais {len(r.errors) - 20} erro(s)")
     if r.warnings:
         print(f"\n  {len(r.warnings)} aviso(s):")
         for w in r.warnings[:10]:
@@ -709,10 +901,10 @@ def main() -> int:
     print("=" * 64)
     print("  BRN — Verificação completa (arquivos, módulos, DB, env)")
     print(f"  Base: {BASE}")
-    print(f"  verify.py v2.1 (alinhado com db.py 9.9.0 + server.py 13.9.29)")
+    print(f"  verify.py v{__version__} "
+          f"(alinhado com db.py 9.9.0 + server.py 13.9.31 + wallet v3.2)")
     print("=" * 64)
 
-    # [FIX v2.0] Carrega .env ANTES de qualquer import de módulo
     loaded = _load_env_file()
     if loaded > 0:
         print(f"\n[env] brn_network.env carregado ({loaded} variáveis)")
