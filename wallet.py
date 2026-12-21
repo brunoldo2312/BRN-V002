@@ -1,17 +1,23 @@
-# wallet.py — Carteira BRN com Schnorr BIP-340 + fallback ECDSA (v3.1)
+# wallet.py — Carteira BRN com Schnorr BIP-340 + fallback ECDSA (v3.2)
 # ================================================================
-# v3.1 (2026-11-17):
-#   [FIX] Wallet.__init__ agora SEMPRE deriva address/pubkey da priv.
-#         Se from_dict() vier com address/pubkey divergente, loga
-#         warning e usa o derivado (antes confiava no JSON e quebrava
-#         validate_tx com address/pubkey mismatch silencioso).
-#   [FIX] from_private_key / __init__ validam 1 <= priv < N e rejeitam 0.
-#   [FIX] sign() valida len(msg_hash)==32 com ValueError claro.
-#   [FIX] sign_transaction() faz deepcopy (não muta a tx do chamador).
-#   [KEEP] v3.0: Schnorr BIP-340, fallback ECDSA, BRN_SIG_SCHEME,
-#         HDWallet, WalletManager, sign/verify_transaction.
+# v3.2 (2026-12-21) — FIX DE SEGURANÇA (chave silenciosamente descartada):
+#   [FIX CRÍTICO] Wallet(private_key_hex="") gerava uma chave NOVA
+#         silenciosamente. Antes: `if private_key_hex:` era falsy para
+#         "", caía no `else: self.priv = generate_private_key()`.
+#         Sintoma: current_wallet.json com "private_key":"" (corrompido
+#         ou legacy) → operador perdia a chave antiga sem warning.
+#         Fix: distingue None (gerar nova) de "" (erro explícito).
+#   [FIX] from_dict() agora valida que private_key é string não-vazia
+#         ANTES de delegar ao __init__. Antes: {"private_key":""}
+#         passava e gerava chave nova (mesmo bug acima, rota diferente).
+#   [KEEP] 100% do v3.1: Schnorr BIP-340, fallback ECDSA, BRN_SIG_SCHEME,
+#         HDWallet, WalletManager, sign/verify_transaction, deepcopy,
+#         validação de range 1 <= priv < N, from_dict ignora
+#         address/pubkey divergentes.
 # ================================================================
 from __future__ import annotations
+
+__version__ = "3.2"
 
 import copy
 import os
@@ -54,8 +60,10 @@ if _SIG_SCHEME not in _VALID_SCHEMES:
     )
     _SIG_SCHEME = "auto"
 
+
 def get_sig_scheme() -> str:
     return _SIG_SCHEME
+
 
 def set_sig_scheme(scheme: str) -> None:
     global _SIG_SCHEME
@@ -64,6 +72,7 @@ def set_sig_scheme(scheme: str) -> None:
         raise ValueError(f"BRN_SIG_SCHEME inválido: {scheme!r}")
     _SIG_SCHEME = s
 
+
 def _validate_priv_bytes(priv: bytes) -> bytes:
     if not isinstance(priv, (bytes, bytearray)) or len(priv) != 32:
         raise ValueError("private_key deve ter 32 bytes (64 hex)")
@@ -71,6 +80,7 @@ def _validate_priv_bytes(priv: bytes) -> bytes:
     if not (1 <= v < SECP256K1_N):
         raise ValueError("private_key fora do range válido (1 <= priv < N)")
     return bytes(priv)
+
 
 # ============================================================
 # WALLET — chave única
@@ -81,26 +91,50 @@ class Wallet:
                  public_key: str = "",
                  created_at: int | None = None,
                  label: str = ""):
-        if private_key_hex:
+        """Constrói uma Wallet.
+
+        [FIX v3.2] Distingue `None` (gerar nova) de `""` (erro):
+          - private_key_hex=None  → gera chave nova (aleatória)
+          - private_key_hex=""    → ValueError (NÃO gera chave nova
+                                    silenciosamente)
+          - private_key_hex="ab.." → deriva de hex; ValueError se inválido
+
+        Este fix fecha a rota onde `current_wallet.json` com
+        `"private_key": ""` ou `Wallet(d.get("private_key", ""))`
+        descartava a chave antiga sem aviso.
+        """
+        # [FIX v3.2] Distinguir None (intencional) de "" (erro)
+        if private_key_hex is None:
+            self.priv = generate_private_key()
+        else:
+            if not isinstance(private_key_hex, str):
+                raise ValueError(
+                    f"private_key_hex deve ser str ou None "
+                    f"(recebido {type(private_key_hex).__name__})")
+            stripped = private_key_hex.strip()
+            if not stripped:
+                raise ValueError(
+                    "private_key_hex vazio — use None para gerar nova chave")
             try:
-                raw = bytes.fromhex(private_key_hex)
+                raw = bytes.fromhex(stripped)
             except Exception as e:
                 raise ValueError(f"private_key_hex inválido: {e}") from e
             self.priv = _validate_priv_bytes(raw)
-        else:
-            self.priv = generate_private_key()
+
         self.pub = pubkey_from_priv(self.priv, compressed=True)
         # [FIX v3.1] Address/pubkey SEMPRE derivados da priv. Nunca confia no JSON.
         derived_addr = pubkey_to_address(self.pub.hex())
         derived_pk = self.pub.hex()
         if address and address != derived_addr:
             log.warning(
-                "[wallet] address no JSON (%s...) diverge do derivado (%s...) — usando derivado",
+                "[wallet] address no JSON (%s...) diverge do derivado "
+                "(%s...) — usando derivado",
                 address[:16], derived_addr[:16],
             )
         if public_key and public_key.lower() != derived_pk.lower():
             log.warning(
-                "[wallet] public_key no JSON diverge da derivada — usando derivada"
+                "[wallet] public_key no JSON diverge da derivada — "
+                "usando derivada"
             )
         self.address = derived_addr
         self.public_key = derived_pk
@@ -134,6 +168,8 @@ class Wallet:
         if not isinstance(priv_hex, str):
             raise ValueError("private_key deve ser string hex")
         priv_hex = priv_hex.strip()
+        if not priv_hex:
+            raise ValueError("private_key vazio")
         try:
             raw = bytes.fromhex(priv_hex)
         except Exception as e:
@@ -191,10 +227,18 @@ class Wallet:
 
     @classmethod
     def from_dict(cls, d: dict) -> "Wallet":
+        """[FIX v3.2] Valida private_key não-vazia antes de delegar.
+
+        Antes: {"private_key": ""} passava pelo `if "private_key" in d`
+        e gerava chave nova no __init__ (bug de chave descartada).
+        """
         if not isinstance(d, dict) or "private_key" not in d:
             raise ValueError("from_dict: dict sem 'private_key'")
+        pk_hex = (d.get("private_key") or "")
+        if not isinstance(pk_hex, str) or not pk_hex.strip():
+            raise ValueError("from_dict: 'private_key' vazio ou inválido")
         return cls(
-            private_key_hex=d["private_key"],
+            private_key_hex=pk_hex,
             address=d.get("address", ""),
             public_key=d.get("public_key") or d.get("pubkey", ""),
             created_at=d.get("created_at"),
@@ -203,6 +247,7 @@ class Wallet:
 
     def __repr__(self):
         return f"<Wallet {self.address[:16]}...>"
+
 
 # ============================================================
 # WALLET MANAGER
@@ -348,6 +393,7 @@ class WalletManager:
         except Exception:
             return {}
 
+
 # ============================================================
 # HD WALLET (BIP39 + BIP44 simplificado)
 # ============================================================
@@ -422,6 +468,7 @@ class HDWalletManager:
         return [HDWalletManager.from_mnemonic(mn, index=i)
                 for i in range(count)]
 
+
 # ============================================================
 # HELPERS DE TX (usados por server.py e testes)
 # ============================================================
@@ -441,6 +488,7 @@ def sign_transaction(wallet: Wallet, tx: dict) -> dict:
     tx["txid"] = txid(tx)
     return tx
 
+
 def verify_transaction(tx: dict) -> tuple:
     """Retorna (ok, msg). Aceita Schnorr e ECDSA (auto)."""
     try:
@@ -456,6 +504,7 @@ def verify_transaction(tx: dict) -> tuple:
         return True, "ok"
     except Exception as e:
         return False, str(e)
+
 
 # ============================================================
 # AUTO-TESTE
@@ -488,7 +537,7 @@ if __name__ == "__main__":
         print(f"BRN_SIG_SCHEME = {get_sig_scheme()}")
         sys.exit(0)
 
-    print(f"wallet.py v3.1 — sig_scheme = {get_sig_scheme()}")
+    print(f"wallet.py v{__version__} — sig_scheme = {get_sig_scheme()}")
     print("=" * 60)
     failures = []
 
@@ -604,6 +653,48 @@ if __name__ == "__main__":
             except ValueError:
                 pass
     _check("from_private_key rejeita 0 e >= N", t7c)
+
+    # [NEW v3.2] testa que "" é rejeitado, não gera chave nova
+    def t7d():
+        try:
+            Wallet(private_key_hex="")
+            raise AssertionError("Wallet('') deveria rejeitar (bug v3.1)")
+        except ValueError as e:
+            assert "vazio" in str(e).lower(), f"msg inesperada: {e}"
+        try:
+            Wallet(private_key_hex="   ")
+            raise AssertionError("Wallet('   ') deveria rejeitar")
+        except ValueError:
+            pass
+    _check("Wallet('') rejeita (não gera chave nova silenciosa)", t7d)
+
+    # [NEW v3.2] testa que from_dict com private_key="" é rejeitado
+    def t7e():
+        try:
+            Wallet.from_dict({"private_key": "", "address": "brn1..."})
+            raise AssertionError("from_dict('') deveria rejeitar")
+        except ValueError as e:
+            assert "vazio" in str(e).lower(), f"msg inesperada: {e}"
+        try:
+            Wallet.from_dict({"private_key": "   "})
+            raise AssertionError("from_dict('   ') deveria rejeitar")
+        except ValueError:
+            pass
+        try:
+            Wallet.from_dict({"private_key": None})
+            raise AssertionError("from_dict(None) deveria rejeitar")
+        except ValueError:
+            pass
+    _check("from_dict rejeita private_key vazia/None", t7e)
+
+    # [NEW v3.2] None ainda gera chave nova (comportamento esperado)
+    def t7f():
+        w1 = Wallet()          # None implícito
+        w2 = Wallet(private_key_hex=None)  # None explícito
+        assert w1.address != w2.address  # chaves diferentes (aleatórias)
+        assert len(w1.priv_hex) == 64
+        assert len(w2.priv_hex) == 64
+    _check("Wallet(None) ainda gera chave nova", t7f)
 
     def t8():
         if not _HAS_MNEMONIC:
