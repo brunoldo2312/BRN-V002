@@ -1,18 +1,41 @@
-# trust_network.py — Rede de confiança e reputação do BRN (v3.15.2)
+# trust_network.py — Rede de confiança e reputação do BRN (v3.15.3)
 # ================================================================
-# v3.15.2 (2026-12-10) — FIX CRÍTICO DE SINTAXE:
-#   [FIX] A função probe_and_prune() declarava `global PROBE_TCP_TIMEOUT,
-#         PROBE_HTTP_TIMEOUT` DEPOIS de já ter usado os nomes.
-#         O Python levanta SyntaxError no import do módulo:
-#         "name 'PROBE_TCP_TIMEOUT' is used prior to global declaration".
-#         Resultado: TrustNetwork nunca carregava -> trust=None ->
-#         validators=0 -> Mineração e Consenso falhavam.
-#         Fix: mover o `global` para a primeira linha da função.
-#   [KEEP] 100% do v3.15.1 (reconstrução dos métodos truncados).
+# v3.15.3 (2026-12-21) — FIXES CRÍTICOS DO PIPELINE MULTI-SIG:
+#   [FIX CRÍTICO] Adicionado método add_or_update_node(pubkey,
+#         trust_score=, is_validator=, address=, peer_addr=,
+#         node_id=). Sem ele, server.py::_add_validator_to_trust
+#         caía no fallback posicional `register_node(pubkey, 500.0,
+#         True)` que passava trust_score como address e
+#         is_validator como public_key, causando AttributeError
+#         ('bool' object has no attribute 'strip'). Resultado:
+#         /api/wallet/integrate SEMPRE retornava HTTP 500 e
+#         wallet_integrator.integrate_and_propagate() NUNCA
+#         propagava a pubkey ao Origin — multi-sig quebrado.
+#   [FIX] flush() para clientes agora reseta self._dirty=False além
+#         de self._dirty_local=False. Antes, _dirty ficava True para
+#         sempre após qualquer mudança (I/O de 240 writes/hora
+#         mesmo sem alteração de estado).
+#   [FIX] get_top_validators() e get_active_validators() agora
+#         deduplicam por n.public_key (não pelo dict key). Antes,
+#         se um nó fosse registrado com node_id != public_key
+#         (ex: handle_ping com peer_addr), retornavam strings
+#         não-pubkey (IPs) na lista de validadores → blockchain
+#         tentava bytes.fromhex(IP) e falhava silenciosamente.
+#   [FIX] register_node() valida tipos (isinstance) antes de .strip()
+#         em address/public_key/peer_addr — evita AttributeError
+#         confuso quando um caller passa valor errado.
+#   [NEW] Método save() como alias de flush() — compat com
+#         server.py::_persist_trust que tenta "save", "save_to_disk",
+#         "persist", "_save". Agora retorna True em vez de warning.
+#   [KEEP] 100% do v3.15.2: probe_and_prune (global movido),
+#         handle_ping, register_new_validator, record_block_signed
+#         (auto-promote), apply_decay, remove_ghosts, _prune_inactive,
+#         flush com assinatura Ed25519 do Origin, pin BRN_ORIGIN_PUBKEY,
+#         merge local para clientes.
 # ================================================================
 from __future__ import annotations
 
-__version__ = "3.15.2"
+__version__ = "3.15.3"
 
 import json
 import logging
@@ -67,7 +90,7 @@ AUTO_PROMOTE_MIN_BLOCKS = int(os.environ.get("BRN_AUTO_PROMOTE_MIN_BLOCKS", "50"
 AUTO_PROMOTE_SCORE = float(os.environ.get("BRN_AUTO_PROMOTE_SCORE", "1000"))
 
 # ============================================================
-# [v3.15.0] Probe ativo
+# Probe ativo
 # ============================================================
 PROBE_ENABLED = os.environ.get("BRN_TRUST_PROBE_ENABLED", "1") == "1"
 PROBE_MAX_FAILS = int(os.environ.get("BRN_TRUST_PROBE_MAX_FAILS", "3"))
@@ -335,7 +358,6 @@ class TrustNetwork:
                         tcp_timeout: Optional[float] = None,
                         max_fails: Optional[int] = None,
                         local_pubkey: Optional[str] = None) -> dict:
-        
         # [FIX v3.15.2] O global DEVE ser a primeira coisa da função!
         global PROBE_TCP_TIMEOUT, PROBE_HTTP_TIMEOUT
 
@@ -346,7 +368,7 @@ class TrustNetwork:
         t_max_fails = int(max_fails if max_fails is not None else PROBE_MAX_FAILS)
         t_http = float(http_timeout if http_timeout is not None else PROBE_HTTP_TIMEOUT)
         t_tcp = float(tcp_timeout if tcp_timeout is not None else PROBE_TCP_TIMEOUT)
-        
+
         _prev_tcp, _prev_http = PROBE_TCP_TIMEOUT, PROBE_HTTP_TIMEOUT
         PROBE_TCP_TIMEOUT, PROBE_HTTP_TIMEOUT = t_tcp, t_http
 
@@ -619,26 +641,139 @@ class TrustNetwork:
                  pk[:16], "sim" if self.is_origin else "não")
         return True
 
+    # ============================================================
+    # [NEW v3.15.3] add_or_update_node — API de alto nível
+    # ============================================================
+    def add_or_update_node(self, pubkey: str, trust_score: float = 500.0,
+                           is_validator: bool = False, address: str = "",
+                           peer_addr: str = "", node_id: str = "") -> NodeRecord:
+        """Adiciona ou atualiza um nó no trust (API de alto nível).
+
+        [NEW v3.15.3] Aceita a assinatura EXATA que server.py::
+        _add_validator_to_trust chama no primary path:
+            add_or_update_node(pubkey, trust_score=500.0,
+                               is_validator=True, address=...,
+                               peer_addr=..., node_id=...)
+
+        Sem este método, server.py caía no fallback posicional
+        `register_node(pubkey, 500.0, True)` que passava
+        trust_score como address e is_validator como public_key,
+        causando AttributeError ('bool' has no attribute 'strip')
+        — e /api/wallet/integrate SEMPRE retornava 500.
+        """
+        pk = (pubkey or "").strip().lower() if isinstance(pubkey, str) else ""
+        if not pk:
+            raise ValueError("add_or_update_node: pubkey vazia")
+        if len(pk) not in (64, 66):
+            raise ValueError(
+                f"add_or_update_node: pubkey len inválido "
+                f"({len(pk)}, esperado 64 ou 66)")
+        try:
+            int(pk, 16)
+        except ValueError:
+            raise ValueError(
+                f"add_or_update_node: pubkey não é hex ({pk[:16]}...)")
+
+        try:
+            trust_score = float(trust_score)
+        except (ValueError, TypeError):
+            trust_score = 500.0
+        trust_score = max(MIN_TRUST_SCORE, min(MAX_TRUST_SCORE, trust_score))
+
+        is_val = bool(is_validator)
+        addr = address.strip() if isinstance(address, str) else ""
+        peer = peer_addr.strip() if isinstance(peer_addr, str) else ""
+        nid_hint = node_id.strip() if isinstance(node_id, str) else ""
+
+        now = time.time()
+        with self._lock:
+            existing = self.nodes.get(pk)
+            if existing is not None:
+                if addr:
+                    existing.address = addr
+                if peer:
+                    existing.peer_addr = peer
+                if nid_hint and not existing.node_id:
+                    existing.node_id = nid_hint
+                existing.trust_score = trust_score
+                existing.last_seen = now
+                if is_val:
+                    existing.is_validator = True
+                    if not existing.validator_since:
+                        existing.validator_since = now
+                if (existing.trust_score >= TRUST_THRESHOLD_VALIDATOR
+                        and not existing.banned
+                        and not existing.is_validator):
+                    existing.is_validator = True
+                    if not existing.validator_since:
+                        existing.validator_since = now
+                existing.update_trust_level()
+                self._mark_dirty()
+                log.info(
+                    "[TrustNetwork] add_or_update_node: %s… atualizado "
+                    "(score=%.0f, is_validator=%s)",
+                    pk[:16], existing.trust_score, existing.is_validator,
+                )
+                return existing
+
+            n = NodeRecord(
+                node_id=nid_hint or pk,
+                address=addr or pk[:16],
+                public_key=pk,
+                peer_addr=peer,
+                trust_score=trust_score,
+                trust_level="new",
+                first_seen=now,
+                last_seen=now,
+                is_validator=is_val,
+                validator_since=(now if is_val else None),
+            )
+            if (trust_score >= TRUST_THRESHOLD_VALIDATOR
+                    and not is_val and not n.banned):
+                n.is_validator = True
+                n.validator_since = now
+            n.update_trust_level()
+            self.nodes[pk] = n
+            if n.node_id and n.node_id != pk and n.node_id not in self.nodes:
+                self.nodes[n.node_id] = n
+            self._mark_dirty()
+            log.info(
+                "[TrustNetwork] add_or_update_node: NOVO %s… "
+                "(score=%.0f, is_validator=%s)",
+                pk[:16], trust_score, n.is_validator,
+            )
+            return n
+
     def register_node(self, node_id: str, address: str = "",
                       public_key: str = "",
                       peer_addr: str = "") -> NodeRecord:
         """Registra (ou atualiza) um nó no trust.
-        
-        Aceita kwargs (auto.py, auto_trust_daemon.py) e positional
-        (sync_local_validator). O `node_id` é a pubkey (66 ou 64 hex)
-        ou um identificador arbitrário quando a pubkey ainda não é
-        conhecida (discovery).
-        
-        NÃO altera trust_score nem is_validator — use _adjust_score,
-        record_block_signed ou /api/wallet/integrate para promover.
+
+        [FIX v3.15.3] Valida tipos (isinstance) antes de .strip().
+        Antes, `register_node(pubkey, 500.0, True)` (do bug de
+        server.py) causava AttributeError: 'bool' has no attribute
+        'strip' em vez de mensagem clara.
         """
-        nid = (node_id or "").strip()
+        nid = (node_id or "").strip() if isinstance(node_id, str) else ""
         if not nid:
             raise ValueError("register_node: node_id vazio")
 
+        if not isinstance(public_key, str):
+            raise ValueError(
+                f"register_node: public_key deve ser str "
+                f"(recebido {type(public_key).__name__})")
+        if not isinstance(address, str):
+            raise ValueError(
+                f"register_node: address deve ser str "
+                f"(recebido {type(address).__name__})")
+        if not isinstance(peer_addr, str):
+            raise ValueError(
+                f"register_node: peer_addr deve ser str "
+                f"(recebido {type(peer_addr).__name__})")
+
         pk = (public_key or nid).strip().lower()
-        addr = (address or "").strip()
-        peer = (peer_addr or "").strip()
+        addr = address.strip()
+        peer = peer_addr.strip()
         now = time.time()
 
         with self._lock:
@@ -753,11 +888,6 @@ class TrustNetwork:
                 self._mark_dirty()
 
     def heartbeat(self, pubkey: str) -> None:
-        """Atualiza last_seen/connected de um nó existente. Idempotente.
-        
-        Chamado por heartbeat_self() e pelo TrustDaemon do main.py.
-        Não cria nó novo — use register_node() ou handle_ping() para isso.
-        """
         pk = (pubkey or "").strip().lower()
         if not pk:
             return
@@ -780,10 +910,6 @@ class TrustNetwork:
 
     def _adjust_score(self, pubkey: str, delta: float,
                       reason: str = "") -> None:
-        """Aplica delta de score, clamp em [MIN, MAX]. Não cria nó.
-        
-        Se o score cair a zero, marca como banido.
-        """
         pk = (pubkey or "").strip().lower()
         if not pk:
             return
@@ -807,38 +933,41 @@ class TrustNetwork:
                 )
             self._mark_dirty()
 
+    # ============================================================
+    # [FIX v3.15.3] Dedupe por n.public_key (não pelo dict key)
+    # ============================================================
     def get_top_validators(self, count: int = MAX_VALIDATORS) -> List[str]:
         """Top N validadores por trust_score. Não exige connected.
-        
-        Retorna lista de pubkeys em MINÚSCULAS. É a lista "quem pode
-        assinar". Usada por p2p_unified._handle_sign_block e
-        blockchain._get_trust_validators (fallback).
-        
-        Pode retornar [] se nenhum nó tiver is_validator=True.
+
+        [FIX v3.15.3] Deduplica por n.public_key (não pelo dict key).
+        Antes, um nó registrado via register_node com node_id !=
+        public_key (ex: IP como node_id) era retornado 2x — a chave
+        do dict E o IP. Depois, blockchain._get_trust_validators
+        passava a string "100.1.1.1:6001" para bytes.fromhex(),
+        que falhava silenciosamente (contém ':').
         """
         try:
             count = max(1, int(count))
         except (TypeError, ValueError):
             count = MAX_VALIDATORS
         with self._lock:
-            candidates = [
-                (pk, n.trust_score)
-                for pk, n in self.nodes.items()
-                if n.is_validator and not n.banned
-            ]
+            seen: Set[str] = set()
+            candidates: List = []
+            for pk, n in self.nodes.items():
+                if not n.is_validator or n.banned:
+                    continue
+                real_pk = (n.public_key or pk or "").strip().lower()
+                if not real_pk or real_pk in seen:
+                    continue
+                seen.add(real_pk)
+                candidates.append((real_pk, n.trust_score))
         candidates.sort(key=lambda x: x[1], reverse=True)
-        return [pk.lower() for pk, _ in candidates[:count]]
+        return [pk for pk, _ in candidates[:count]]
 
     def get_active_validators(self, count: int = MAX_VALIDATORS) -> List[str]:
         """Top N validadores ATIVOS (connected ou last_seen recente).
-        
-        Retorna lista de pubkeys em MINÚSCULAS. É a lista "quem conta
-        para o quórum agora". Usada por blockchain._get_trust_validators
-        como fonte primária.
-        
-        Pode retornar [] se todos os validadores estiverem offline — o
-        blockchain._get_active_validators() adiciona a SK local como
-        último recurso de bootstrap.
+
+        [FIX v3.15.3] Deduplica por n.public_key (não pelo dict key).
         """
         try:
             count = max(1, int(count))
@@ -847,18 +976,22 @@ class TrustNetwork:
         now = time.time()
         cutoff = now - ACTIVE_TTL_SECONDS
         with self._lock:
-            candidates = [
-                (pk, n.trust_score)
-                for pk, n in self.nodes.items()
-                if n.is_validator
-                and not n.banned
-                and (n.connected or n.last_seen >= cutoff)
-            ]
+            seen: Set[str] = set()
+            candidates: List = []
+            for pk, n in self.nodes.items():
+                if not n.is_validator or n.banned:
+                    continue
+                if not (n.connected or n.last_seen >= cutoff):
+                    continue
+                real_pk = (n.public_key or pk or "").strip().lower()
+                if not real_pk or real_pk in seen:
+                    continue
+                seen.add(real_pk)
+                candidates.append((real_pk, n.trust_score))
         candidates.sort(key=lambda x: x[1], reverse=True)
-        return [pk.lower() for pk, _ in candidates[:count]]
+        return [pk for pk, _ in candidates[:count]]
 
     def get_node(self, pubkey: str) -> Optional[NodeRecord]:
-        """Retorna o NodeRecord (ou None). Aceita pubkey ou node_id."""
         pk = (pubkey or "").strip().lower()
         if not pk:
             return None
@@ -866,7 +999,6 @@ class TrustNetwork:
             return self.nodes.get(pk)
 
     def status(self) -> dict:
-        """Snapshot para /health ou CLI."""
         with self._lock:
             nodes = len(self.nodes)
             validators = sum(1 for n in self.nodes.values() if n.is_validator)
@@ -895,7 +1027,6 @@ class TrustNetwork:
 
     def add_penalty(self, pubkey: str, reason: str,
                     value: float = 0.0) -> None:
-        """Aplica penalidade (negativa) e registra no histórico."""
         pk = (pubkey or "").strip().lower()
         if not pk:
             return
@@ -967,14 +1098,6 @@ class TrustNetwork:
                                "recompensa distribuída")
 
     def apply_decay(self) -> int:
-        """Decaimento diário de trust_score.
-        
-        TRUST_DECAY_DAILY por dia inteiro desde last_decay_time.
-        Origin pubkey é isenta. Retorna quantos nós foram afetados.
-        
-        NÃO é chamada automaticamente por _flush_loop(). O caller
-        (TrustDaemon do main.py, ou um cron) deve chamar periodicamente.
-        """
         now = time.time()
         with self._lock:
             elapsed = now - self.last_decay_time
@@ -1084,6 +1207,11 @@ class TrustNetwork:
                     json.dump(data, f, indent=2, ensure_ascii=False)
                 os.replace(tmp_main, data_file)
                 with self._lock:
+                    # [FIX v3.15.3] reseta _dirty também (antes só _dirty_local).
+                    # Sem isso, _dirty ficava True para sempre após qualquer
+                    # mudança — early-return do flush nunca disparava e
+                    # cliente reescrevia 240x/hora sem mudança real.
+                    self._dirty = False
                     self._dirty_local = False
                     self._last_flush = time.time()
             except Exception as e:
@@ -1115,6 +1243,20 @@ class TrustNetwork:
                 self._last_flush = time.time()
         except Exception as e:
             log.error("[TrustNetwork] flush falhou: %s", e)
+
+    def save(self) -> bool:
+        """[NEW v3.15.3] Alias de flush(). Compat com server.py::
+        _persist_trust que tenta "save", "save_to_disk", "persist", "_save".
+
+        Retorna True se persistiu (não verifica erro de I/O — só
+        confirma que flush() foi chamado sem exception).
+        """
+        try:
+            self.flush()
+            return True
+        except Exception as e:
+            log.debug("[TrustNetwork] save(): %s", e)
+            return False
 
     def shutdown(self) -> None:
         self._stop_flush.set()
