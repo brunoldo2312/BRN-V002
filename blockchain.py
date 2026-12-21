@@ -1,32 +1,22 @@
 """blockchain.py — Núcleo da Blockchain BRN
-Versão: 9.7.3 | Data: 14/12/2026
+Versão: 9.7.4 | Data: 21/12/2026
 ================================================================
-v9.7.3 (2026-12-14) — PERSISTÊNCIA E DIAGNÓSTICO:
-  [FIX] accept_block() agora verifica EXPLICITAMENTE que
-        self.db.height() avançou após apply_block_atomic().
-        Se o SQLite falhar silenciosamente (WAL/lock/disk), retorna
-        False com erro "BUG DE PERSISTÊNCIA" em vez de retornar True
-        e causar "salto de altura" no bloco seguinte.
-  [FIX] accept_block() é IDEMPOTENTE: se o bloco já existe no DB
-        com MESMO hash, retorna True (não é erro — é retry de
-        sync/manual). Se existe com hash DIFERENTE, retorna False
-        com "conflito".
-  [FIX] Removida a checagem redundante de "salto de altura" dentro
-        de _validate_validators_sig(). O validate_block() já garante
-        block["height"] == prev_height + 1 ANTES de chamar a função.
-        A checagem dupla produzia mensagem enganosa ("multi-sig:
-        salto de altura") quando o problema real era DB inconsistente.
-  [MELH] validate_block() loga o motivo exato quando prev_hash ou
-        altura falham, distinguindo os dois casos com contexto.
-  [KEEP] 100% do v9.7.2: manual_mining_gate (≥3 peers exatos),
-        CONSENSUS_STRICT_FROM_HEIGHT (6000), apply_block_atomic,
-        _count_synced_peers, _count_external_sigs, auto-wire,
-        PBFT opcional, checkpoints, quórum REQUIRE_ALL_SIGS.
+v9.7.4 (2026-12-21) — DIAGNÓSTICO DE PROPAGAÇÃO:
+  [FIX] _fire_block_mined() agora SEMPRE loga:
+        - warning quando cb is None (bloco não propaga)
+        - info quando cb executa com sucesso
+        - error quando cb lança exceção
+        Antes retornava silenciosamente em `cb is None`, deixando o
+        operador sem saber se o bloco foi minerado ou propagado.
+  [KEEP] 100% do v9.7.3: accept_block com verificação de persistência,
+        idempotência, validate_block detalhado, _validate_validators_sig
+        sem altura duplicada, manual_mining_gate, CONSENSUS_STRICT_FROM_HEIGHT,
+        apply_block_atomic, auto-wire, PBFT opcional, checkpoints.
 ================================================================
 """
 from __future__ import annotations
 
-__version__ = "9.7.3"
+__version__ = "9.7.4"
 
 import os
 import time
@@ -1204,14 +1194,6 @@ class Blockchain:
 
     def _validate_validators_sig(self, block: dict,
                                   validators: Optional[list] = None) -> tuple:
-        """[v9.7.3] Checagem de assinaturas de validadores.
-
-        A verificação de ALTURA (salto/fork) foi REMOVIDA daqui —
-        validate_block() já garante block["height"] == prev_height + 1
-        ANTES de chamar esta função. Manter a checagem dupla causava
-        mensagens enganosas ("multi-sig: salto de altura") quando o
-        problema real era DB inconsistente (bloco não persistido).
-        """
         try:
             bh = int(block.get("height", -1))
         except Exception:
@@ -1418,7 +1400,6 @@ class Blockchain:
                 else:
                     return False, "genesis nao corresponde ao esperado"
 
-        # [v9.7.3] Log detalhado quando prev_hash OU altura falham
         expected_prev = (prev_block["hash"] if prev_block
                          else self.db.tip_hash())
         if block["prev_hash"] != expected_prev:
@@ -1547,26 +1528,10 @@ class Blockchain:
 
         return True, "ok"
 
-    # ============================================================
-    # [v9.7.3] accept_block com VERIFICAÇÃO DE PERSISTÊNCIA
-    # ============================================================
     def accept_block(self, block: dict,
                      validators: Optional[list] = None) -> tuple:
-        """Valida, grava e aplica o bloco.
-
-        [v9.7.3] MUDANÇAS CRÍTICAS:
-          1. VERIFICAÇÃO DE PERSISTÊNCIA: depois de apply_block_atomic,
-             confirma que self.db.height() >= block["height"]. Se o
-             SQLite falhar silenciosamente, retorna False com erro
-             "BUG DE PERSISTÊNCIA" — não retorna True e deixa o
-             próximo bloco chegar como "salto de altura".
-          2. IDEMPOTENTE: se o bloco já existe no DB, retorna True
-             (não é erro — é retry de sync/manual). Antes retornava
-             False, forçando sync_manager a abortar o lote.
-        """
         expected_height = int(block["height"])
 
-        # 1. Idempotência: bloco já existe → sucesso silencioso
         try:
             existing = self.db.get_block(expected_height)
             if existing:
@@ -1582,13 +1547,11 @@ class Blockchain:
         except Exception:
             pass
 
-        # 2. Validação completa
         prev = self.db.get_block_by_hash(block["prev_hash"])
         ok, msg = self.validate_block(block, prev, validators=validators)
         if not ok:
             return False, msg
 
-        # 3. Persistência (atômica via apply_block_atomic, fallback loop)
         try:
             if hasattr(self.db, "apply_block_atomic"):
                 self.db.apply_block_atomic(block)
@@ -1602,7 +1565,6 @@ class Blockchain:
         except Exception as e:
             return False, f"Erro ao aplicar bloco #{expected_height}: {e}"
 
-        # 4. [v9.7.3] VERIFICAÇÃO EXPLÍCITA DE PERSISTÊNCIA
         try:
             new_height = int(self.db.height())
         except Exception as e:
@@ -1620,7 +1582,6 @@ class Blockchain:
                 f"sem erro mas DB está em #{new_height}. "
                 f"WAL/lock/disk issue? Rejeitando para evitar corrupção.")
 
-        # 5. Registra assinaturas no trust (best-effort)
         if self.trust_net is not None and expected_height > 0:
             try:
                 sigs = block.get("validators_sig", []) or []
@@ -1637,13 +1598,11 @@ class Blockchain:
             except Exception as e:
                 log.debug("[accept_block] record_block_signed: %s", e)
 
-        # 6. Checkpoint automático + assinatura (best-effort)
         if (BRN_CHECKPOINT_AUTO_HEIGHT > 0
                 and expected_height == BRN_CHECKPOINT_AUTO_HEIGHT):
             _create_auto_checkpoint(block)
         _maybe_sign_checkpoint(block)
 
-        # 7. Contratos (side-effects fora do DB de UTXO)
         for i, t in enumerate(block["transactions"]):
             if i == 0:
                 continue
@@ -1664,14 +1623,37 @@ class Blockchain:
             block["auth_tag"] = tag
         return block
 
+    # ============================================================
+    # [FIX v9.7.4] _fire_block_mined com LOGGING OBRIGATÓRIO
+    # ============================================================
     def _fire_block_mined(self, block: dict) -> None:
+        """Chama callback de propagação com LOG obrigatório.
+
+        [FIX v9.7.4] Antes retornava silenciosamente quando
+        cb is None — operador não sabia se bloco propagou ou não.
+        Agora:
+          - cb is None        → log WARNING (não propaga)
+          - cb executa OK     → log INFO (propagou)
+          - cb lança exceção  → log ERROR (falha)
+        """
+        h = block.get("height", "?")
         cb = self.on_block_mined
         if cb is None:
+            log.warning(
+                "[BLOCK-MINED] #%s minerado mas on_block_mined=None — "
+                "NÃO será propagado! Verificar main._setup_broadcast "
+                "e se p2p_unified tem broadcast_block.",
+                h)
             return
         try:
-            cb(block)
+            result = cb(block)
+            log.info(
+                "[BLOCK-MINED] #%s propagado via %s (retorno=%r)",
+                h, getattr(cb, "__name__", cb), result)
         except Exception as e:
-            print(f"[on_block_mined] callback falhou: {e}")
+            log.error(
+                "[BLOCK-MINED] #%s propagação FALHOU: %s: %s",
+                h, type(e).__name__, e)
 
     def _collect_signatures(self, block: dict,
                              validators: Optional[list] = None) -> list:
