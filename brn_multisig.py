@@ -1,41 +1,34 @@
-"""brn_multisig.py — Coletor de assinaturas (Multi-Sig) do BRN (v2.4)
+"""brn_multisig.py — Coletor de assinaturas (Multi-Sig) do BRN (v2.5)
 ================================================================
-v2.4 (2026-11-13) — FIX #4301 (0 assinaturas / quórum não atinge):
-  [FIX CRÍTICO] Timeout alinhado com blockchain.SIG_COLLECT_TIMEOUT.
-        Antes: build_collector usava timeout=15s internamente e
-        as_completed(timeout=timeout+2)=17s, mas _collect_signatures
-        em blockchain.py usa _fut.result(timeout=SIG_COLLECT_TIMEOUT)
-        = 10s. Resultado: o coletor era CANCELADO antes de retornar,
-        o extra virava [] e o bloco ia com 1/N assinaturas. O #4301
-        "tem 0. Faltam: 02eeec..., 03244d..., 03b992d..." era isso.
-        Agora o budget interno é min(user_timeout, SIG_COLLECT_TIMEOUT-2).
-  [FIX] sign_block msg agora inclui _chain e _port, igual ao
-        test_sign_local.py e sync_manual.py. Sem isso o peer pode
-        recusar por chain_id mismatch.
-  [FIX] Peers com pubkey desconhecida (discovery sem public_key)
-        NÃO são mais pulados. Pedimos de qualquer forma, e a
-        verificação contra active_validators acontece no retorno.
-  [FIX] ensure_multisig agora REINSTALA o collector se já existe
-        (antes early-return True deixava collector antigo morto no
-        chain mesmo se p2p tivesse sido trocado).
-  [FIX] build_collector lê p2p de chain.p2p DINAMICAMENTE a cada
-        chamada. Antes capturava p2p em closure, então um restart
-        do P2PManager deixava o collector apontando para o p2p morto.
-  [NEW] _resolve_collector_budget(): prioriza env BRN_SIG_COLLECT_TIMEOUT
-        e respeita o valor passado, cap no (SIG_COLLECT_TIMEOUT - 2).
-  [NEW] log INFO explícito com N peers perguntados, N responderam,
-        N sigs válidas, tempo total. Fica claro no log o motivo de
-        um bloco sair com menos sigs que o esperado.
-  [KEEP] API pública idêntica: build_collector(chain, wallet, p2p,
-        timeout), ensure_multisig(chain, wallet, p2p, trust, logger),
-        status(chain).
-  [KEEP] test_pool_signing.py e server.py continuam funcionando sem
-        mudança.
+v2.5 (2026-12-23) — FIX CRÍTICO DE IMPORTAÇÃO:
+  [FIX CRÍTICO] `from p2p_unified import P2PClient, CHAIN_ID` —
+        CHAIN_ID nunca existiu em p2p_unified.py (nem v6.7.16
+        nem v6.7.17). O ImportError caía no except e retornava {}
+        para TODOS os peers — zero assinaturas coletadas.
+        Este era o bug #4301 que o v2.4 afirmava corrigir, mas
+        introduzia outro: `from p2p_unified import CHAIN_ID` é
+        fatal mesmo em v6.7.17.
+        FIX: import separado do P2PClient + CHAIN_ID com fallback
+        `os.environ.get("BRN_CHAIN_ID", "mainnet")`.
+  [FIX] Log de warning (não debug) quando p2p_unified falta —
+        operador não vê o motivo real do quorum falhar.
+  [FIX] _send_sign_request agora detecta retorno não-tupla
+        (compat com P2PClient de versões antigas que retornavam
+        dict direto).
+  [KEEP] 100% do v2.4: budget alignment com SIG_COLLECT_TIMEOUT,
+        reinstall em ensure_multisig, peers descobertos sem pk
+        incluídos, sign_block com _chain + _port, log detalhado
+        (n perguntados / n responderam / n sigs válidas / ms).
+
+API pública idêntica:
+  build_collector(chain, wallet, p2p, timeout)
+  ensure_multisig(chain, wallet, p2p, trust, logger)
+  status(chain)
 ================================================================
 """
 from __future__ import annotations
 
-__version__ = "2.4"
+__version__ = "2.5"
 
 import logging
 import os
@@ -44,6 +37,7 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutTimeout, a
 from typing import Callable, List, Optional
 
 log = logging.getLogger("multisig")
+
 
 # Timeout do blockchain.py (o "outro lado"). Tem que ser LIDO do
 # mesmo env que blockchain.py lê, senão divergimos de novo.
@@ -72,14 +66,82 @@ def _resolve_collector_budget(user_timeout: Optional[float]) -> float:
     return max(0.5, min(ut, ceiling))
 
 
+# ============================================================
+# [FIX v2.5] Resolução segura de P2PClient e CHAIN_ID
+# ============================================================
+_P2P_CLIENT = None
+_CHAIN_ID_CACHE: Optional[str] = None
+_P2P_IMPORT_ERROR_LOGGED = False
+
+
+def _resolve_p2p_client():
+    """Retorna p2p_unified.P2PClient ou None. Cacheia após sucesso."""
+    global _P2P_CLIENT, _P2P_IMPORT_ERROR_LOGGED
+    if _P2P_CLIENT is not None:
+        return _P2P_CLIENT
+    try:
+        from p2p_unified import P2PClient as _PC
+        _P2P_CLIENT = _PC
+        return _PC
+    except ImportError as e:
+        if not _P2P_IMPORT_ERROR_LOGGED:
+            _P2P_IMPORT_ERROR_LOGGED = True
+            log.warning(
+                "[multisig] p2p_unified.P2PClient indisponível: %s — "
+                "coleta de assinaturas de peers DESATIVADA "
+                "(só assinatura local será coletada)", e,
+            )
+        return None
+    except Exception as e:
+        if not _P2P_IMPORT_ERROR_LOGGED:
+            _P2P_IMPORT_ERROR_LOGGED = True
+            log.warning("[multisig] erro importando P2PClient: %s", e)
+        return None
+
+
+def _resolve_chain_id() -> str:
+    """[FIX v2.5] CHAIN_ID do p2p_unified OU env BRN_CHAIN_ID OU 'mainnet'.
+
+    p2p_unified v6.7.16 e v6.7.17 NÃO exportam CHAIN_ID — antes,
+    o `from p2p_unified import CHAIN_ID` causava ImportError e
+    zerava a coleta. Agora usa fallback gracioso.
+    """
+    global _CHAIN_ID_CACHE
+    if _CHAIN_ID_CACHE is not None:
+        return _CHAIN_ID_CACHE
+
+    # 1. Tenta p2p_unified.CHAIN_ID (versões antigas que tinham)
+    try:
+        from p2p_unified import CHAIN_ID as _CID
+        if _CID:
+            _CHAIN_ID_CACHE = str(_CID)
+            return _CHAIN_ID_CACHE
+    except ImportError:
+        pass
+    except Exception:
+        pass
+
+    # 2. Fallback: env BRN_CHAIN_ID (padrão do trust_network.py)
+    try:
+        cid = os.environ.get("BRN_CHAIN_ID", "mainnet").strip()
+        if cid:
+            _CHAIN_ID_CACHE = cid
+            return cid
+    except Exception:
+        pass
+
+    # 3. Último recurso
+    _CHAIN_ID_CACHE = "mainnet"
+    return _CHAIN_ID_CACHE
+
+
 def _send_sign_request(ip: str, port: int, block: dict, timeout: float) -> dict:
     """Envia sign_block com _chain e _port (obrigatório para p2p_unified)."""
-    try:
-        from p2p_unified import P2PClient, CHAIN_ID
-    except Exception as e:
-        log.debug("[multisig] p2p_unified indisponível: %s", e)
+    P2PClient = _resolve_p2p_client()
+    if P2PClient is None:
         return {}
 
+    chain_id = _resolve_chain_id()
     try:
         p2p_port = int(os.environ.get("BRN_P2P_PORT", "6001"))
     except (TypeError, ValueError):
@@ -88,15 +150,22 @@ def _send_sign_request(ip: str, port: int, block: dict, timeout: float) -> dict:
     msg = {
         "type": "sign_block",
         "block": block,
-        "_chain": CHAIN_ID,
+        "_chain": chain_id,
         "_port": p2p_port,
     }
     try:
-        resp, _lat = P2PClient.send_message(ip, port, msg, timeout=timeout)
-        return resp or {}
+        resp_pair = P2PClient.send_message(ip, port, msg, timeout=timeout)
     except Exception as e:
-        log.debug("[multisig] send %s:%d falhou: %s", ip, port, e)
+        log.debug("[multisig] send %s:%d exception: %s", ip, port, e)
         return {}
+
+    # [FIX v2.5] P2PClient v6.7.17 retorna tupla (dict, latency_ms).
+    # Compatibilidade com versões antigas que retornavam dict direto.
+    if isinstance(resp_pair, tuple) and len(resp_pair) >= 1:
+        resp = resp_pair[0]
+    else:
+        resp = resp_pair
+    return resp if isinstance(resp, dict) else {}
 
 
 def _split_addr(addr: str) -> tuple:
@@ -160,6 +229,9 @@ def _list_peers_for_collector(chain, active_validators: set) -> List[tuple]:
         except Exception as e:
             log.debug("[multisig] listar_peers falhou: %s", e)
             return out
+
+    if not rows:
+        return out
 
     for p in rows:
         if not isinstance(p, dict):
@@ -247,7 +319,17 @@ def build_collector(chain, wallet, p2p=None, timeout: Optional[float] = None
             log.debug("[multisig] nenhum peer conhecido — só assinatura local")
             return sigs
 
-        # 4. Pergunta em paralelo (budget interno respeitado)
+        # 4. Verifica que P2PClient está disponível (evita trabalho
+        #    inútil se o módulo não carregou)
+        if _resolve_p2p_client() is None:
+            log.warning(
+                "[multisig] P2PClient indisponível — %d peer(s) NÃO "
+                "serão perguntados (apenas assinatura local coleta)",
+                len(peers),
+            )
+            return sigs
+
+        # 5. Pergunta em paralelo (budget interno respeitado)
         try:
             from blockchain import verify_block_signature
         except Exception as e:
@@ -295,9 +377,6 @@ def build_collector(chain, wallet, p2p=None, timeout: Optional[float] = None
                         )
                         continue
                     if active_validators and pk not in active_validators:
-                        # peer assinou mas não é validador ativo do nosso
-                        # set — blockchain.py rejeitaria de qualquer
-                        # forma; descartamos aqui e logamos.
                         rejected_foreign += 1
                         log.debug(
                             "[multisig] %s assinou mas não é validador "
@@ -376,10 +455,12 @@ def ensure_multisig(chain, wallet, p2p=None, trust=None, logger=None) -> bool:
         return False
 
     n_peers = len(_list_peers_for_collector(chain, set()))
+    p2p_ok = _resolve_p2p_client() is not None
     L.info(
         "[multisig] collector INSTALADO (%d peer(s) conhecido(s), "
-        "budget=%.1fs)",
+        "budget=%.1fs, P2PClient=%s)",
         n_peers, _resolve_collector_budget(None),
+        "OK" if p2p_ok else "AUSENTE",
     )
     return True
 
@@ -395,6 +476,8 @@ def status(chain) -> dict:
         "sign_collector_installed": has_collector,
         "local_sk_installed": has_sk,
         "p2p_attached": p2p is not None,
+        "p2p_client_available": _resolve_p2p_client() is not None,
+        "chain_id": _resolve_chain_id(),
         "peers_known": n_peers,
         "budget_s": _resolve_collector_budget(None),
         "outer_timeout_s": _blockchain_sig_timeout(),
@@ -429,7 +512,19 @@ if __name__ == "__main__":
     assert _split_addr("nope") == ("", 0)
     print("  [ok] _split_addr")
 
-    # 3. ensure_multisig instala (e reinstala)
+    # 3. [NEW v2.5] CHAIN_ID fallback
+    cid = _resolve_chain_id()
+    assert cid, "CHAIN_ID não pode ser vazio"
+    print(f"  [ok] CHAIN_ID resolvido: {cid}")
+
+    # 4. [NEW v2.5] P2PClient resolve (pode estar ausente se p2p_unified não existir)
+    p2pc = _resolve_p2p_client()
+    if p2pc is not None:
+        print(f"  [ok] P2PClient disponível: {p2pc}")
+    else:
+        print(f"  [info] P2PClient indisponível (p2p_unified ausente?)")
+
+    # 5. ensure_multisig instala (e reinstala)
     class FakeChain:
         def __init__(self):
             self._sign_collector = None
@@ -453,7 +548,7 @@ if __name__ == "__main__":
         "reinstall deveria substituir o collector"
     print("  [ok] ensure_multisig instala + reinstala")
 
-    # 4. status
+    # 6. status
     st = status(ch)
     assert st["sign_collector_installed"] is True
     assert st["local_sk_installed"] is True
