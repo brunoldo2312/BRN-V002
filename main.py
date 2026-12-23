@@ -1,23 +1,42 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""main.py — Entrypoint do nó BRN (v13.9.29)
+"""main.py — Entrypoint do nó BRN (v13.9.30)
 ================================================================
-v13.9.29 (2026-12-19) — P2P COMPATÍVEL COM v6.7.16:
-  [FIX] _setup_p2p detecta assinatura real do p2p_unified:
-        P2PManager(chain, trust_net, port) em vez de
-        P2PManager(chain, node_id_priv=, tcp_port=).
-  [FIX] Se o p2p tem start_server()/accept_loop()/discovery_loop(),
-        main.py chama cada um como thread (p2p_unified v6.7.16 não
-        tem start() unificado).
-  [FIX] Bootstrap peers são adicionados via p2p.add_discovered_peer().
-  [FIX] _wallet_watchdog_loop: guard defensivo para p2p sem .discovery.
-  [FIX] _peer_healer_loop: guard para p2p sem P2PClient.
-  [KEEP] 100% do v13.9.28.
+v13.9.30 (2026-12-23) — AUTO-PROMOTE SK + PEER DISCOVERY MULTI-SOURCE:
+  [NEW] _ensure_local_validator_promoted(): promove automaticamente
+        a SK local no trust (is_validator=True, trust_score=1000,
+        trust_level=validator, connected=True) após _install_sk.
+        ANTES era necessário rodar `validator_manager.py --promote`
+        manualmente. Sem isso, get_active_validators() ficava vazio
+        e o nó não conseguia entrar em consenso.
+        É chamado dentro de _auto_configure() (3s após boot) sempre
+        que SK existir e trust estiver injetado.
+
+  [NEW] _read_all_peer_sources(): lê peers de 4 fontes e retorna
+        lista dedupada:
+          1. BRN_BOOTSTRAP_PEERS (env)
+          2. bootstrap_peers.json (arquivo)
+          3. peers_discovered.json (arquivo — NOVO!)
+          4. auto_discovery.get_tailscale_peers() (runtime)
+        Antes só lia as fontes 1 e 2. Se o operador tinha
+        peers_discovered.json com peers válidos mas NÃO os listou
+        no .env, eles eram ignorados.
+
+  [NEW] --auto-mine CLI arg (força auto-mine mesmo sem ser origin
+        e sem BRN_AUTO_MINE=1 no env).
+
+  [FIX] _peer_healer_loop(): se P2PClient não existir em
+        p2p_unified.py (v6.7.16 não tem), usa HTTP GET
+        /api/status como fallback. Antes, o healer inteiro era
+        silenciosamente desativado (return cedo), deixando a
+        tabela peers do SQLite vazia para sempre.
+
+  [KEEP] 100% do v13.9.29: setup multi-process, fast-sync,
+        HTTP-sync fallback, wallet watchdog, explorer, GUI/web,
+        _setup_broadcast com broadcast_block.
 ================================================================
 """
 from __future__ import annotations
 
-__version__ = "13.9.29"
+__version__ = "13.9.30"
 
 import argparse
 import hashlib
@@ -38,8 +57,8 @@ os.chdir(BASE_DIR)
 try:
     from version import VERSION, BUILD_DATE
 except ImportError:
-    VERSION = "13.9.29"
-    BUILD_DATE = "2026-12-19"
+    VERSION = "13.9.30"
+    BUILD_DATE = "2026-12-23"
 
 try:
     from isolation_detector import IsolationDetector
@@ -102,6 +121,8 @@ def parse_args():
     p.add_argument("--no-interactive", action="store_true")
     p.add_argument("--no-p2p", action="store_true")
     p.add_argument("--no-explorer", action="store_true")
+    p.add_argument("--auto-mine", action="store_true",
+                   help="Força auto-mine mesmo sem ser origin")
     p.add_argument("--db", metavar="PATH", default=None)
     p.add_argument("--web-port", type=int, default=None)
     p.add_argument("--p2p-port", type=int, default=None)
@@ -221,6 +242,7 @@ def _maybe_enable_fast_sync(fast_sync_until: int, args) -> None:
         return
 
     cli_explicit = getattr(args, "fast_sync_until", None) is not None
+
     def _should_set(key: str) -> bool:
         if cli_explicit:
             return True
@@ -298,9 +320,279 @@ def _verify_validators_synced(chain, min_validators: int = 1,
 
 
 # ============================================================
-# PEER HEALER (guard: só roda se P2PClient existir)
+# [NEW v13.9.30] AUTO-PROMOTE SK
+# ============================================================
+def _ensure_local_validator_promoted(chain, trust, log) -> dict:
+    """Auto-promove a SK local no trust.
+
+    Equivalente a rodar `validator_manager.py --promote`, mas feito
+    automaticamente em _auto_configure (3s após boot) sempre que
+    houver SK instalada e trust injetado.
+
+    Sem isso, o nó local fica em trust com is_validator=False —
+    get_active_validators() retorna [] (a não ser pela adição
+    automática da própria SK em blockchain._get_active_validators),
+    e o consenso/validação de blocos falha.
+
+    Executa:
+      1. Lê pubkey da chain._local_validator_sk
+      2. Se nó não está no trust, registra (sync_local_validator)
+      3. Se está no trust mas is_validator=False, promove:
+         - is_validator = True
+         - trust_score = max(score, 1000.0)
+         - trust_level = "validator"
+         - connected = True
+         - last_seen = now
+         - last_connect_time = now
+         - validator_since = now (se não existia)
+      4. Persiste (trust.flush() ou save() ou save_to_disk())
+
+    Retorna dict:
+      {
+        "promoted": bool,       # True se promoveu agora
+        "already": bool,        # True se já era validator
+        "pubkey": str,          # pubkey local
+        "reason": str,          # motivo/diagnóstico
+        "persisted": bool,      # True se flush()/save() funcionou
+      }
+    """
+    out = {"promoted": False, "already": False,
+           "pubkey": "", "reason": "", "persisted": False}
+
+    if chain is None:
+        out["reason"] = "chain ausente"
+        return out
+    if trust is None:
+        out["reason"] = "trust ausente"
+        return out
+
+    sk = getattr(chain, "_local_validator_sk", None)
+    if sk is None:
+        out["reason"] = "SK local não instalada em chain._local_validator_sk"
+        return out
+
+    try:
+        local_pk = (getattr(sk, "pub_hex", "") or "").lower()
+        local_addr = getattr(sk, "address", "") or ""
+    except Exception as e:
+        out["reason"] = f"SK inválida: {e}"
+        return out
+
+    if not local_pk:
+        out["reason"] = "pubkey local vazia"
+        return out
+    out["pubkey"] = local_pk
+
+    now = time.time()
+    nodes = getattr(trust, "nodes", None)
+    if nodes is None:
+        out["reason"] = "trust.nodes ausente"
+        return out
+
+    node = nodes.get(local_pk) or nodes.get(local_pk.upper())
+    if node is None:
+        # tenta case-insensitive
+        for k, v in nodes.items():
+            if (getattr(v, "public_key", "") or "").lower() == local_pk:
+                node = v
+                break
+
+    if node is None:
+        # Registra no trust
+        try:
+            if hasattr(trust, "sync_local_validator"):
+                trust.sync_local_validator(local_pk, local_addr, "")
+            elif hasattr(trust, "register_node"):
+                trust.register_node(local_pk, local_addr, local_pk, "")
+            node = (nodes.get(local_pk)
+                    or nodes.get(local_pk.upper()))
+            if node is None:
+                for k, v in nodes.items():
+                    if (getattr(v, "public_key", "") or "").lower() == local_pk:
+                        node = v
+                        break
+        except Exception as e:
+            out["reason"] = f"sync_local_validator falhou: {e}"
+            return out
+
+    if node is None:
+        out["reason"] = "nó não ficou no trust após register"
+        return out
+
+    # Já é validator?
+    already_val = bool(getattr(node, "is_validator", False))
+    current_score = float(getattr(node, "trust_score", 0) or 0)
+
+    if already_val and current_score >= 500:
+        # Já era — só atualiza last_seen/connected
+        try:
+            node.last_seen = now
+            node.connected = True
+            node.last_connect_time = now
+        except Exception:
+            pass
+        out["already"] = True
+        out["reason"] = "já era validator"
+        return out
+
+    # Promove
+    try:
+        node.is_validator = True
+        node.trust_score = max(current_score, 1000.0)
+        node.trust_level = "validator"
+        node.connected = True
+        node.last_seen = now
+        node.last_connect_time = now
+        if not getattr(node, "validator_since", None):
+            node.validator_since = now
+    except Exception as e:
+        out["reason"] = f"promote falhou: {e}"
+        return out
+
+    out["promoted"] = True
+    out["reason"] = "promovido"
+    log.info("[AUTO-PROMOTE] SK %s… promovida no trust: "
+             "is_validator=True score=1000.0 trust_level=validator",
+             local_pk[:16])
+
+    # Persiste
+    for name in ("flush", "save", "save_to_disk", "persist", "_save"):
+        m = getattr(trust, name, None)
+        if not callable(m):
+            continue
+        try:
+            m()
+            out["persisted"] = True
+            log.info("[AUTO-PROMOTE] trust.%s() OK — persistido", name)
+            break
+        except Exception as e:
+            log.debug("[AUTO-PROMOTE] trust.%s: %s", name, e)
+
+    if not out["persisted"]:
+        log.warning("[AUTO-PROMOTE] trust não persistiu — "
+                    "is_validator=True vale só em memória até reiniciar")
+
+    return out
+
+
+# ============================================================
+# [NEW v13.9.30] PEER DISCOVERY MULTI-SOURCE
+# ============================================================
+def _read_all_peer_sources() -> list:
+    """Lê peers de TODAS as fontes disponíveis e devolve lista dedupada.
+
+    Fontes (ordem, primeira ocorrência vence):
+      1. BRN_BOOTSTRAP_PEERS (env)
+      2. bootstrap_peers.json (arquivo)
+      3. peers_discovered.json (arquivo — peers descobertos)
+      4. auto_discovery.get_tailscale_peers() (runtime)
+
+    Cada peer pode vir como:
+      - "ip:port" (formato bootstrap)
+      - "ip" (só IP; usa porta 6001 default)
+      - "http://ip:port" (URL completa; porta extraída)
+      - "ip:port/scheme" (ignora scheme)
+
+    Retorna lista de "ip:port" únicos, sem loopback (127.*,
+    0.0.0.0, localhost, ::1).
+    """
+    seen = set()
+    out = []
+    default_p2p_port = int(os.environ.get("BRN_P2P_PORT", "6001") or "6001")
+
+    def _add(item):
+        if item is None:
+            return
+        s = str(item).strip()
+        if not s:
+            return
+        # Strip http(s)://
+        for pfx in ("http://", "https://"):
+            if s.startswith(pfx):
+                s = s[len(pfx):]
+                break
+        # Strip query string
+        if "?" in s:
+            s = s.split("?", 1)[0]
+        # Strip path/scheme suffix
+        if "/" in s:
+            s = s.split("/", 1)[0]
+        # Default port if missing
+        if ":" not in s:
+            s = f"{s}:{default_p2p_port}"
+        s = s.strip()
+        # Reject loopback
+        try:
+            ip = s.rsplit(":", 1)[0]
+        except Exception:
+            return
+        if ip in ("127.0.0.1", "0.0.0.0", "localhost", "::1"):
+            return
+        if not ip or len(ip) > 255:
+            return
+        if s not in seen:
+            seen.add(s)
+            out.append(s)
+
+    # 1. env: BRN_BOOTSTRAP_PEERS
+    env_bp = os.environ.get("BRN_BOOTSTRAP_PEERS", "").strip()
+    if env_bp:
+        for item in env_bp.split(","):
+            _add(item)
+
+    # 2. bootstrap_peers.json
+    p = BASE_DIR / "bootstrap_peers.json"
+    if p.exists():
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                for item in data:
+                    _add(item)
+            elif isinstance(data, dict) and "peers" in data:
+                for item in (data["peers"] or []):
+                    _add(item)
+        except Exception:
+            pass
+
+    # 3. peers_discovered.json (NOVO!)
+    p2 = BASE_DIR / "peers_discovered.json"
+    if p2.exists():
+        try:
+            data = json.loads(p2.read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                for item in data:
+                    _add(item)
+            elif isinstance(data, dict):
+                for item in data.keys():
+                    _add(item)
+        except Exception:
+            pass
+
+    # 4. auto_discovery (tailscale runtime)
+    try:
+        from auto_discovery import get_tailscale_peers
+        for item in (get_tailscale_peers() or []):
+            _add(item)
+    except ImportError:
+        pass
+    except Exception:
+        pass
+
+    return out
+
+
+# ============================================================
+# PEER HEALER (com fallback HTTP se P2PClient ausente)
 # ============================================================
 def _peer_healer_loop(chain, p2p, stop_evt: threading.Event, interval: int = 15):
+    """Atualiza tabela peers do SQLite periodicamente.
+
+    [FIX v13.9.30] Se P2PClient não existir em p2p_unified.py
+    (v6.7.16 não tem), usa HTTP GET /api/status como fallback.
+    Antes o healer inteiro era silenciosamente desativado (return
+    cedo) — deixando a tabela `peers` vazia e bloqueando
+    _verify_validators_synced (que exige ≥1 peer no DB).
+    """
     log = logging.getLogger("main")
     log.info("[Peer-Healer] iniciado (interval=%ds)", interval)
     if not p2p:
@@ -309,13 +601,34 @@ def _peer_healer_loop(chain, p2p, stop_evt: threading.Event, interval: int = 15)
     if not hasattr(chain.db, "upsert_peer"):
         log.info("[Peer-Healer] db sem upsert_peer — inativo")
         return
+
+    # Detecta P2PClient; se ausente, usa HTTP
+    _has_client = False
     try:
-        from p2p_unified import P2PClient
+        from p2p_unified import P2PClient  # noqa: F401
         _has_client = True
+        log.info("[Peer-Healer] usando P2PClient (p2p_unified)")
     except ImportError:
-        log.info("[Peer-Healer] p2p_unified sem P2PClient — healer inativo "
-                 "(sync só via HTTP)")
-        return
+        log.info("[Peer-Healer] p2p_unified sem P2PClient — "
+                 "usando HTTP GET /api/status como fallback")
+
+    def _probe_via_http(ip: str, timeout: float = 2.0):
+        if not _HAS_REQUESTS:
+            return None
+        for port in (5000,):
+            try:
+                r = _requests.get(f"http://{ip}:{port}/api/status",
+                                   timeout=timeout)
+                if r.status_code == 200:
+                    data = r.json()
+                    return {
+                        "height": int(data.get("height", 0) or 0),
+                        "tip_hash": data.get("tip_hash", ""),
+                        "version": data.get("version", ""),
+                    }
+            except Exception:
+                continue
+        return None
 
     while not stop_evt.wait(interval):
         try:
@@ -332,20 +645,39 @@ def _peer_healer_loop(chain, p2p, stop_evt: threading.Event, interval: int = 15)
                     continue
                 try:
                     port = int(port_s)
-                    resp, _ = P2PClient.send_message(
-                        ip, port, {"type": "get_chain_height"}, timeout=3.0)
-                    if resp:
-                        h = int(resp.get("height", 0) or 0)
-                        if h >= 0:
-                            chain.db.upsert_peer(
-                                node_id=p.get("node_id") or addr,
-                                address=addr,
-                                genesis_hash=p.get("genesis_hash") or "",
-                                version=p.get("version") or "?",
-                                height=h,
-                                is_miner=bool(p.get("is_miner", False)),
-                                public_key=p.get("public_key") or "",
-                            )
+                    h_val = None
+                    tip = ""
+                    ver = p.get("version", "?") or "?"
+
+                    if _has_client:
+                        try:
+                            from p2p_unified import P2PClient
+                            resp, _ = P2PClient.send_message(
+                                ip, port,
+                                {"type": "get_chain_height"},
+                                timeout=3.0)
+                            if resp:
+                                h_val = int(resp.get("height", 0) or 0)
+                        except Exception:
+                            h_val = None
+
+                    if h_val is None:
+                        h_resp = _probe_via_http(ip, timeout=2.0)
+                        if h_resp:
+                            h_val = h_resp.get("height", 0)
+                            tip = h_resp.get("tip_hash", "")
+                            ver = h_resp.get("version", ver) or ver
+
+                    if h_val is not None and h_val >= 0:
+                        chain.db.upsert_peer(
+                            node_id=p.get("node_id") or addr,
+                            address=addr,
+                            genesis_hash=p.get("genesis_hash") or "",
+                            version=ver,
+                            height=h_val,
+                            is_miner=bool(p.get("is_miner", False)),
+                            public_key=p.get("public_key") or "",
+                        )
                 except Exception as e:
                     log.debug("[Peer-Healer] ping %s: %s", addr, e)
         except Exception as e:
@@ -471,13 +803,11 @@ def _setup_trust(chain, node_id_priv, is_origin: bool):
 
 
 def _setup_p2p(chain, node_id_priv, p2p_port: int):
-    """[v13.9.29] Compatível com p2p_unified v6.7.16.
+    """Compatível com p2p_unified v6.7.16.
 
-    Assinatura real do p2p_unified.py v6.7.16:
-        P2PManager(chain, trust_net, port=DEFAULT_PORT)
-
-    Não tem start() — tem start_server() + accept_loop() + discovery_loop()
-    como threads separadas. main.py v13.9.29 inicia cada thread aqui.
+    [FIX v13.9.30] Usa _read_all_peer_sources() em vez de só
+    BRN_BOOTSTRAP_PEERS + bootstrap_peers.json. Adiciona também
+    peers do peers_discovered.json e do auto_discovery (tailscale).
     """
     log = logging.getLogger("main")
     try:
@@ -488,9 +818,7 @@ def _setup_p2p(chain, node_id_priv, p2p_port: int):
 
     trust = getattr(chain, "trust_net", None)
     p2p = None
-    used_sig = ""
 
-    # Variantes: (chain, trust_net, port) é o mais comum
     variants = [
         ("chain, trust, port", lambda: P2PManager(chain, trust, p2p_port)),
         ("chain, trust_net=, port=", lambda: P2PManager(chain, trust_net=trust, port=p2p_port)),
@@ -500,7 +828,6 @@ def _setup_p2p(chain, node_id_priv, p2p_port: int):
     for label, fn in variants:
         try:
             p2p = fn()
-            used_sig = label
             log.info("[p2p] P2PManager instanciado: %s", label)
             break
         except TypeError as e:
@@ -511,8 +838,7 @@ def _setup_p2p(chain, node_id_priv, p2p_port: int):
             continue
 
     if p2p is None:
-        log.error("[p2p] não consegui instanciar P2PManager (todas as "
-                  "assinaturas falharam)")
+        log.error("[p2p] não consegui instanciar P2PManager")
         return None
 
     try:
@@ -520,23 +846,20 @@ def _setup_p2p(chain, node_id_priv, p2p_port: int):
     except Exception as e:
         log.warning("[p2p] chain.set_p2p falhou: %s", e)
 
-    # Carrega bootstrap peers via add_discovered_peer (p2p v6.7.16)
-    bootstrap = (os.environ.get("BRN_BOOTSTRAP_PEERS", "").strip()
-                 or _read_bootstrap_json().strip())
-    if bootstrap and hasattr(p2p, "add_discovered_peer"):
+    # [FIX v13.9.30] Lê TODAS as fontes de peers
+    peer_list = _read_all_peer_sources()
+    if peer_list and hasattr(p2p, "add_discovered_peer"):
         n = 0
-        for addr in bootstrap.split(","):
-            addr = addr.strip()
-            if addr and ":" in addr:
-                try:
-                    p2p.add_discovered_peer(addr)
-                    n += 1
-                except Exception as e:
-                    log.debug("[p2p] add_discovered_peer(%s): %s", addr, e)
-        log.info("[p2p] %d peer(s) do bootstrap adicionados", n)
+        for addr in peer_list:
+            try:
+                p2p.add_discovered_peer(addr)
+                n += 1
+            except Exception as e:
+                log.debug("[p2p] add_discovered_peer(%s): %s", addr, e)
+        log.info("[p2p] %d peer(s) adicionados do bootstrap multi-source: %s",
+                 n, ", ".join(peer_list[:5]) + ("..." if len(peer_list) > 5 else ""))
 
-    # Inicia o "start": no v6.7.16 é start_server() + threads separadas.
-    # Se for uma versão que tem start() unificado, usa ele.
+    # Inicia o servidor
     if hasattr(p2p, "start_server"):
         try:
             p2p.start_server()
@@ -544,7 +867,6 @@ def _setup_p2p(chain, node_id_priv, p2p_port: int):
         except Exception as e:
             log.error("[p2p] start_server falhou: %s", e)
             return None
-        # accept_loop em thread
         if hasattr(p2p, "accept_loop"):
             try:
                 threading.Thread(target=p2p.accept_loop, daemon=True,
@@ -560,11 +882,9 @@ def _setup_p2p(chain, node_id_priv, p2p_port: int):
             log.error("[p2p] start falhou: %s", e)
             return None
     else:
-        log.error("[p2p] P2PManager sem start() nem start_server() — "
-                  "não consegui iniciar")
+        log.error("[p2p] P2PManager sem start() nem start_server()")
         return None
 
-    # discovery_loop em thread
     if hasattr(p2p, "discovery_loop"):
         try:
             threading.Thread(target=p2p.discovery_loop, daemon=True,
@@ -577,7 +897,6 @@ def _setup_p2p(chain, node_id_priv, p2p_port: int):
 
 
 def _setup_sync(chain, p2p, stop_evt):
-    """Defensive: aceita sync_manager v9.4.x (antigo) OU v9.2+ (novo)."""
     log = logging.getLogger("main")
     try:
         from sync_manager import ChainSyncManager
@@ -655,7 +974,6 @@ def _wallet_watchdog_loop(chain, p2p, trust, stop_evt: threading.Event,
     log.info("[watchdog] iniciado (interval=%ds)", interval)
     detector = IsolationDetector() if _HAS_ISOLATION else None
     while not stop_evt.wait(interval):
-        # Isolation detector só se p2p tiver .discovery.listar_peers
         if detector is not None and p2p is not None:
             try:
                 disc = getattr(p2p, "discovery", None)
@@ -938,7 +1256,7 @@ def _ping_origin(timeout: float = 3.0) -> bool:
         try:
             import urllib.request
             req = urllib.request.Request(f"{pool_url}/api/status",
-                                         headers={"User-Agent": "brn-main/13.9.29"})
+                                         headers={"User-Agent": "brn-main/13.9.30"})
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 return r.status == 200
         except Exception:
@@ -1262,7 +1580,9 @@ def _auto_mine_loop(chain, address: str, pubkey: str, web_port: int,
             try:
                 r = _requests.post(
                     f"http://127.0.0.1:{web_port}/api/pool/start_local",
-                    json={"address": address, "pubkey": pubkey}, timeout=15)
+                    json={"address": address, "pubkey": pubkey,
+                          "auto_mine": True},
+                    timeout=15)
                 data = r.json() if r.content else {}
                 if data.get("ok"):
                     failures = 0
@@ -1374,7 +1694,7 @@ def _auto_configure(chain, p2p, trust, web_port: int, is_origin: bool,
         "error": "" if sk_hex else "não foi possível resolver SK",
     })
     log.info("=" * 64)
-    log.info(" [SK RESOLUTION v13.9.29]")
+    log.info(" [SK RESOLUTION v13.9.30]")
     log.info("  source     : %s", source or "(nenhum)")
     log.info("  ADDRESS    : %s", (address[:40] + "…") if address else "(vazio)")
     log.info("  PUBKEY     : %s", (pubkey[:40] + "…") if pubkey else "(vazio)")
@@ -1383,7 +1703,26 @@ def _auto_configure(chain, p2p, trust, web_port: int, is_origin: bool,
         return
     log.info("  RESULTADO  : ✅ SK resolvida")
     log.info("=" * 64)
+
     _install_sk_local_only(chain, sk_hex, address, pubkey)
+
+    # [NEW v13.9.30] AUTO-PROMOTE SK no trust
+    if trust is not None:
+        try:
+            prom = _ensure_local_validator_promoted(chain, trust, log)
+            if prom.get("promoted"):
+                log.info("[AUTO-CONFIG] ✅ SK promovida: %s… "
+                         "(persisted=%s)",
+                         prom.get("pubkey", "")[:16],
+                         prom.get("persisted"))
+            elif prom.get("already"):
+                log.info("[AUTO-CONFIG] ✅ SK já era validator: %s…",
+                         prom.get("pubkey", "")[:16])
+            else:
+                log.warning("[AUTO-CONFIG] ⚠️ auto-promote não fez nada: %s",
+                            prom.get("reason"))
+        except Exception as e:
+            log.warning("[AUTO-CONFIG] auto-promote exception: %s", e)
 
     origin_online = _ping_origin(timeout=3.0)
     SK_VALIDATION_STATE["origin_online"] = origin_online
@@ -1393,7 +1732,8 @@ def _auto_configure(chain, p2p, trust, web_port: int, is_origin: bool,
                 chain, sk_hex, address=address, pubkey=pubkey,
                 p2p=p2p, trust=trust, logger=log)
             if r.get("ok"):
-                log.info("[AUTO-CONFIG] ✅ SK propagada")
+                log.info("[AUTO-CONFIG] ✅ SK propagada (route=%s)",
+                         r.get("propagate_route_used", "?"))
             else:
                 log.warning("[AUTO-CONFIG] propagate falhou: %s",
                             r.get("errors") or r.get("msg"))
@@ -1551,6 +1891,15 @@ def main() -> int:
     log.info("[CONFIG] BRN_POOL_URL: %s (%s)",
              cfg["pool_url"] or "(vazio)", cfg["pool_url_source"])
 
+    # [NEW v13.9.30] Mostra quantos peers foram lidos de todas as fontes
+    try:
+        all_peers = _read_all_peer_sources()
+        log.info("[CONFIG] peers disponíveis (multi-source): %d — %s",
+                 len(all_peers),
+                 ", ".join(all_peers[:8]) + ("..." if len(all_peers) > 8 else ""))
+    except Exception:
+        pass
+
     if not _check_blockchain_version():
         return 6
 
@@ -1655,9 +2004,11 @@ def main() -> int:
         threading.Thread(
             target=_delayed_auto_configure,
             args=(chain, p2p, trust, web_port, is_origin, _stop_bg),
-            kwargs={"fast_sync_until": fast_sync_until},
+            kwargs={"force_auto_mine": args.auto_mine,
+                    "fast_sync_until": fast_sync_until},
             daemon=True, name="AutoConfig").start()
-        log.info("[AUTO-CONFIG] agendado (3s)")
+        log.info("[AUTO-CONFIG] agendado (3s) | force_auto_mine=%s",
+                 args.auto_mine)
     else:
         log.info("[AUTO-CONFIG] desligado")
 
