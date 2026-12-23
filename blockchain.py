@@ -1,22 +1,30 @@
 """blockchain.py — Núcleo da Blockchain BRN
-Versão: 9.7.4 | Data: 21/12/2026
+Versão: 9.7.5 | Data: 23/12/2026
 ================================================================
-v9.7.4 (2026-12-21) — DIAGNÓSTICO DE PROPAGAÇÃO:
-  [FIX] _fire_block_mined() agora SEMPRE loga:
-        - warning quando cb is None (bloco não propaga)
-        - info quando cb executa com sucesso
-        - error quando cb lança exceção
-        Antes retornava silenciosamente em `cb is None`, deixando o
-        operador sem saber se o bloco foi minerado ou propagado.
-  [KEEP] 100% do v9.7.3: accept_block com verificação de persistência,
-        idempotência, validate_block detalhado, _validate_validators_sig
-        sem altura duplicada, manual_mining_gate, CONSENSUS_STRICT_FROM_HEIGHT,
+v9.7.5 (2026-12-23) — PROPAGAÇÃO ROBUSTA SEM DUPLICAÇÃO:
+  [FIX] _fire_block_mined() reescrita:
+        - Usa `self.on_block_mined` (nome real do atributo, sem
+          underscore inicial). O draft anterior usava
+          `self._on_block_mined` que sempre retornava None.
+        - Ordem de prioridade: callback → self.p2p.broadcast_block
+          → p2p_relay fallback → erro logado.
+        - Se callback executou OK: NÃO tenta fallback (evita enviar
+          o bloco 2x para cada peer — o callback JÁ é
+          p2p.broadcast_block em produção).
+        - Se broadcast_block retornou 0 peers: log WARNING claro
+          ("ninguém recebeu") em vez de info falsa.
+        - p2p_relay fallback usa UMA instância de P2PRelay (não N)
+          e busca validadores case-insensitive.
+        - Se nada funcionou: log ERROR com diagnóstico exato.
+  [KEEP] 100% do v9.7.4: accept_block com verificação de persistência,
+        idempotência, validate_block detalhado, _validate_validators_sig,
+        manual_mining_gate, CONSENSUS_STRICT_FROM_HEIGHT,
         apply_block_atomic, auto-wire, PBFT opcional, checkpoints.
 ================================================================
 """
 from __future__ import annotations
 
-__version__ = "9.7.4"
+__version__ = "9.7.5"
 
 import os
 import time
@@ -1624,36 +1632,193 @@ class Blockchain:
         return block
 
     # ============================================================
-    # [FIX v9.7.4] _fire_block_mined com LOGGING OBRIGATÓRIO
+    # [FIX v9.7.5] _fire_block_mined — propaga sem duplicação
     # ============================================================
     def _fire_block_mined(self, block: dict) -> None:
-        """Chama callback de propagação com LOG obrigatório.
+        """Propaga o bloco minerado para a rede.
 
-        [FIX v9.7.4] Antes retornava silenciosamente quando
-        cb is None — operador não sabia se bloco propagou ou não.
-        Agora:
-          - cb is None        → log WARNING (não propaga)
-          - cb executa OK     → log INFO (propagou)
-          - cb lança exceção  → log ERROR (falha)
+        Ordem de prioridade (para no primeiro que funcionar):
+
+          1. self.on_block_mined(block) — é p2p.broadcast_block quando
+             main._setup_broadcast() setou o callback. Caminho normal,
+             comprovado em produção.
+          2. self.p2p.broadcast_block(block) — fallback se o callback
+             não foi setado (ex: main._setup_broadcast falhou mas
+             self.p2p está válido).
+          3. p2p_relay.send_to_peer(addr, msg) — último recurso para
+             cada validador ativo do trust (só se p2p não tem
+             broadcast_block). Cria UMA instância de relay, não N.
+
+        [FIX v9.7.5] Não duplica mais: se o callback (broadcast_block)
+        executou OK, não dispara relay direto.
+        [FIX v9.7.5] Usa `self.on_block_mined` (nome real), não
+        `self._on_block_mined` (que o draft anterior usava por engano).
         """
-        h = block.get("height", "?")
-        cb = self.on_block_mined
-        if cb is None:
-            log.warning(
-                "[BLOCK-MINED] #%s minerado mas on_block_mined=None — "
-                "NÃO será propagado! Verificar main._setup_broadcast "
-                "e se p2p_unified tem broadcast_block.",
-                h)
-            return
-        try:
-            result = cb(block)
-            log.info(
-                "[BLOCK-MINED] #%s propagado via %s (retorno=%r)",
-                h, getattr(cb, "__name__", cb), result)
-        except Exception as e:
-            log.error(
-                "[BLOCK-MINED] #%s propagação FALHOU: %s: %s",
-                h, type(e).__name__, e)
+        h = block.get("height", -1)
+        h_short = str(block.get("hash", ""))[:32] or "?"
+
+        # ─── 1. Caminho principal: on_block_mined ───
+        cb = getattr(self, "on_block_mined", None)
+        if cb is not None:
+            try:
+                result = cb(block)
+                if isinstance(result, int):
+                    if result > 0:
+                        log.info(
+                            "[PROPAGACAO] #%s (%s...) propagado via "
+                            "on_block_mined (%s) para %d peer(s)",
+                            h, h_short, getattr(cb, "__name__", "?"),
+                            result,
+                        )
+                    else:
+                        log.warning(
+                            "[PROPAGACAO] #%s (%s...) on_block_mined "
+                            "(%s) retornou 0 peers — ninguém recebeu. "
+                            "Verifique P2P/discovery/peers_conectados.",
+                            h, h_short, getattr(cb, "__name__", "?"),
+                        )
+                else:
+                    log.info(
+                        "[PROPAGACAO] #%s (%s...) propagado via "
+                        "on_block_mined (%s) (retorno=%r)",
+                        h, h_short, getattr(cb, "__name__", "?"),
+                        result,
+                    )
+                return  # sucesso → NÃO tenta fallback (evita duplicação)
+            except Exception as e:
+                log.error(
+                    "[PROPAGACAO] #%s on_block_mined falhou: %s: %s — "
+                    "tentando fallback",
+                    h, type(e).__name__, e,
+                )
+                # segue para o fallback
+
+        # ─── 2. Fallback A: self.p2p.broadcast_block direto ───
+        p2p = getattr(self, "p2p", None)
+        if p2p is not None and hasattr(p2p, "broadcast_block"):
+            try:
+                result = p2p.broadcast_block(block)
+                n_sent = result if isinstance(result, int) else -1
+                if n_sent == 0:
+                    log.warning(
+                        "[PROPAGACAO] #%s (%s...) p2p.broadcast_block "
+                        "retornou 0 peers — todos desconectados?",
+                        h, h_short,
+                    )
+                else:
+                    log.info(
+                        "[PROPAGACAO] #%s (%s...) propagado via "
+                        "p2p.broadcast_block (fallback A) — retorno=%r",
+                        h, h_short, result,
+                    )
+                return
+            except Exception as e:
+                log.error(
+                    "[PROPAGACAO] #%s p2p.broadcast_block falhou: "
+                    "%s: %s — tentando fallback B",
+                    h, type(e).__name__, e,
+                )
+
+        # ─── 3. Fallback B: p2p_relay direto para validadores ativos ───
+        trust = getattr(self, "trust_net", None)
+        if trust is not None and hasattr(trust, "get_active_validators"):
+            try:
+                validadores = trust.get_active_validators() or []
+            except Exception as e:
+                log.debug("[PROPAGACAO] get_active_validators falhou: %s", e)
+                validadores = []
+
+            if validadores:
+                try:
+                    from p2p_relay import P2PRelay
+                except ImportError:
+                    log.warning(
+                        "[PROPAGACAO] #%s cb=None, p2p inválido e "
+                        "p2p_relay.P2PRelay indisponível — bloco NÃO "
+                        "será propagado (%d validador(es) não alcançados)",
+                        h, len(validadores),
+                    )
+                    return
+
+                # UMA instância de relay, reusada para todos os validadores
+                try:
+                    relay = P2PRelay()
+                except Exception as e:
+                    log.warning(
+                        "[PROPAGACAO] #%s P2PRelay() init falhou: %s",
+                        h, e,
+                    )
+                    return
+
+                msg = {
+                    "type": "new_block",
+                    "block": block,
+                    "height": h,
+                    "hash": block.get("hash", ""),
+                }
+
+                enviados = 0
+                falhas = 0
+                nodes = getattr(trust, "nodes", {}) or {}
+                for vp in validadores:
+                    vp_l = vp.strip().lower()
+                    node = nodes.get(vp) or nodes.get(vp_l)
+                    if node is None:
+                        for k, n in nodes.items():
+                            if (getattr(n, "public_key", "") or "").lower() == vp_l:
+                                node = n
+                                break
+                    if node is None:
+                        falhas += 1
+                        continue
+                    addr = getattr(node, "peer_addr", "") or ""
+                    if not addr:
+                        falhas += 1
+                        continue
+                    try:
+                        if relay.send_to_peer(addr, msg):
+                            enviados += 1
+                            log.info(
+                                "[PROPAGACAO] #%s relay → %s (pk=%s...) OK",
+                                h, addr, vp_l[:16],
+                            )
+                        else:
+                            falhas += 1
+                            log.warning(
+                                "[PROPAGACAO] #%s relay → %s (pk=%s...) "
+                                "retornou False",
+                                h, addr, vp_l[:16],
+                            )
+                    except Exception as e:
+                        falhas += 1
+                        log.warning(
+                            "[PROPAGACAO] #%s relay → %s falhou: %s",
+                            h, addr, e,
+                        )
+
+                log.warning(
+                    "[PROPAGACAO] #%s via relay fallback B: "
+                    "enviados=%d falhas=%d (total validadores=%d)",
+                    h, enviados, falhas, len(validadores),
+                )
+                return
+            else:
+                log.debug(
+                    "[PROPAGACAO] #%s fallback B: 0 validadores ativos "
+                    "no trust — nada para enviar",
+                    h,
+                )
+
+        # ─── 4. Nada funcionou: alerta o operador ───
+        log.error(
+            "[PROPAGACAO] #%s (%s...) NÃO PROPAGADO — "
+            "on_block_mined=None, p2p.broadcast_block ausente, "
+            "p2p_relay indisponível. Bloco só existe localmente! "
+            "Verifique: (a) main._setup_broadcast setou callback? "
+            "(b) p2p_unified tem broadcast_block? "
+            "(c) p2p_relay tem P2PRelay?",
+            h, h_short,
+        )
 
     def _collect_signatures(self, block: dict,
                              validators: Optional[list] = None) -> list:
