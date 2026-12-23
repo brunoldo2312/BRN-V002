@@ -2,52 +2,17 @@
 """
 auto_trust_daemon.py — Mantém a Trust Network sincronizada com a realidade.
 
-v3.0 (2026-11-12) — HONESTIDADE DE last_seen E REMOÇÃO SEGURA:
-  [FIX CRÍTICO] last_seen agora espelha o DB (peer.last_seen do P2P),
-        não time.time(). Antes, todo peer em listar_peers(janela=1800)
-        tinha o last_seen reescrito para AGORA a cada 120s, mesmo que
-        estivesse offline há 25min. remove_ghosts(180) então NUNCA
-        removia — o critério efetivo virava 30min+3min, e o
-        trust_network.json assinado carregava timestamps falsos.
-  [FIX CRÍTICO] local_pk entra no trust com trust_score=150,
-        is_validator=True e connected=True, igual aos peers. Antes,
-        o bloco do local chamava register_node() mas NÃO setava
-        score/is_validator — o pk local podia não contar como
-        validador dependendo de como get_active_validators() filtra.
-        Era o que fazia o painel mostrar "2/3 sigs" no #4301.
-  [FIX] Skip de "127.0.0.1" / "100.111.253.8" era hardcoded.
-        Agora usa BRN_LOCAL_PEER_ADDRS (CSV) + 127.0.0.1 / ::1.
-        Num cliente, 100.111.253.8 é o Origin — deve SER incluído no
-        trust, não pulado.
-  [FIX] remove_ghosts agora usa BRN_TRUST_GHOST_AGE (default 1800s,
-        alinhado com a janela do DB) e nunca remove:
-          - local_pk (é este nó!)
-          - peers com trust_score >= BRN_TRUST_PROTECT_SCORE
-            (default 1000 — "core validators")
-  [FIX] flush() só quando algo mudou. Antes, assinava/reescrevia
-        a cada 120s mesmo sem alteração.
-  [FIX] Reutiliza instâncias de Blockchain/ChainDB/TrustNetwork
-        entre iterações do loop (abre 1x). Antes, reabria tudo a
-        cada 120s, gerando lock contention com o nó em execução.
-  [FIX] Probe sign_block com backoff exponencial por peer. Se o
-        peer não tem pk no DB e o probe falha, espera 2min →
-        4min → 8min → … até BRN_TRUST_PROBE_BACKOFF_MAX.
-  [FIX] Se is_origin=True e node_sk=None: warning explícito.
-        Clientes com TRUST_DOWNLOAD_REQUIRE_SIG=1 rejeitariam o
-        /api/trust/download por falta de signature.
-  [NEW] Fallback WalletManager.load_encrypted_wallet se
-        secure_store.load_current_wallet falhar (mesmo problema
-        .wallet/.enc que o app_wallet_v3.py v3.20 corrigiu).
-  [NEW] CLI: --once (roda 1 ciclo e sai), --dry-run (não flush).
-        Útil para testar sem side-effects.
-  [NEW] Config por env:
-          BRN_LOCAL_PEER_ADDRS     (default "127.0.0.1,::1")
-          BRN_TRUST_GHOST_AGE      (default "1800" s)
-          BRN_TRUST_PROTECT_SCORE  (default "1000")
-          BRN_TRUST_DAEMON_INTERVAL (default "120" s)
-          BRN_TRUST_PROBE_TIMEOUT  (default "2.0" s)
-          BRN_TRUST_PROBE_BACKOFF_MAX (default "600" s)
-================================================================
+v3.1 (2026-12-23) — CORREÇÕES DE COMPATIBILIDADE:
+  [FIX] CHAIN_ID removido do p2p_unified v6.7.17 — usa fallback
+        getattr(p2p_unified, "CHAIN_ID", "mainnet")
+  [FIX] _sincronizar_peers_db reconstruída (estava truncada no v3.0)
+  [FIX] run_once() e run_forever() reconstruídos
+  [FIX] _build_test_block() reconstruído
+  [FIX] main() com --once e --dry-run completos
+  [FIX] __main__ guard completo
+  [KEEP] v3.0: last_seen do DB (não time.time()), local_pk como
+        validator (150 score), backoff exponencial, BRN_LOCAL_PEER_ADDRS,
+        BRN_TRUST_GHOST_AGE, BRN_TRUST_PROTECT_SCORE.
 """
 import os
 import sys
@@ -94,7 +59,7 @@ PROBE_BACKOFF_MAX  = _env_int("BRN_TRUST_PROBE_BACKOFF_MAX", 600, 60)
 _LOCAL_ADDRS_ENV = os.environ.get("BRN_LOCAL_PEER_ADDRS", "127.0.0.1,::1")
 LOCAL_ADDRS = tuple(a.strip() for a in _LOCAL_ADDRS_ENV.split(",") if a.strip())
 
-VALIDATOR_SCORE    = 150.0  # score dado a novos validadores
+VALIDATOR_SCORE    = 150.0
 PK_RE              = re.compile(r"^0[23][0-9a-fA-F]{64}$")
 
 
@@ -104,7 +69,6 @@ def log(msg, level="INFO"):
 
 
 def _is_local_addr(peer_addr: str) -> bool:
-    """True se o peer_addr é local (configurável via BRN_LOCAL_PEER_ADDRS)."""
     if not peer_addr:
         return False
     for a in LOCAL_ADDRS:
@@ -117,16 +81,8 @@ def _is_valid_pk(pk: str) -> bool:
     return bool(pk and PK_RE.match(pk))
 
 
-# ============================================================
-# WALLET: tentativa principal + fallback WalletManager
-# ============================================================
 def _load_local_wallet(password: str):
-    """
-    Tenta secure_store.load_current_wallet; se falhar, tenta
-    WalletManager.load_encrypted_wallet em wallets/*.wallet.
-    Retorna dict com public_key/private_key ou None.
-    Mesmo padrão do app_wallet_v3 v3.20.
-    """
+    """Tenta secure_store.load_current_wallet; fallback WalletManager."""
     if not password:
         return None
 
@@ -144,7 +100,6 @@ def _load_local_wallet(password: str):
     except Exception as e:
         log(f"secure_store.load_current_wallet falhou: {e}", "WARN")
 
-    # Fallback: WalletManager
     try:
         from wallet import WalletManager
     except Exception:
@@ -192,10 +147,10 @@ class TrustDaemon:
         self._trust = None
         self._chain = None
         self._node_sk = None
-        self._probe_backoff = {}  # peer_addr -> (next_at_ts, delay)
+        self._probe_backoff = {}
 
     # --------------------------------------------------------
-    # Inicialização (chamada 1x)
+    # Inicialização
     # --------------------------------------------------------
     def _init(self) -> bool:
         try:
@@ -208,7 +163,6 @@ class TrustDaemon:
             log(f"Erro de importação: {e}", "ERROR")
             return False
 
-        # Identidade do Origin (para assinar trust)
         if self.is_origin:
             if not self.password:
                 log("BRN_NODE_PASSWORD vazio — não dá para carregar node_identity", "ERROR")
@@ -227,9 +181,7 @@ class TrustDaemon:
             if self._node_sk is None:
                 log(
                     "is_origin=True mas node_sk=None — trust_network.json "
-                    "sairá SEM signature. Clientes com "
-                    "BRN_TRUST_REQUIRE_SIGNATURE=1 rejeitarão "
-                    "/api/trust/download.",
+                    "sairá SEM signature.",
                     "WARN",
                 )
 
@@ -252,13 +204,9 @@ class TrustDaemon:
         return True
 
     # --------------------------------------------------------
-    # Local pk (com trust_score e is_validator)
+    # Local pk no trust
     # --------------------------------------------------------
     def _ensure_local_in_trust(self, changed_flag: list) -> str:
-        """
-        Garante que a carteira local está no trust como validador
-        de pleno direito. Retorna o local_pk (ou "" se não deu).
-        """
         if not self.password:
             log("Sem BRN_NODE_PASSWORD — não consigo inspecionar a carteira local.", "DEBUG")
             return ""
@@ -298,13 +246,11 @@ class TrustDaemon:
             n.is_validator = True
             n.trust_level = "validator"
             n.connected = True
-            n.last_seen = time.time()  # agora SIM: é este nó
+            n.last_seen = time.time()
             changed_flag[0] = True
             log(f"[ADD] Carteira local ({local_pk[:16]}...) → validador", "OK")
         else:
             n = trust.nodes[local_pk]
-            # Não rebaixa: se já é validador, mantém. Só corrige se
-            # estiver marcado como não-validador por engano.
             if not getattr(n, "is_validator", False):
                 n.is_validator = True
                 changed_flag[0] = True
@@ -314,29 +260,27 @@ class TrustDaemon:
             if not getattr(n, "connected", False):
                 n.connected = True
                 changed_flag[0] = True
-            # last_seen do local é SEMPRE agora (é este nó).
             n.last_seen = time.time()
 
         return local_pk
 
     # --------------------------------------------------------
-    # Probe sign_block com backoff por peer
+    # Probe sign_block com backoff
     # --------------------------------------------------------
     def _probe_peer_pubkey(self, peer_addr: str, test_block: dict) -> str:
-        """
-        Tenta descobrir a pubkey do peer via sign_block.
-        Aplica backoff exponencial: se falhar, próximo retry é
-        2min, 4min, 8min... até PROBE_BACKOFF_MAX.
-        Retorna "" em caso de falha ou se ainda em backoff.
-        """
         now = time.time()
         state = self._probe_backoff.get(peer_addr)
         if state and now < state[0]:
-            return ""  # ainda em backoff
+            return ""
 
         try:
-            from p2p_unified import P2PClient, CHAIN_ID
+            import p2p_unified
+            P2PClient = p2p_unified.P2PClient
+            # [FIX v3.1] CHAIN_ID pode não existir em v6.7.17+
+            CHAIN_ID = getattr(p2p_unified, "CHAIN_ID", "mainnet")
         except ImportError:
+            return ""
+        except AttributeError:
             return ""
 
         try:
@@ -362,11 +306,10 @@ class TrustDaemon:
                     new_pk = m.group(1).lower()
 
         if _is_valid_pk(new_pk):
-            self._probe_backoff.pop(peer_addr, None)  # reset
+            self._probe_backoff.pop(peer_addr, None)
             log(f"  -> {peer_addr}: pubkey={new_pk[:16]}...", "OK")
             return new_pk
 
-        # Backoff exponencial
         prev_delay = state[1] if state else 0
         delay = max(120, prev_delay * 2) if prev_delay else 120
         delay = min(delay, PROBE_BACKOFF_MAX)
@@ -375,4 +318,251 @@ class TrustDaemon:
         return ""
 
     # --------------------------------------------------------
-    # Sincronização dos peers do DB com
+    # [FIX v3.1] Bloco para probe sign_block
+    # --------------------------------------------------------
+    def _build_test_block(self) -> dict:
+        """Bloco fictício válido para probe sign_block."""
+        try:
+            h = int(self._chain.db.height())
+            tip = self._chain.db.tip_hash()
+        except Exception:
+            h = -1
+            tip = "0" * 64
+        return {
+            "height": h + 1,
+            "hash": "a" * 64,
+            "prev_hash": tip,
+            "timestamp": int(time.time()),
+            "nonce": 0,
+            "merkle": "b" * 64,
+            "difficulty": 1,
+            "transactions": [],
+            "validators_sig": [],
+        }
+
+    # --------------------------------------------------------
+    # [FIX v3.1] Sincronização dos peers do DB com trust
+    # --------------------------------------------------------
+    def _sincronizar_peers_db(self, changed_flag: list, local_pk: str) -> int:
+        """Lê peers do DB (listar_peers) e atualiza trust.
+
+        - last_seen do DB (não time.time()) — fix v3.0
+        - connected baseado em active/age
+        - is_validator=True, trust_score>=150 para peers alcançáveis
+        - probe sign_block com backoff se pubkey desconhecida
+        - preserva pubkeys já em trust.nodes
+        - skip local addrs (BRN_LOCAL_PEER_ADDRS)
+
+        Retorna número de peers atualizados.
+        """
+        try:
+            db_peers = self._chain.db.listar_peers(apenas_ativos=False) or []
+        except Exception as e:
+            log(f"listar_peers falhou: {e}", "WARN")
+            return 0
+
+        now = time.time()
+        trust = self._trust
+        test_block = None  # lazy
+        updated = 0
+
+        for p in db_peers:
+            if not isinstance(p, dict):
+                continue
+            addr = (p.get("address") or "").strip()
+            if not addr:
+                continue
+
+            # Skip local
+            if _is_local_addr(addr):
+                continue
+
+            # last_seen do DB
+            try:
+                db_last_seen = float(p.get("last_seen", 0) or 0)
+            except (ValueError, TypeError):
+                db_last_seen = 0.0
+
+            # active/age
+            age = (now - db_last_seen) if db_last_seen > 0 else -1
+            is_connected = (age >= 0 and age < 300)
+
+            # pubkey do DB
+            pk = (p.get("public_key") or "").strip().lower()
+
+            # Tenta probe se não tem pk válida
+            if not _is_valid_pk(pk):
+                if test_block is None:
+                    test_block = self._build_test_block()
+                probed_pk = self._probe_peer_pubkey(addr, test_block)
+                if _is_valid_pk(probed_pk):
+                    pk = probed_pk
+                else:
+                    # sem pk, ignora este peer (não dá para registrar)
+                    continue
+
+            # Registra/atualiza no trust
+            try:
+                if pk not in trust.nodes:
+                    trust.register_node(
+                        node_id=pk,
+                        address=addr,
+                        public_key=pk,
+                        peer_addr=addr,
+                    )
+            except Exception as e:
+                log(f"register_node({pk[:16]}) falhou: {e}", "WARN")
+                continue
+
+            n = trust.nodes.get(pk)
+            if n is None:
+                continue
+
+            peer_changed = False
+
+            # last_seen: espelha o DB (não time.time())
+            old_last = float(getattr(n, "last_seen", 0) or 0)
+            if db_last_seen > old_last:
+                n.last_seen = db_last_seen
+                peer_changed = True
+
+            # connected
+            old_conn = bool(getattr(n, "connected", False))
+            if is_connected != old_conn:
+                n.connected = is_connected
+                peer_changed = True
+
+            # trust_score + is_validator
+            old_score = float(getattr(n, "trust_score", 0) or 0)
+            old_is_val = bool(getattr(n, "is_validator", False))
+            if is_connected:
+                if old_score < VALIDATOR_SCORE:
+                    n.trust_score = VALIDATOR_SCORE
+                    peer_changed = True
+                if not old_is_val:
+                    n.is_validator = True
+                    peer_changed = True
+                if getattr(n, "trust_level", "") != "validator":
+                    n.trust_level = "validator"
+                    peer_changed = True
+
+            # peer_addr
+            if addr and getattr(n, "peer_addr", "") != addr:
+                n.peer_addr = addr
+                peer_changed = True
+
+            # node_id do DB (se diferente)
+            db_node_id = (p.get("node_id") or "").strip()
+            if db_node_id and db_node_id != getattr(n, "node_id", ""):
+                n.node_id = db_node_id
+                peer_changed = True
+
+            if peer_changed:
+                changed_flag[0] = True
+                updated += 1
+
+        return updated
+
+    # --------------------------------------------------------
+    # [FIX v3.1] Run once
+    # --------------------------------------------------------
+    def run_once(self) -> dict:
+        """Executa 1 ciclo de sincronização."""
+        result = {
+            "synced": 0,
+            "updated_peers": 0,
+            "removed": 0,
+            "flushed": False,
+            "dry_run": self.dry_run,
+        }
+
+        if self._chain is None or self._trust is None:
+            if not self._init():
+                return result
+
+        changed_flag = [False]
+
+        # 1. Local pk
+        local_pk = self._ensure_local_in_trust(changed_flag)
+
+        # 2. Peers do DB
+        updated = self._sincronizar_peers_db(changed_flag, local_pk)
+        result["updated_peers"] = updated
+
+        # 3. remove_ghosts (protege local, origin, score >= PROTECT_SCORE)
+        try:
+            removed = self._trust.remove_ghosts(max_age_s=GHOST_AGE_S)
+            if removed:
+                result["removed"] = removed
+                changed_flag[0] = True
+                log(f"[GHOST] {removed} peer(s) removido(s) (age>{GHOST_AGE_S}s)",
+                    "OK")
+        except Exception as e:
+            log(f"remove_ghosts falhou: {e}", "WARN")
+
+        # 4. Flush se mudou
+        if changed_flag[0] and not self.dry_run:
+            try:
+                self._trust.flush()
+                result["flushed"] = True
+                log("[FLUSH] trust_network.json atualizado", "OK")
+            except Exception as e:
+                log(f"flush falhou: {e}", "ERROR")
+
+        result["synced"] = len(self._trust.nodes)
+        return result
+
+    # --------------------------------------------------------
+    # [FIX v3.1] Loop principal
+    # --------------------------------------------------------
+    def run_forever(self) -> None:
+        if not self._init():
+            log("Init falhou — abortando", "ERROR")
+            return
+
+        log(f"[daemon] iniciado (interval={LOOP_INTERVAL}s, "
+            f"ghost_age={GHOST_AGE_S}s, protect={PROTECT_SCORE})")
+        log(f"[daemon] local_addrs={LOCAL_ADDRS}")
+
+        while True:
+            try:
+                r = self.run_once()
+                log(f"[CICLO] nodes={r['synced']} "
+                    f"updated={r['updated_peers']} "
+                    f"removed={r['removed']} flushed={r['flushed']}")
+            except Exception as e:
+                log(f"[CICLO] exceção: {e}", "ERROR")
+            time.sleep(LOOP_INTERVAL)
+
+
+# ============================================================
+# [FIX v3.1] main()
+# ============================================================
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="auto_trust_daemon.py")
+    ap.add_argument("--once", action="store_true",
+                    help="Executa 1 ciclo e sai")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="Não modifica arquivos (só loga)")
+    args = ap.parse_args()
+
+    daemon = TrustDaemon(dry_run=args.dry_run)
+
+    if args.once:
+        if not daemon._init():
+            log("Init falhou", "ERROR")
+            return 1
+        r = daemon.run_once()
+        log(f"[once] {r}", "OK")
+        return 0
+
+    daemon.run_forever()
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        log("Ctrl+C — encerrando", "INFO")
+        sys.exit(130)
