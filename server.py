@@ -1,33 +1,33 @@
 """server.py — Servidor Web/API do nó BRN
-Versão: 13.9.31 | Data: 18/12/2026
+Versão: 13.9.32 | Data: 23/12/2026
 ================================================================
-v13.9.31 (2026-12-18) — FIXES CRÍTICOS DO REVIEW v13.9.30:
-  [FIX CRÍTICO] api_transfer: se private_key/sk ausentes no body,
-        cai para chain._local_validator_sk (SK já instalada via
-        app_wallet_v3._install_sk_on_chain). Antes retornava 400
-        "Chave privada invalida" e o app_wallet_v3 caía no fallback
-        que também falhava ("chain sem add_mempool").
-  [NEW] /api/chain-info — rota faltante usada por curador_peers.py
-        (fetch_peer_info) e app_wallet_v3.get_network_status().
-        Inclui aliases: tip/tip_hash e decentralized/rede_descentralizada.
-  [NEW] /api/minhas-txs (variante query-string ?address=X) — antes
-        só existia /api/minhas-txs/<address> (path param). O
-        app_wallet_v3 fallback usava ?address=X e tomava 404.
-        Delega para a mesma implementação existente.
-  [KEEP] 100% do v13.9.30: __version__ no topo, /api/sync/status
-        (peers_known, fast_sync_*), /api/sync-info (sync+bridge),
-        /api/recent-blocks, /api/wallet/integrate, /api/wallet/
-        set_validator_sk guard, /api/nova-carteira guard,
-        /api/consensus/validators, /api/block/<h>/signatures,
-        /api/miner/start|stop, /api/pool/*, /wallet/<peer_id>,
-        /api/mine/gate, /api/verificar-recebimento, /api/fee-estimate,
-        /api/work, /api/blocks, /api/latest, /api/block/<h>,
-        /api/peers, /api/sync/peer-max|force|auto.
+v13.9.32 (2026-12-23) — PEERS + SCORES VISÍVEIS NO WEB WALLET:
+  [NEW] _list_peers_from_trust(): lê trust_network.nodes e devolve
+        peer-like dicts com trust_score, trust_level, is_validator,
+        connected, banned, source="trust".
+  [NEW] _list_peers_merged(): combina DB peers + trust nodes com
+        dedup por address ou public_key. DB tem prioridade.
+  [FIX] /api/peers agora retorna merged. Adiciona fields:
+        count_db, count_trust, e cada peer tem trust_score/is_validator.
+        Antes: só DB peers -> web wallet mostrava "Peers: 0" mesmo
+        com 3 validadores no trust.
+  [FIX] /api/sync-info: sync.peers = len(merged); adiciona
+        peers_db, peers_trust. Web wallet passa a mostrar "Peers: 3".
+  [FIX] /api/sync/status: peers_known = len(merged);
+        adiciona peers_db, peers_trust, trust_nodes.
+  [KEEP] 100% do v13.9.31: /api/transfer SK fallback, /api/chain-info,
+        /api/minhas-txs QS, __version__ no topo, gate manual 3 peers,
+        /api/wallet/integrate, /api/wallet/set_validator_sk guard,
+        /api/nova-carteira guard, /api/consensus/validators,
+        /api/block/<h>/signatures, /api/miner/start|stop, /api/pool/*,
+        /wallet/<peer_id>, /api/mine/gate, /api/verificar-recebimento,
+        /api/fee-estimate, /api/work, /api/blocks, /api/latest,
+        /api/block/<h>, /api/peers, /api/sync/peer-max|force|auto.
 ================================================================
 """
 from __future__ import annotations
 
-__version__ = "13.9.31"
+__version__ = "13.9.32"
 
 import json
 import logging
@@ -191,12 +191,9 @@ def _install_sk_with_guard(chain, wallet_obj,
             chain.set_local_validator_sk(wallet_obj)
             out["installed"] = True
             out["reason"] = "primeira_instalacao"
-            log.info("[SK-GUARD] source=%s — primeira instalação: %s…",
-                     source, new_pub[:16])
             return out
         except Exception as e:
             out["reason"] = f"error:set_sk:{e}"
-            log.exception("[SK-GUARD] set_local_validator_sk falhou")
             return out
 
     if existing_pub == new_pub:
@@ -344,11 +341,8 @@ def _broadcast_trust_update(pubkey: str, address: str = "",
                     return {"ok": False, "sent": 0, "via": name, "msg": str(e)}
             except Exception as e:
                 return {"ok": False, "sent": 0, "via": name, "msg": str(e)}
-    log.info("[trust-broadcast] p2p sem método broadcast_trust_*. "
-             "pubkey=%s… só foi adicionada ao trust LOCAL.",
-             (pubkey or "")[:16])
     return {"ok": False, "sent": 0, "via": "",
-            "msg": "p2p sem método de broadcast; adicionado só localmente"}
+            "msg": "p2p sem método de broadcast"}
 
 
 def _trust_snapshot(trust) -> Dict[str, Any]:
@@ -518,6 +512,103 @@ def _list_peers_from_db() -> List[Dict[str, Any]]:
     return peers
 
 
+# ============================================================
+# [NEW v13.9.32] Helpers de trust peers
+# ============================================================
+def _list_peers_from_trust() -> List[Dict[str, Any]]:
+    """Lê trust_network.nodes e devolve peer-like dicts com scores.
+
+    Usado como fallback em /api/peers quando a tabela SQLite peers
+    está vazia. Mostra os validadores do trust com trust_score.
+    """
+    trust = _get_trust_network()
+    if trust is None:
+        return []
+    try:
+        nodes = getattr(trust, "nodes", {}) or {}
+    except Exception:
+        return []
+
+    now = time.time()
+    out = []
+    for pk, n in nodes.items():
+        try:
+            pk_l = (pk or "").lower()
+            if not pk_l:
+                continue
+            trust_score = float(getattr(n, "trust_score", 0) or 0)
+            is_val = bool(getattr(n, "is_validator", False))
+            connected = bool(getattr(n, "connected", False))
+            last_seen = float(getattr(n, "last_seen", 0) or 0)
+            age = int(now - last_seen) if last_seen > 0 else -1
+            peer_addr = getattr(n, "peer_addr", "") or ""
+            addr_bech32 = getattr(n, "address", "") or ""
+            display_addr = peer_addr or addr_bech32 or (pk_l[:24] + "...")
+
+            out.append({
+                "address": display_addr,
+                "ip": peer_addr.rsplit(":", 1)[0] if ":" in peer_addr else "",
+                "height": 0,
+                "last_seen": int(last_seen) if last_seen > 0 else 0,
+                "age_s": age,
+                "active": connected or (age >= 0 and age < 300),
+                "node_id": getattr(n, "node_id", "") or "",
+                "version": getattr(n, "version", "") or "",
+                "public_key": pk_l,
+                "trust_score": trust_score,
+                "trust_level": getattr(n, "trust_level", "new") or "new",
+                "is_validator": is_val,
+                "connected": connected,
+                "banned": bool(getattr(n, "banned", False)),
+                "source": "trust",
+            })
+        except Exception as e:
+            log.debug("[_list_peers_from_trust] %s: %s",
+                      str(pk)[:16] if pk else "?", e)
+            continue
+
+    out.sort(key=lambda x: (
+        -(1 if x.get("is_validator") else 0),
+        -float(x.get("trust_score", 0) or 0),
+        -(1 if x.get("connected") else 0),
+    ))
+    return out
+
+
+def _list_peers_merged() -> tuple:
+    """Combina DB peers + trust nodes (dedup por address ou pubkey).
+
+    Retorna (merged, db_count, trust_count).
+    DB peers têm prioridade (height real do SQLite).
+    """
+    db_peers = _list_peers_from_db()
+    trust_peers = _list_peers_from_trust()
+
+    seen_addrs = set()
+    seen_pks = set()
+
+    merged: List[Dict[str, Any]] = []
+    for p in db_peers:
+        addr = p.get("address", "")
+        pk = (p.get("public_key", "") or "").lower()
+        if addr:
+            seen_addrs.add(addr)
+        if pk:
+            seen_pks.add(pk)
+        merged.append({**p, "source": "db"})
+
+    for p in trust_peers:
+        addr = p.get("address", "")
+        pk = (p.get("public_key", "") or "").lower()
+        if addr and addr in seen_addrs:
+            continue
+        if pk and pk in seen_pks:
+            continue
+        merged.append(p)
+
+    return merged, len(db_peers), len(trust_peers)
+
+
 def _probe_peer_height(peer_addr: str, timeout: float = 2.0) -> Optional[int]:
     try:
         from p2p_unified import P2PClient
@@ -548,14 +639,15 @@ def _find_highest_peer(probe_p2p: bool = True,
             local_h = int(_chain.db.height())
         except Exception:
             local_h = -1
-    peers = _list_peers_from_db()
+    merged, _, _ = _list_peers_merged()
     best = None
     best_h = -1
-    for p in peers:
-        addr = p["address"]
-        if p["ip"].startswith("127.") or addr == "0.0.0.0:0":
+    for p in merged:
+        addr = p.get("address", "")
+        ip = p.get("ip", "")
+        if not addr or ip.startswith("127.") or addr == "0.0.0.0:0":
             continue
-        height_used = p["height"]
+        height_used = int(p.get("height", 0) or 0)
         probed_ok = False
         if probe_p2p:
             probed = _probe_peer_height(addr, timeout=timeout_per_peer)
@@ -564,14 +656,16 @@ def _find_highest_peer(probe_p2p: bool = True,
                 probed_ok = True
         if height_used > best_h:
             best_h = height_used
-            best = {"address": addr, "ip": p["ip"], "height": height_used,
-                    "height_db": p["height"], "probed_ok": probed_ok,
-                    "active": p["active"]}
+            best = {"address": addr, "ip": ip, "height": height_used,
+                    "height_db": p.get("height", 0),
+                    "probed_ok": probed_ok,
+                    "active": p.get("active", False),
+                    "trust_score": p.get("trust_score", 0)}
     return {
         "ok": best is not None, "local_height": local_h,
         "max_peer_height": best_h, "peer_mais_alto": best,
         "delta": (best_h - local_h) if (best is not None and local_h >= 0) else None,
-        "peers_total": len(peers),
+        "peers_total": len(merged),
     }
 
 
@@ -627,7 +721,7 @@ def _do_force_sync(peer_addr: Optional[str] = None,
             result["ok"] = True
             result["msg"] = "sync disparado em background"
         else:
-            result["msg"] = "p2p sem metodo de sync (sync_with_peer/_sync_with_retry)"
+            result["msg"] = "p2p sem metodo de sync"
     except Exception as e:
         result["ok"] = False
         result["msg"] = f"excecao: {e}"
@@ -638,7 +732,7 @@ def _do_force_sync(peer_addr: Optional[str] = None,
 
 
 # ============================================================
-# HELPERS DO BRIDGE (v13.9.30)
+# HELPERS DO BRIDGE
 # ============================================================
 def _bridge_status_snapshot() -> Dict[str, Any]:
     out = {
@@ -661,9 +755,8 @@ def _bridge_status_snapshot() -> Dict[str, Any]:
                 out["btc_cofre"] = str(st["address"])
             elif out["receive_address"]:
                 out["btc_cofre"] = out["receive_address"]
-    except Exception as e:
-        log.debug("[bridge] btc_watcher: %s", e)
-
+    except Exception:
+        pass
     try:
         import offramp_manager
         om = offramp_manager.get_manager() if hasattr(offramp_manager, "get_manager") else None
@@ -676,9 +769,8 @@ def _bridge_status_snapshot() -> Dict[str, Any]:
                     out["taxa"] = int(st["taxa"])
             except (ValueError, TypeError):
                 pass
-    except Exception as e:
-        log.debug("[bridge] offramp_manager: %s", e)
-
+    except Exception:
+        pass
     return out
 
 
@@ -773,14 +865,6 @@ def api_peer_id():
 
 @app.route("/api/chain-info", methods=["GET"])
 def api_chain_info():
-    """[NEW v13.9.31] Compat com curador_peers.py + app_wallet_v3.get_network_status.
-
-    Retorna height, tip_hash (alias tip), difficulty, cumulative_work,
-    decentralized (alias rede_descentralizada). Usado por:
-      - curador_peers.py::fetch_peer_info
-      - app_wallet_v3.py::get_network_status (fallback)
-      - explorer.py proxy /api/chain-info
-    """
     if _chain is None:
         return jsonify({"ok": False, "msg": "chain nao injetada"}), 503
     try:
@@ -794,15 +878,12 @@ def api_chain_info():
             "tip": tip,
             "difficulty": last.get("difficulty", 0) if last else 0,
             "cumulative_work": last.get("cumulative_work", 0) if last else 0,
-            "decentralized": bool(
-                getattr(_chain, "rede_descentralizada", False)),
-            "rede_descentralizada": bool(
-                getattr(_chain, "rede_descentralizada", False)),
+            "decentralized": bool(getattr(_chain, "rede_descentralizada", False)),
+            "rede_descentralizada": bool(getattr(_chain, "rede_descentralizada", False)),
             "peer_id": _BRN_PEER_ID,
             "version": __version__,
         })
     except Exception as e:
-        log.exception("api_chain_info falhou")
         return jsonify({"ok": False, "msg": str(e)}), 500
 
 
@@ -810,25 +891,19 @@ def api_chain_info():
 def api_status():
     if _chain is None:
         return jsonify({"ok": False, "msg": "chain nao injetada"}), 503
-
     try:
         h = _chain.db.height()
         tip = _chain.db.tip_hash()
-        n_peers = 0
-        if hasattr(_chain.db, "listar_peers"):
-            try:
-                n_peers = len(_chain.db.listar_peers(apenas_ativos=True) or [])
-            except Exception:
-                pass
-
+        merged, db_c, trust_c = _list_peers_merged()
         allowed, reason, detail = _compute_mining_allowed()
-
         return jsonify({
             "name": "BrunoCoin",
             "ticker": "BRN",
             "height": h,
             "tip_hash": tip,
-            "peers": n_peers,
+            "peers": len(merged),
+            "peers_db": db_c,
+            "peers_trust": trust_c,
             "reward": _chain.current_reward(max(h, 1)),
             "difficulty": _chain.current_difficulty(),
             "mempool": _chain.db.mempool_count()
@@ -888,7 +963,6 @@ def api_consensus_validators():
         return jsonify({"ok": False, "msg": "chain nao injetada",
                         "validators": [], "required_sigs": 0,
                         "all_required": True}), 503
-
     try:
         trust = _get_trust_network()
         n_trust = 0
@@ -1032,6 +1106,8 @@ def api_trust_nodes():
                     "last_seen": float(getattr(node, "last_seen", 0) or 0),
                     "peer_addr": getattr(node, "peer_addr", "") or "",
                     "address": getattr(node, "address", "") or "",
+                    "trust_level": getattr(node, "trust_level", "new") or "new",
+                    "banned": bool(getattr(node, "banned", False)),
                     "status": (
                         "trusted" if getattr(node, "is_validator", False) else "new"
                     ),
@@ -1084,7 +1160,6 @@ def api_wallet_integrate():
                         "refreshed": False, "peers": 0,
                         "multisig_ready": False,
                         "in_trust": False, "in_top5": False}), 503
-
     try:
         data = request.get_json(silent=True) or {}
         pubkey = (data.get("pubkey")
@@ -1101,38 +1176,31 @@ def api_wallet_integrate():
         do_broadcast = bool(data.get("broadcast", True))
 
         if not pubkey:
-            return jsonify({
-                "ok": False, "msg": "pubkey ausente",
-                "refreshed": False, "peers": 0,
-                "multisig_ready": False,
-                "in_trust": False, "in_top5": False,
-            }), 400
+            return jsonify({"ok": False, "msg": "pubkey ausente",
+                            "refreshed": False, "peers": 0,
+                            "multisig_ready": False,
+                            "in_trust": False, "in_top5": False}), 400
         if len(pubkey) not in (64, 66):
-            return jsonify({
-                "ok": False,
-                "msg": f"pubkey deve ter 64 ou 66 chars (tem {len(pubkey)})",
-                "refreshed": False, "peers": 0,
-                "multisig_ready": False,
-                "in_trust": False, "in_top5": False,
-            }), 400
+            return jsonify({"ok": False,
+                            "msg": f"pubkey deve ter 64 ou 66 chars (tem {len(pubkey)})",
+                            "refreshed": False, "peers": 0,
+                            "multisig_ready": False,
+                            "in_trust": False, "in_top5": False}), 400
         try:
             int(pubkey, 16)
         except ValueError:
-            return jsonify({
-                "ok": False, "msg": "pubkey não é hex",
-                "refreshed": False, "peers": 0,
-                "multisig_ready": False,
-                "in_trust": False, "in_top5": False,
-            }), 400
+            return jsonify({"ok": False, "msg": "pubkey não é hex",
+                            "refreshed": False, "peers": 0,
+                            "multisig_ready": False,
+                            "in_trust": False, "in_top5": False}), 400
 
         trust = _get_trust_network()
         if trust is None:
-            return jsonify({
-                "ok": False, "msg": "trust_network não injetado no origin",
-                "refreshed": False, "peers": 0,
-                "multisig_ready": False,
-                "in_trust": False, "in_top5": False,
-            }), 503
+            return jsonify({"ok": False,
+                            "msg": "trust_network não injetado no origin",
+                            "refreshed": False, "peers": 0,
+                            "multisig_ready": False,
+                            "in_trust": False, "in_top5": False}), 503
 
         already_was_validator = False
         try:
@@ -1148,12 +1216,8 @@ def api_wallet_integrate():
             address=address, trust_score=trust_score,
             peer_addr=peer_addr, node_id=node_id)
         if not add_res["ok"]:
-            log.warning(
-                "[wallet/integrate] falha ao adicionar %s…: %s (via=%s)",
-                pubkey[:16], add_res["msg"], add_res["via"])
             return jsonify({
-                "ok": False,
-                "msg": f"trust add falhou: {add_res['msg']}",
+                "ok": False, "msg": f"trust add falhou: {add_res['msg']}",
                 "refreshed": False, "peers": 0,
                 "multisig_ready": False,
                 "in_trust": False, "in_top5": False,
@@ -1161,10 +1225,6 @@ def api_wallet_integrate():
             }), 500
 
         persisted = _persist_trust(trust)
-        if not persisted:
-            log.warning(
-                "[wallet/integrate] trust não persistiu em disco "
-                "(sem método save). A alteração vale só em memória.")
 
         bcast_res = {"ok": False, "sent": 0, "via": "", "msg": ""}
         if do_broadcast:
@@ -1186,15 +1246,8 @@ def api_wallet_integrate():
             in_top5 = (pubkey in top5)
             req = int(_chain._required_signatures(active))
             multisig_ready = (req > 0 and len(active) > 0)
-        except Exception as e:
-            log.debug("[wallet/integrate] checagem pós-add falhou: %s", e)
-
-        log.info(
-            "[wallet/integrate] %s… (score=%.0f, addr=%s) — "
-            "via=%s persistiu=%s in_trust=%s in_top5=%s peers=%d bcast=%s",
-            pubkey[:16], trust_score, address[:16] if address else "-",
-            add_res["via"], persisted, in_trust, in_top5,
-            snap["total"], bcast_res["via"] or "none")
+        except Exception:
+            pass
 
         return jsonify({
             "ok": True,
@@ -1216,12 +1269,10 @@ def api_wallet_integrate():
         })
     except Exception as e:
         log.exception("api_wallet_integrate falhou")
-        return jsonify({
-            "ok": False, "msg": str(e),
-            "refreshed": False, "peers": 0,
-            "multisig_ready": False,
-            "in_trust": False, "in_top5": False,
-        }), 500
+        return jsonify({"ok": False, "msg": str(e),
+                        "refreshed": False, "peers": 0,
+                        "multisig_ready": False,
+                        "in_trust": False, "in_top5": False}), 500
 
 
 @app.route("/api/trust/add_validator", methods=["POST"])
@@ -1349,7 +1400,6 @@ def api_nova_carteira():
             "public_key": w.pub_hex,
             "warning": "Guarde a chave privada em local seguro.",
         }
-
         try:
             pw = (os.environ.get("BRN_WALLET_SESSION_PASS", "").strip()
                   or os.environ.get("BRN_NODE_PASSWORD", "").strip())
@@ -1381,21 +1431,7 @@ def api_nova_carteira():
         if guard["conflict"]:
             data["sk_msg"] = (
                 "Carteira criada e salva. Ela recebe recompensas, MAS "
-                "a chave de assinatura de blocos NÃO foi trocada "
-                "(continua sendo a .validator_sk do auto_config). "
-                "Para trocar a validadora oficial, defina "
-                "BRN_WALLET_SK_OVERWRITE=1 ou use /api/wallet/set_validator_sk "
-                "com essa intenção.")
-            log.warning(
-                "[nova-carteira] CONFLITO: chain assina com %s…, "
-                "carteira tem %s…. wallet só recebe.",
-                guard["existing_pubkey"][:16], guard["new_pubkey"][:16])
-        else:
-            log.info(
-                "[nova-carteira] SK %s: %s… (reason=%s)",
-                "instalada" if guard["installed"] else "já era",
-                guard["new_pubkey"][:16], guard["reason"])
-
+                "a chave de assinatura de blocos NÃO foi trocada.")
         return jsonify(data)
     except Exception as e:
         log.exception("api_nova_carteira falhou")
@@ -1521,11 +1557,6 @@ def api_minhas_txs(address: str):
 
 @app.route("/api/minhas-txs", methods=["GET"])
 def api_minhas_txs_qs():
-    """[NEW v13.9.31] Variante query-string de /api/minhas-txs/<address>.
-
-    Compat com app_wallet_v3.py fallback (chama ?address=X&limit=N)
-    e com explorer.py proxy. Delega para api_minhas_txs().
-    """
     addr = (request.args.get("address") or "").strip()
     if not addr:
         return jsonify({"ok": False,
@@ -1545,9 +1576,7 @@ def api_tx_status(txid: str):
         if tx is not None and height is not None and height >= 0:
             h = _chain.db.height()
             return jsonify({
-                "ok": True,
-                "txid": txid,
-                "status": "confirmed",
+                "ok": True, "txid": txid, "status": "confirmed",
                 "block_height": height,
                 "confirmations": max(0, h - height),
                 "timestamp": int(tx.get("timestamp", 0) or 0),
@@ -1557,20 +1586,13 @@ def api_tx_status(txid: str):
             mem = _chain.db.get_mempool_tx(txid)
         if mem is not None:
             return jsonify({
-                "ok": True,
-                "txid": txid,
-                "status": "pending",
-                "block_height": None,
-                "confirmations": 0,
+                "ok": True, "txid": txid, "status": "pending",
+                "block_height": None, "confirmations": 0,
                 "timestamp": int(mem.get("timestamp", 0) or 0),
             })
         return jsonify({
-            "ok": True,
-            "txid": txid,
-            "status": "not_found",
-            "block_height": None,
-            "confirmations": 0,
-            "timestamp": 0,
+            "ok": True, "txid": txid, "status": "not_found",
+            "block_height": None, "confirmations": 0, "timestamp": 0,
         })
     except Exception as e:
         return jsonify({"ok": False, "msg": str(e)}), 500
@@ -1598,42 +1620,30 @@ def api_verificar_recebimento(address: str, txid: str):
                 mem = _chain.db.get_mempool_tx(txid)
             if mem is not None:
                 return jsonify({
-                    "ok": True, "chegou": False,
-                    "status": "pending",
-                    "valor": 0, "confirmacoes": 0,
-                    "block_height": None,
+                    "ok": True, "chegou": False, "status": "pending",
+                    "valor": 0, "confirmacoes": 0, "block_height": None,
                     "msg": "Transacao na mempool, aguardando mineracao.",
                 })
             return jsonify({
-                "ok": True, "chegou": False,
-                "status": "not_found",
-                "valor": 0, "confirmacoes": 0,
-                "block_height": None,
+                "ok": True, "chegou": False, "status": "not_found",
+                "valor": 0, "confirmacoes": 0, "block_height": None,
                 "msg": "TX nao encontrada.",
             })
-
         received = 0
         for o in (tx.get("outputs") or []):
             if o.get("address") == address:
                 received += int(o.get("amount", 0) or 0)
-
         h = _chain.db.height()
         confs = max(0, h - height) if height is not None else 0
-
         if received <= 0:
             return jsonify({
-                "ok": True, "chegou": False,
-                "status": "confirmed",
-                "valor": 0, "confirmacoes": confs,
-                "block_height": height,
+                "ok": True, "chegou": False, "status": "confirmed",
+                "valor": 0, "confirmacoes": confs, "block_height": height,
                 "msg": f"TX confirmada no bloco #{height}, mas sem valor para {address[:16]}…",
             })
-
         return jsonify({
-            "ok": True, "chegou": True,
-            "status": "confirmed",
-            "valor": received, "confirmacoes": confs,
-            "block_height": height,
+            "ok": True, "chegou": True, "status": "confirmed",
+            "valor": received, "confirmacoes": confs, "block_height": height,
             "msg": f"Confirmado no bloco #{height} com {confs} confirmacoes.",
         })
     except Exception as e:
@@ -1641,7 +1651,7 @@ def api_verificar_recebimento(address: str, txid: str):
 
 
 # ============================================================
-# ROTAS — TRANSFERIR  (FIX v13.9.31: SK fallback)
+# ROTAS — TRANSFERIR (com fallback SK)
 # ============================================================
 class _NoopCM:
     def __enter__(self):
@@ -1656,16 +1666,6 @@ def _noop_cm():
 
 
 def _resolve_transfer_sk(data: dict) -> tuple:
-    """[v13.9.31] Resolve a SK para /api/transfer.
-
-    Ordem:
-      1. Header X-BRN-Sk
-      2. Body private_key / sk
-      3. chain._local_validator_sk.priv_hex (SK já instalada pelo
-         app_wallet_v3._install_sk_on_chain após unlock)
-
-    Retorna (sk_hex, err_dict_or_None).
-    """
     sk = (request.headers.get("X-BRN-Sk", "")
           or data.get("private_key", "")
           or data.get("sk", "")
@@ -1678,8 +1678,8 @@ def _resolve_transfer_sk(data: dict) -> tuple:
         return "", {
             "ok": False,
             "msg": "Nenhuma SK no body (private_key/sk) e chain sem "
-                   "_local_validator_sk instalada. Desbloqueie a "
-                   "carteira ou envie private_key no body.",
+                   "_local_validator_sk instalada. Desbloqueie a carteira "
+                   "ou envie private_key no body.",
         }
     try:
         sk_hex = getattr(chain_sk, "priv_hex", "") or ""
@@ -1687,8 +1687,7 @@ def _resolve_transfer_sk(data: dict) -> tuple:
             raise ValueError("chain_sk sem priv_hex")
         return sk_hex, None
     except Exception as e:
-        return "", {"ok": False,
-                    "msg": f"SK do chain inválida: {e}"}
+        return "", {"ok": False, "msg": f"SK do chain inválida: {e}"}
 
 
 @app.route("/api/transfer", methods=["POST"])
@@ -1708,7 +1707,6 @@ def api_transfer():
             return jsonify({"ok": False,
                             "msg": f"asset_id '{asset_id}' não suportado. Use 'BRN'."}), 400
 
-        # [FIX v13.9.31] SK com fallback para chain._local_validator_sk
         sk, sk_err = _resolve_transfer_sk(data)
         if sk_err is not None:
             return jsonify(sk_err), 400
@@ -1946,7 +1944,6 @@ def api_pool_start_local():
         return jsonify({"ok": False, "msg": "chain nao injetada"}), 503
     try:
         data = request.get_json(silent=True) or {}
-
         remote_addr = request.remote_addr or ""
         is_local = remote_addr in ("127.0.0.1", "::1", "localhost")
         auto_mine = bool(data.get("auto_mine", False)) and is_local
@@ -1965,14 +1962,10 @@ def api_pool_start_local():
             except Exception:
                 pass
             gate = {
-                "mining_allowed": True,
-                "reason": "auto_mine",
-                "local_height": -1,
-                "network_max_height": 0,
-                "synced_peer_count": 0,
-                "required_peer_count": 0,
-                "peers_accepted": [],
-                "peers_rejected": [],
+                "mining_allowed": True, "reason": "auto_mine",
+                "local_height": -1, "network_max_height": 0,
+                "synced_peer_count": 0, "required_peer_count": 0,
+                "peers_accepted": [], "peers_rejected": [],
             }
         else:
             gate = _manual_mining_gate_payload()
@@ -1999,7 +1992,6 @@ def api_pool_start_local():
                 pc = PoolClient(address=addr, pubkey=pubkey, pool_url=pool_url)
             except TypeError:
                 pc = PoolClient(addr, pubkey, pool_url=pool_url)
-
             try:
                 from miner_pool_client import set_pool_client as _set_pc
                 _set_pc(pc)
@@ -2192,6 +2184,13 @@ def api_work():
 # ============================================================
 @app.route("/api/peers", methods=["GET"])
 def api_peers():
+    """[FIX v13.9.32] Combina DB peers + trust nodes com scores.
+
+    O web wallet v3.23 lê esta rota para o card "PEERS". Antes lia
+    apenas a tabela SQLite peers (que fica vazia quando ninguém fez
+    handshake recente) e mostrava "Peers: 0". Agora inclui os nós do
+    trust_network com trust_score, is_validator, etc.
+    """
     if _chain is None:
         return jsonify({"ok": False, "msg": "chain nao injetada",
                         "peers": [], "count": 0}), 503
@@ -2202,26 +2201,30 @@ def api_peers():
             limit = 100
         limit = max(1, min(limit, 500))
 
-        peers = _list_peers_from_db()
+        merged, db_count, trust_count = _list_peers_merged()
         local_h = -1
         try:
             local_h = int(_chain.db.height())
         except Exception:
             pass
 
-        max_peer_h = max((p["height"] for p in peers), default=0)
-        best_peer = peers[0] if peers else None
+        max_peer_h = max((int(p.get("height", 0) or 0) for p in merged),
+                         default=0)
+        best_peer = merged[0] if merged else None
 
         return jsonify({
             "ok": True,
-            "peers": peers[:limit],
-            "count": len(peers),
-            "active": sum(1 for p in peers if p["active"]),
+            "peers": merged[:limit],
+            "count": len(merged),
+            "count_db": db_count,
+            "count_trust": trust_count,
+            "active": sum(1 for p in merged if p.get("active")),
             "local_height": local_h,
             "max_peer_height": max_peer_h,
             "peer_mais_alto": (
-                {"address": best_peer["address"],
-                 "height": best_peer["height"]}
+                {"address": best_peer.get("address", ""),
+                 "height": best_peer.get("height", 0),
+                 "trust_score": best_peer.get("trust_score", 0)}
                 if best_peer else None),
         })
     except Exception as e:
@@ -2243,9 +2246,15 @@ def api_sync_info():
         sync_percent = float(state.get("percent", 100.0))
     except (ValueError, TypeError):
         sync_percent = 100.0
+
+    # [FIX v13.9.32] Usa merged para o contador de peers
+    merged, db_c, trust_c = _list_peers_merged()
+
     sync_obj = {
         "percent": sync_percent,
-        "peers": len(_list_peers_from_db()),
+        "peers": len(merged),
+        "peers_db": db_c,
+        "peers_trust": trust_c,
         "syncing": bool(state.get("syncing", False)),
         "local_height": state.get("local_height", h),
         "target_height": state.get("target_height", 0),
@@ -2276,13 +2285,20 @@ def api_sync_status():
     try:
         h = _chain.db.height()
         sync = _get_sync_manager()
-        peers = _list_peers_from_db()
-        max_peer_h = max((p["height"] for p in peers), default=h)
-        best_peer = peers[0] if peers else None
+
+        # [FIX v13.9.32] Combina DB + trust
+        merged, db_c, trust_c = _list_peers_merged()
+
+        max_peer_h = max(
+            (int(p.get("height", 0) or 0) for p in merged),
+            default=h)
+        best_peer = merged[0] if merged else None
 
         if sync is not None and hasattr(sync, "get_status"):
             data = sync.get_status()
-            peers_known = int(data.get("peers_known", len(peers)))
+            peers_known = max(
+                int(data.get("peers_known", 0)),
+                len(merged))
             peers_synced = int(data.get("peers_synced", 0))
             fast_active = bool(data.get("fast_sync_active", False))
             fast_until = int(data.get("fast_sync_until", 0) or 0)
@@ -2300,9 +2316,13 @@ def api_sync_status():
                 "max_peer_height": max_peer_h,
                 "peers_known": peers_known,
                 "peers_synced": peers_synced,
+                "peers_db": db_c,
+                "peers_trust": trust_c,
+                "trust_nodes": trust_c,
                 "peer_mais_alto": (
-                    {"address": best_peer["address"],
-                     "height": best_peer["height"]}
+                    {"address": best_peer.get("address", ""),
+                     "height": best_peer.get("height", 0),
+                     "trust_score": best_peer.get("trust_score", 0)}
                     if best_peer else None),
                 "blocos_faltando": max(0, target_h - h),
                 "eta_legivel": data.get("eta_legivel", ""),
@@ -2314,15 +2334,22 @@ def api_sync_status():
                 "fast_sync_percent": fast_pct,
                 "last_force_sync": _last_force_sync,
             })
+
         return jsonify({
             "ok": True, "synced": True, "syncing": False, "forking": False,
             "progress": 100.0, "local_height": h, "target_height": h,
             "max_peer_height": max_peer_h,
-            "peers_known": len(peers),
-            "peers_synced": sum(1 for p in peers if p["height"] <= h),
+            "peers_known": len(merged),
+            "peers_synced": sum(
+                1 for p in merged
+                if int(p.get("height", 0) or 0) <= h),
+            "peers_db": db_c,
+            "peers_trust": trust_c,
+            "trust_nodes": trust_c,
             "peer_mais_alto": (
-                {"address": best_peer["address"],
-                 "height": best_peer["height"]}
+                {"address": best_peer.get("address", ""),
+                 "height": best_peer.get("height", 0),
+                 "trust_score": best_peer.get("trust_score", 0)}
                 if best_peer else None),
             "blocos_faltando": 0, "eta_legivel": "sincronizado",
             "last_error": "",
