@@ -14,9 +14,8 @@ Detecta automaticamente, na ordem:
     3. Stub (lê peers do DB) se BRN_TRUST_FALLBACK=1
 
   SIGN_COLLECTOR:
-    - Criado quando chain.p2p é injetado (pede sigs aos peers via P2P)
-
-Idempotente. Pode chamar várias vezes. Controlado por BRN_AUTO_WIRE=0 para desligar.
+    - AGORA USA brn_multisig.build_collector() (v2.5 corrigido)
+    - REMOVIDO make_default_collector() antigo interno
 ================================================================
 """
 from __future__ import annotations
@@ -31,7 +30,7 @@ from typing import Optional, Tuple
 log = logging.getLogger("auto_wire")
 BASE_DIR = Path(__file__).resolve().parent
 
-__all__ = ["wire_all", "make_default_collector"]
+__all__ = ["wire_all"]
 
 
 # ============================================================
@@ -140,14 +139,15 @@ def _detect_trust():
 class _StubTrustNetwork:
     """Trust mínimo que lê validadores dos peers do DB.
     Não faz score, ban, nem nada — só evita que `_get_active_validators` retorne [].
+    [CORREÇÃO v1.1]: NÃO abre o banco no __init__ — só na hora de chamar os métodos!
     """
     def __init__(self):
         self.nodes = {}
 
     def _db_pubkeys(self):
+        """Agora abre o banco SOMENTE quando for chamado, não no construtor!"""
         try:
             from blockchain import Blockchain
-            # Hack: usa o DB direto
             from db import ChainDB
             db = ChainDB(str(BASE_DIR / "brn_v2_chain.db"))
             peers = db.listar_peers(apenas_ativos=False) or []
@@ -170,104 +170,6 @@ class _StubTrustNetwork:
 
     def record_block_signed(self, *a, **kw):
         pass
-
-
-# ============================================================
-# SIGN COLLECTOR — pede sigs aos peers via P2P
-# ============================================================
-def make_default_collector(chain):
-    """Cria collector que:
-      1. Assina localmente com a SK do chain
-      2. Pergunta a cada peer P2P: 'assina esse bloco?'
-      3. Retorna as sigs válidas
-    """
-    def collector(block: dict) -> list:
-        p2p = getattr(chain, "p2p", None)
-        if p2p is None:
-            log.debug("[collector] p2p não injetado — só assina local")
-            sigs = []
-            local_sk = getattr(chain, "_local_validator_sk", None)
-            if local_sk is not None:
-                try:
-                    from blockchain import sign_block_as_validator
-                    entry = sign_block_as_validator(block, local_sk)
-                    if entry:
-                        sigs.append(entry)
-                except Exception as e:
-                    log.warning(f"[collector] assinatura local falhou: {e}")
-            return sigs
-
-        try:
-            validators = chain._get_active_validators()
-        except Exception:
-            validators = []
-        if not validators:
-            return []
-
-        # Pega peers do P2P
-        peers: list = []
-        try:
-            peers = p2p.discovery.listar_peers()
-        except Exception:
-            try:
-                stats = p2p.get_peer_stats()
-                peers = [f"{p['ip']}:{p.get('port', 6001)}" for p in stats]
-            except Exception:
-                peers = []
-
-        collected = []
-        seen_pks = set()
-
-        # 1. Assinatura local primeiro (mais rápida e garante pelo menos 1)
-        local_sk = getattr(chain, "_local_validator_sk", None)
-        if local_sk is not None:
-            try:
-                from blockchain import sign_block_as_validator
-                entry = sign_block_as_validator(block, local_sk)
-                if entry and entry.get("pubkey"):
-                    collected.append(entry)
-                    seen_pks.add(entry["pubkey"].strip().lower())
-            except Exception as e:
-                log.warning(f"[collector] local assinatura falhou: {e}")
-
-        # 2. Pede para os peers em paralelo
-        if peers:
-            from concurrent.futures import ThreadPoolExecutor, as_completed
-
-            def ask(peer_str):
-                try:
-                    ip, port_s = peer_str.rsplit(":", 1)
-                    port = int(port_s)
-                    return p2p.request_block_signature(
-                        ip, port, block, timeout=5.0
-                    )
-                except Exception:
-                    return None
-
-            try:
-                with ThreadPoolExecutor(max_workers=min(8, len(peers))) as pool:
-                    futures = {pool.submit(ask, p): p for p in peers[:16]}
-                    for fut in as_completed(futures, timeout=10.0):
-                        try:
-                            entry = fut.result(timeout=0.5)
-                        except Exception:
-                            continue
-                        if not entry:
-                            continue
-                        pk = (entry.get("pubkey") or "").strip().lower()
-                        if not pk or pk in seen_pks:
-                            continue
-                        # Só aceita se estiver na lista de validadores (opcional)
-                        seen_pks.add(pk)
-                        collected.append(entry)
-            except Exception as e:
-                log.debug(f"[collector] parallel ask falhou: {e}")
-
-        log.info("[collector] %d assinatura(s) coletada(s) de %d peer(s)",
-                 len(collected), len(peers))
-        return collected
-
-    return collector
 
 
 # ============================================================
@@ -314,14 +216,22 @@ def wire_all(chain, verbose: bool = True) -> dict:
                 "current_wallet.enc, current_wallet.json)"
             )
 
-    # 3. Sign collector (precisa do p2p — pode chegar depois)
+    # 3. [CORREÇÃO CRÍTICA] SIGN COLLECTOR — USA brn_multisig v2.5!
     if (getattr(chain, "_sign_collector", None) is None
-            and getattr(chain, "p2p", None) is not None):
+            and getattr(chain, "p2p", None) is not None
+            and getattr(chain, "_local_validator_sk", None) is not None):
         try:
-            chain.set_sign_collector(make_default_collector(chain))
+            import brn_multisig
+            collector = brn_multisig.build_collector(
+                chain,
+                chain._local_validator_sk,
+                chain.p2p
+            )
+            chain.set_sign_collector(collector)
             result["sign_collector"] = True
+            log.info("[auto_wire] ✅ brn_multisig v2.5 collector INSTALADO!")
         except Exception as e:
-            result["warnings"].append(f"set_sign_collector: {e}")
+            result["warnings"].append(f"brn_multisig build_collector falhou: {e}")
 
     # 4. P2P global (se server.py já criou)
     if getattr(chain, "p2p", None) is None:
@@ -330,10 +240,21 @@ def wire_all(chain, verbose: bool = True) -> dict:
             p2p = _get_p2p_manager()
             if p2p is not None:
                 chain.set_p2p(p2p)
-                # tenta collector de novo
-                if getattr(chain, "_sign_collector", None) is None:
-                    chain.set_sign_collector(make_default_collector(chain))
-                    result["sign_collector"] = True
+                # tenta collector de novo AGORA que p2p foi injetado
+                if (getattr(chain, "_sign_collector", None) is None
+                        and getattr(chain, "_local_validator_sk", None) is not None):
+                    try:
+                        import brn_multisig
+                        collector = brn_multisig.build_collector(
+                            chain,
+                            chain._local_validator_sk,
+                            chain.p2p
+                        )
+                        chain.set_sign_collector(collector)
+                        result["sign_collector"] = True
+                        log.info("[auto_wire] ✅ brn_multisig v2.5 collector INSTALADO (pós-p2p)!")
+                    except Exception as e:
+                        result["warnings"].append(f"brn_multisig build_collector (pós-p2p): {e}")
         except Exception:
             pass
 
