@@ -22,7 +22,9 @@ import argparse
 import hashlib
 import json
 import os
+import shutil
 import socket
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -30,7 +32,7 @@ from pathlib import Path
 try:
     import requests
 except ImportError:
-    print("[X] requests nao instalado: pip install requests")
+    print("[X] requests nao instalado: python3 -m pip install -r requirements.txt")
     sys.exit(1)
 
 
@@ -196,6 +198,29 @@ def check_config() -> dict:
     info(f"P2P porta: {p2p_port}")
     info(f"API: {API}")
     info(f"Modo: {'ORIGEM' if IS_ORIGIN else 'CLIENTE'}")
+
+    tailscale = shutil.which("tailscale")
+    result["tailscale_connected"] = False
+    if tailscale:
+        try:
+            status = subprocess.run(
+                [tailscale, "status", "--peers=false"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            text = (status.stdout + status.stderr).strip()
+            if status.returncode == 0 and "logged out" not in text.lower():
+                result["tailscale_connected"] = True
+                ok("Tailscale conectado")
+            else:
+                warn("Tailscale desconectado ou sem login")
+                info("Execute 'tailscale up' nesta máquina antes de testar pares Tailscale")
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            warn(f"Tailscale não pôde ser consultado: {exc}")
+    else:
+        warn("Tailscale não instalado")
 
     return result
 
