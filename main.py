@@ -1,5 +1,17 @@
-"""main.py — Entrypoint do nó BRN (v13.9.30)
+"""main.py — Entrypoint do nó BRN (v13.9.31)
 ================================================================
+v13.9.31 (2026-12-23) — INTEGRAÇÃO OPCIONAL DE MÓDULOS CLI:
+  [NEW] _verify_reorg_integration(): loga se blockchain.py expõe
+        reorg_to. Read-only, não altera nada.
+  [NEW] _validator_diagnostics_loop(): roda validator_manager.mode_check()
+        periodicamente (opt-in via BRN_VALIDATOR_DIAG_INTERVAL).
+        Read-only — lê o JSON, não escreve.
+  [NEW] _sync_global_fallback_loop(): fallback via sync_global.py
+        SOMENTE quando P2P off E HTTP-sync off, e opt-in via
+        BRN_USE_SYNC_GLOBAL=1. Evita race com ChainSyncManager.
+  [MELH] Aviso de auto-promote falho agora aponta para o comando
+        manual correto (pare o nó + validator_manager.py --promote).
+
 v13.9.30 (2026-12-23) — AUTO-PROMOTE SK + PEER DISCOVERY MULTI-SOURCE:
   [NEW] _ensure_local_validator_promoted(): promove automaticamente
         a SK local no trust (is_validator=True, trust_score=1000,
@@ -36,7 +48,7 @@ v13.9.30 (2026-12-23) — AUTO-PROMOTE SK + PEER DISCOVERY MULTI-SOURCE:
 """
 from __future__ import annotations
 
-__version__ = "13.9.30"
+__version__ = "13.9.31"
 
 import argparse
 import hashlib
@@ -57,7 +69,7 @@ os.chdir(BASE_DIR)
 try:
     from version import VERSION, BUILD_DATE
 except ImportError:
-    VERSION = "13.9.30"
+    VERSION = "13.9.31"
     BUILD_DATE = "2026-12-23"
 
 try:
@@ -579,6 +591,107 @@ def _read_all_peer_sources() -> list:
         pass
 
     return out
+
+
+# ============================================================
+# [NEW v13.9.31] Integração opcional de módulos CLI
+# ============================================================
+def _verify_reorg_integration(log) -> dict:
+    """Loga se blockchain.py expõe reorg_to e se reorg.py é importável.
+
+    Read-only — não altera estado. Serve para o operador saber se
+    reorgs automáticas estão realmente cabeadas.
+    """
+    out = {"blockchain_reorg_to": False, "reorg_module": False}
+    try:
+        from blockchain import Blockchain
+        out["blockchain_reorg_to"] = hasattr(Blockchain, "reorg_to")
+    except Exception:
+        pass
+    try:
+        import reorg as _rg  # noqa: F401
+        out["reorg_module"] = True
+    except ImportError:
+        pass
+
+    if out["blockchain_reorg_to"]:
+        log.info("[reorg] blockchain.reorg_to disponível — reorgs automáticas OK")
+    elif out["reorg_module"]:
+        log.warning("[reorg] reorg.py presente mas blockchain.reorg_to ausente — "
+                    "reorgs NÃO rodarão automaticamente")
+    else:
+        log.debug("[reorg] reorg.py não encontrado")
+    return out
+
+
+def _validator_diagnostics_loop(stop_evt: threading.Event,
+                                interval: int = 600) -> None:
+    """Roda validator_manager.mode_check() periodicamente.
+
+    Read-only: só lê trust_network.json e imprime. NÃO promove nem
+    grava nada. Opt-in via BRN_VALIDATOR_DIAG_INTERVAL (>=60s).
+    """
+    log = logging.getLogger("main")
+    try:
+        import validator_manager as _vm
+    except Exception as e:
+        log.debug("[validator-mgr] indisponível: %s", e)
+        return
+
+    # Espera o boot estabilizar antes do primeiro check
+    if stop_evt.wait(30):
+        return
+    while True:
+        try:
+            _vm.mode_check()
+        except SystemExit:
+            pass
+        except Exception as e:
+            log.debug("[validator-diag] %s", e)
+        if stop_evt.wait(interval):
+            return
+
+
+def _sync_global_fallback_loop(peers: list, db_path: str,
+                               stop_evt: threading.Event,
+                               interval: int = 300) -> None:
+    """Fallback de sync via sync_global.py.
+
+    SÓ pode rodar quando NÃO existe ChainSyncManager ativo nem HTTP-sync
+    contra pool_url — do contrário ambos chamam accept_block em
+    concorrência e corrompem a altura (race no SQLite WAL).
+    """
+    log = logging.getLogger("main")
+    if not peers:
+        return
+    try:
+        import sync_global as _sg
+    except Exception as e:
+        log.debug("[sync-global] indisponível: %s", e)
+        return
+
+    log.info("[sync-global] fallback ATIVO (peers=%d, intervalo=%ds)",
+             len(peers), interval)
+    # Espera 60s antes do primeiro ciclo
+    if stop_evt.wait(60):
+        return
+    while True:
+        try:
+            saved_argv = sys.argv
+            argv = ["sync_global.py", "--only", "--db", db_path]
+            for p in peers:
+                argv.extend(["--peer", p])
+            sys.argv = argv
+            try:
+                _sg.main()
+            except SystemExit:
+                pass
+            finally:
+                sys.argv = saved_argv
+        except Exception as e:
+            log.warning("[sync-global] ciclo falhou: %s", e)
+        if stop_evt.wait(interval):
+            return
 
 
 # ============================================================
@@ -1721,6 +1834,10 @@ def _auto_configure(chain, p2p, trust, web_port: int, is_origin: bool,
             else:
                 log.warning("[AUTO-CONFIG] ⚠️ auto-promote não fez nada: %s",
                             prom.get("reason"))
+                log.warning("[AUTO-CONFIG] Corrija manualmente: pare o nó e "
+                            "rode 'python validator_manager.py --promote' "
+                            "(o mode_promote() do módulo escreve o JSON; "
+                            "o TrustNetwork em memória é quem manda)")
         except Exception as e:
             log.warning("[AUTO-CONFIG] auto-promote exception: %s", e)
 
@@ -1978,6 +2095,54 @@ def main() -> int:
 
     if p2p:
         _setup_broadcast(chain, p2p)
+
+    # [NEW v13.9.31] Verifica integração de reorg (read-only)
+    _verify_reorg_integration(log)
+
+    # [NEW v13.9.31] Fallback sync_global — opt-in e mutuamente exclusivo
+    _http_sync_active = (not is_origin
+                         and bool(cfg["pool_url"])
+                         and _HAS_REQUESTS)
+    if (os.environ.get("BRN_USE_SYNC_GLOBAL", "0") == "1"
+            and sync_mgr is None
+            and not _http_sync_active):
+        try:
+            sg_peers = []
+            if cfg.get("bootstrap"):
+                for item in cfg["bootstrap"].split(","):
+                    s = item.strip()
+                    if ":" in s:
+                        ip = s.rsplit(":", 1)[0]
+                        if ip and not ip.startswith("127.") and ip != "0.0.0.0":
+                            sg_peers.append(f"http://{ip}:5000")
+            if sg_peers:
+                threading.Thread(
+                    target=_sync_global_fallback_loop,
+                    args=(sg_peers, db_path, _stop_bg, 300),
+                    daemon=True, name="SyncGlobalFallback").start()
+                log.info("[sync-global] fallback agendado (peers=%d)",
+                         len(sg_peers))
+            else:
+                log.info("[sync-global] sem peers bootstrap válidos — inativo")
+        except Exception as e:
+            log.debug("[sync-global] setup falhou: %s", e)
+    elif os.environ.get("BRN_USE_SYNC_GLOBAL", "0") == "1":
+        log.info("[sync-global] ignorado — outro mecanismo de sync já está ativo "
+                 "(sync_mgr=%s http_sync=%s)",
+                 bool(sync_mgr), _http_sync_active)
+
+    # [NEW v13.9.31] Diagnóstico periódico de validadores (opt-in)
+    try:
+        diag_interval = int(os.environ.get(
+            "BRN_VALIDATOR_DIAG_INTERVAL", "0") or "0")
+    except (ValueError, TypeError):
+        diag_interval = 0
+    if diag_interval >= 60:
+        threading.Thread(
+            target=_validator_diagnostics_loop,
+            args=(_stop_bg, diag_interval),
+            daemon=True, name="ValidatorDiag").start()
+        log.info("[validator-mgr] diagnósticos a cada %ds", diag_interval)
 
     _setup_trust_daemon(chain, trust, p2p,
                         password=_get_identity_password(),
