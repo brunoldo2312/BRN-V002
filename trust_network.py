@@ -1,41 +1,42 @@
-# trust_network.py — Rede de confiança e reputação do BRN (v3.15.3)
+# trust_network.py — Rede de confiança e reputação do BRN (v3.15.4)
 # ================================================================
+# v3.15.4 (2026-12-23) — FIXES DE PERSISTÊNCIA E VALIDADOR:
+#   [FIX] flush() agora retorna bool (True se persistiu, False se
+#         falhou). Antes retornava None e save() sempre retornava
+#         True mesmo quando flush falhava silenciosamente — enganava
+#         main.py::_ensure_local_validator_promoted e
+#         validator_manager::mode_promote, marcando persisted=True
+#         sem ter gravado o JSON (admin reiniciava, promoção perdida).
+#   [FIX] remove_ghosts() guarda n.public_key contra None. Antes,
+#         um nó legado com "public_key": null em trust_network.json
+#         causava AttributeError: 'NoneType' object has no attribute
+#         'lower' — crashava remove_ghosts() inteiro.
+#   [FIX] get_top_validators() e get_active_validators() NÃO caem
+#         mais para o dict key (pk) quando n.public_key é vazio/None.
+#         Antes, um validator sem public_key vazava o dict key (IP
+#         ou node_id) na lista de validadores, inflando o quórum:
+#         blockchain._required_signatures() exigia N+1 sigs quando
+#         só N peers reais existiam → bloco rejeitado para sempre.
+#         Agora: skip com log.debug.
+#   [KEEP] 100% do v3.15.3: add_or_update_node, flush com reset de
+#         _dirty, dedup por n.public_key, register_node com isinstance,
+#         save() como alias, probe_and_prune, handle_ping,
+#         register_new_validator, record_block_signed (auto-promote),
+#         apply_decay, remove_ghosts (com fix), _prune_inactive,
+#         flush com assinatura Ed25519 do Origin, pin
+#         BRN_ORIGIN_PUBKEY, merge local para clientes.
+#
 # v3.15.3 (2026-12-21) — FIXES CRÍTICOS DO PIPELINE MULTI-SIG:
-#   [FIX CRÍTICO] Adicionado método add_or_update_node(pubkey,
-#         trust_score=, is_validator=, address=, peer_addr=,
-#         node_id=). Sem ele, server.py::_add_validator_to_trust
-#         caía no fallback posicional `register_node(pubkey, 500.0,
-#         True)` que passava trust_score como address e
-#         is_validator como public_key, causando AttributeError
-#         ('bool' object has no attribute 'strip'). Resultado:
-#         /api/wallet/integrate SEMPRE retornava HTTP 500 e
-#         wallet_integrator.integrate_and_propagate() NUNCA
-#         propagava a pubkey ao Origin — multi-sig quebrado.
-#   [FIX] flush() para clientes agora reseta self._dirty=False além
-#         de self._dirty_local=False. Antes, _dirty ficava True para
-#         sempre após qualquer mudança (I/O de 240 writes/hora
-#         mesmo sem alteração de estado).
-#   [FIX] get_top_validators() e get_active_validators() agora
-#         deduplicam por n.public_key (não pelo dict key). Antes,
-#         se um nó fosse registrado com node_id != public_key
-#         (ex: handle_ping com peer_addr), retornavam strings
-#         não-pubkey (IPs) na lista de validadores → blockchain
-#         tentava bytes.fromhex(IP) e falhava silenciosamente.
-#   [FIX] register_node() valida tipos (isinstance) antes de .strip()
-#         em address/public_key/peer_addr — evita AttributeError
-#         confuso quando um caller passa valor errado.
-#   [NEW] Método save() como alias de flush() — compat com
-#         server.py::_persist_trust que tenta "save", "save_to_disk",
-#         "persist", "_save". Agora retorna True em vez de warning.
-#   [KEEP] 100% do v3.15.2: probe_and_prune (global movido),
-#         handle_ping, register_new_validator, record_block_signed
-#         (auto-promote), apply_decay, remove_ghosts, _prune_inactive,
-#         flush com assinatura Ed25519 do Origin, pin BRN_ORIGIN_PUBKEY,
-#         merge local para clientes.
+#   [FIX CRÍTICO] Adicionado método add_or_update_node(...)
+#   [FIX] flush() para clientes agora reseta _dirty=False
+#   [FIX] get_top_validators() e get_active_validators() dedup por n.public_key
+#   [FIX] register_node() valida tipos antes de .strip()
+#   [NEW] save() como alias de flush()
+#   [KEEP] 100% do v3.15.2
 # ================================================================
 from __future__ import annotations
 
-__version__ = "3.15.3"
+__version__ = "3.15.4"
 
 import json
 import logging
@@ -358,7 +359,6 @@ class TrustNetwork:
                         tcp_timeout: Optional[float] = None,
                         max_fails: Optional[int] = None,
                         local_pubkey: Optional[str] = None) -> dict:
-        # [FIX v3.15.2] O global DEVE ser a primeira coisa da função!
         global PROBE_TCP_TIMEOUT, PROBE_HTTP_TIMEOUT
 
         if not PROBE_ENABLED:
@@ -399,7 +399,7 @@ class TrustNetwork:
 
         with self._lock:
             snapshot = [
-                (nid, n.public_key.lower() if n.public_key else "",
+                (nid, (n.public_key or "").lower(),
                  n.peer_addr or "", bool(n.is_validator))
                 for nid, n in self.nodes.items()
             ]
@@ -642,25 +642,12 @@ class TrustNetwork:
         return True
 
     # ============================================================
-    # [NEW v3.15.3] add_or_update_node — API de alto nível
+    # add_or_update_node — API de alto nível
     # ============================================================
     def add_or_update_node(self, pubkey: str, trust_score: float = 500.0,
                            is_validator: bool = False, address: str = "",
                            peer_addr: str = "", node_id: str = "") -> NodeRecord:
-        """Adiciona ou atualiza um nó no trust (API de alto nível).
-
-        [NEW v3.15.3] Aceita a assinatura EXATA que server.py::
-        _add_validator_to_trust chama no primary path:
-            add_or_update_node(pubkey, trust_score=500.0,
-                               is_validator=True, address=...,
-                               peer_addr=..., node_id=...)
-
-        Sem este método, server.py caía no fallback posicional
-        `register_node(pubkey, 500.0, True)` que passava
-        trust_score como address e is_validator como public_key,
-        causando AttributeError ('bool' has no attribute 'strip')
-        — e /api/wallet/integrate SEMPRE retornava 500.
-        """
+        """Adiciona ou atualiza um nó no trust (API de alto nível)."""
         pk = (pubkey or "").strip().lower() if isinstance(pubkey, str) else ""
         if not pk:
             raise ValueError("add_or_update_node: pubkey vazia")
@@ -747,13 +734,7 @@ class TrustNetwork:
     def register_node(self, node_id: str, address: str = "",
                       public_key: str = "",
                       peer_addr: str = "") -> NodeRecord:
-        """Registra (ou atualiza) um nó no trust.
-
-        [FIX v3.15.3] Valida tipos (isinstance) antes de .strip().
-        Antes, `register_node(pubkey, 500.0, True)` (do bug de
-        server.py) causava AttributeError: 'bool' has no attribute
-        'strip' em vez de mensagem clara.
-        """
+        """Registra (ou atualiza) um nó no trust."""
         nid = (node_id or "").strip() if isinstance(node_id, str) else ""
         if not nid:
             raise ValueError("register_node: node_id vazio")
@@ -934,17 +915,17 @@ class TrustNetwork:
             self._mark_dirty()
 
     # ============================================================
-    # [FIX v3.15.3] Dedupe por n.public_key (não pelo dict key)
+    # get_top_validators / get_active_validators
+    # [FIX v3.15.4] skip empty public_key — não cai para dict key
     # ============================================================
     def get_top_validators(self, count: int = MAX_VALIDATORS) -> List[str]:
         """Top N validadores por trust_score. Não exige connected.
 
-        [FIX v3.15.3] Deduplica por n.public_key (não pelo dict key).
-        Antes, um nó registrado via register_node com node_id !=
-        public_key (ex: IP como node_id) era retornado 2x — a chave
-        do dict E o IP. Depois, blockchain._get_trust_validators
-        passava a string "100.1.1.1:6001" para bytes.fromhex(),
-        que falhava silenciosamente (contém ':').
+        [FIX v3.15.4] NÃO cai mais para o dict key (pk) quando
+        n.public_key é vazio/None. Antes, um validator sem public_key
+        vazava o dict key (IP/node_id) na lista, inflando o quórum
+        exigido por blockchain._required_signatures() → bloco
+        rejeitado para sempre.
         """
         try:
             count = max(1, int(count))
@@ -956,8 +937,16 @@ class TrustNetwork:
             for pk, n in self.nodes.items():
                 if not n.is_validator or n.banned:
                     continue
-                real_pk = (n.public_key or pk or "").strip().lower()
-                if not real_pk or real_pk in seen:
+                # [FIX v3.15.4] Só considera public_key real — nunca dict key
+                real_pk = (n.public_key or "").strip().lower()
+                if not real_pk:
+                    log.debug(
+                        "[TrustNetwork] get_top_validators: nó %s sem "
+                        "public_key — ignorado",
+                        (n.node_id or pk)[:16],
+                    )
+                    continue
+                if real_pk in seen:
                     continue
                 seen.add(real_pk)
                 candidates.append((real_pk, n.trust_score))
@@ -967,7 +956,7 @@ class TrustNetwork:
     def get_active_validators(self, count: int = MAX_VALIDATORS) -> List[str]:
         """Top N validadores ATIVOS (connected ou last_seen recente).
 
-        [FIX v3.15.3] Deduplica por n.public_key (não pelo dict key).
+        [FIX v3.15.4] Mesma correção: skip empty public_key.
         """
         try:
             count = max(1, int(count))
@@ -983,8 +972,16 @@ class TrustNetwork:
                     continue
                 if not (n.connected or n.last_seen >= cutoff):
                     continue
-                real_pk = (n.public_key or pk or "").strip().lower()
-                if not real_pk or real_pk in seen:
+                # [FIX v3.15.4] Só considera public_key real
+                real_pk = (n.public_key or "").strip().lower()
+                if not real_pk:
+                    log.debug(
+                        "[TrustNetwork] get_active_validators: nó %s sem "
+                        "public_key — ignorado",
+                        (n.node_id or pk)[:16],
+                    )
+                    continue
+                if real_pk in seen:
                     continue
                 seen.add(real_pk)
                 candidates.append((real_pk, n.trust_score))
@@ -1130,13 +1127,21 @@ class TrustNetwork:
             return n_affected
 
     def remove_ghosts(self, max_age_s: int = 300) -> int:
+        """Remove nós inativos de baixo score.
+
+        [FIX v3.15.4] Guarda n.public_key contra None — antes,
+        um nó legado com "public_key": null causava AttributeError
+        no .lower() e crashava o método inteiro.
+        """
         now = time.time()
         to_remove = []
         with self._lock:
             for nid, n in list(self.nodes.items()):
-                if self._origin_pubkey and n.public_key.lower() == self._origin_pubkey:
+                # [FIX v3.15.4] guard contra None
+                pub = (n.public_key or "").strip().lower()
+                if self._origin_pubkey and pub == self._origin_pubkey:
                     continue
-                if self._local_pubkey and n.public_key.lower() == self._local_pubkey:
+                if self._local_pubkey and pub == self._local_pubkey:
                     continue
                 if n.trust_score >= SCORE_PROTECTED:
                     continue
@@ -1178,10 +1183,24 @@ class TrustNetwork:
         if not self.is_origin:
             self._dirty_local = True
 
-    def flush(self) -> None:
+    # ============================================================
+    # [FIX v3.15.4] flush retorna bool; save() propaga
+    # ============================================================
+    def flush(self) -> bool:
+        """Persiste o estado em disco.
+
+        Retorna:
+          - True: persistiu (ou não havia nada a persistir)
+          - False: falha real de I/O
+
+        [FIX v3.15.4] Antes retornava None e save() não conseguia
+        distinguir sucesso de falha (sempre retornava True).
+        Agora main.py::_ensure_local_validator_promoted e
+        validator_manager::mode_promote podem detectar a falha.
+        """
         with self._lock:
             if not self._dirty and not self._dirty_local:
-                return
+                return True  # nada a fazer = sucesso
             self._prune_inactive()
             data = {
                 "nodes": {nid: n.to_dict() for nid, n in self.nodes.items()},
@@ -1207,20 +1226,19 @@ class TrustNetwork:
                     json.dump(data, f, indent=2, ensure_ascii=False)
                 os.replace(tmp_main, data_file)
                 with self._lock:
-                    # [FIX v3.15.3] reseta _dirty também (antes só _dirty_local).
-                    # Sem isso, _dirty ficava True para sempre após qualquer
-                    # mudança — early-return do flush nunca disparava e
-                    # cliente reescrevia 240x/hora sem mudança real.
                     self._dirty = False
                     self._dirty_local = False
                     self._last_flush = time.time()
+                return True
             except Exception as e:
                 log.error("[TrustNetwork] flush local falhou: %s", e)
-            return
+                return False
 
         try:
             if node_sk is not None:
-                payload = json.dumps(data, sort_keys=True, separators=(",", ":")).encode("utf-8")
+                payload = json.dumps(
+                    data, sort_keys=True, separators=(",", ":")
+                ).encode("utf-8")
                 sig = node_sk.sign(payload)
                 data["signature"] = sig.hex()
                 pub = node_sk.public_key().public_bytes_raw().hex()
@@ -1241,22 +1259,19 @@ class TrustNetwork:
                 self._dirty = False
                 self._dirty_local = False
                 self._last_flush = time.time()
-        except Exception as e:
-            log.error("[TrustNetwork] flush falhou: %s", e)
-
-    def save(self) -> bool:
-        """[NEW v3.15.3] Alias de flush(). Compat com server.py::
-        _persist_trust que tenta "save", "save_to_disk", "persist", "_save".
-
-        Retorna True se persistiu (não verifica erro de I/O — só
-        confirma que flush() foi chamado sem exception).
-        """
-        try:
-            self.flush()
             return True
         except Exception as e:
-            log.debug("[TrustNetwork] save(): %s", e)
+            log.error("[TrustNetwork] flush falhou: %s", e)
             return False
+
+    def save(self) -> bool:
+        """[FIX v3.15.4] Propaga o resultado real de flush().
+
+        Antes sempre retornava True mesmo quando flush() falhava
+        silenciosamente — enganando main.py e validator_manager
+        que marcavam persisted=True sem gravação real.
+        """
+        return self.flush()
 
     def shutdown(self) -> None:
         self._stop_flush.set()
@@ -1273,7 +1288,9 @@ class TrustNetwork:
                 data.pop("saved_at", None)
 
                 if sig_hex and origin_pub_hex:
-                    payload = json.dumps(data, sort_keys=True, separators=(",", ":")).encode("utf-8")
+                    payload = json.dumps(
+                        data, sort_keys=True, separators=(",", ":")
+                    ).encode("utf-8")
                     try:
                         pinned = (os.environ.get("BRN_ORIGIN_PUBKEY") or "").strip().lower()
                         if pinned:
