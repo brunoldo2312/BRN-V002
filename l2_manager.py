@@ -1,7 +1,20 @@
 # -*- coding: utf-8 -*-
 """
-l2_manager.py — Gerencia ordens L2 BTC→BRN (v1.1)
+l2_manager.py — Gerencia ordens L2 BTC→BRN (v1.2)
 ================================================================
+v1.2:
+  [FIX] _confirmations_required() não estava definido — chamado em
+        create_order() e quote(), causava NameError em runtime.
+        Agora: importa do contracts.factory se existir, senão usa
+        env BRN_L2_CONFIRMATIONS (default 3).
+  [FIX] _format_order() estava truncado — completado com 'l2_hash',
+        'l2_txid', 'created_at_str', 'expires_at_str'.
+  [NEW] _fmt_ts() helper para timestamps legíveis.
+  [NEW] get_order_by_btc_txid() — lookup reverso (útil para
+        auditoria de overpayment do btc_watcher).
+  [KEEP] 100% do v1.1: fix das chaves em apply_btc_deposit,
+         alias btc_expected_sats em _format_order.
+
 v1.1:
   [FIX] CRÍTICO: apply_btc_deposit() acessava escrow["btc_expected_sats"]
         mas _format_order() retorna "btc_amount_sats".
@@ -18,6 +31,7 @@ v1.0:
 from __future__ import annotations
 
 import logging
+import os
 import time
 from decimal import Decimal, ROUND_DOWN
 
@@ -74,6 +88,30 @@ def _default_btc_address() -> str:
     if not a or a.startswith("bc1qSEU_"):
         return ""
     return a
+
+
+# [NEW v1.2] Helper de timestamp para UI
+def _fmt_ts(ts) -> str:
+    """Timestamp (epoch) → string legível. Vazio se inválido."""
+    try:
+        t = int(ts or 0)
+        if t <= 0:
+            return ""
+        return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t))
+    except Exception:
+        return ""
+
+
+# [FIX v1.2] _confirmations_required estava indefinido
+try:
+    from contracts.factory import _confirmations_required  # type: ignore
+except ImportError:
+    def _confirmations_required() -> int:
+        """Fallback: lê BRN_L2_CONFIRMATIONS do env (default 3)."""
+        try:
+            return max(1, int(os.environ.get("BRN_L2_CONFIRMATIONS", "3")))
+        except (ValueError, TypeError):
+            return 3
 
 
 # ============================================================
@@ -134,6 +172,8 @@ class L2Manager:
             "btc_address":       btc_addr,
             "btc_amount":        str(sats_to_coin(btc_amount_sats)),
             "btc_amount_sats":   btc_amount_sats,
+            # [KEEP v1.1] alias compat com btc_watcher (usa btc_expected_sats)
+            "btc_expected_sats": btc_amount_sats,
             "brn_amount":        str(sats_to_coin(escrow.brn_amount)),
             "brn_amount_sats":   escrow.brn_amount,
             "buyer":             buyer_brn_address,
@@ -162,6 +202,21 @@ class L2Manager:
             return None
 
         return self._format_order(row)
+
+    # [NEW v1.2] Lookup reverso por txid (usado para auditoria)
+    def get_order_by_btc_txid(self, btc_txid: str) -> dict | None:
+        """Encontra escrow pelo btc_txid. Útil para debug/auditoria."""
+        if not btc_txid:
+            return None
+        try:
+            rows = self.db.get_l2_escrows() or []
+        except Exception as e:
+            log.warning(f"get_l2_escrows: {e}")
+            return None
+        for r in rows:
+            if r.get("btc_txid") == btc_txid:
+                return self._format_order(r)
+        return None
 
     def list_orders(self,
                     buyer: str | None = None,
@@ -296,8 +351,6 @@ class L2Manager:
         [FIX v1.1] Duas correções críticas:
           - escrow["btc_expected_sats"] → escrow["btc_amount_sats"]
           - escrow["brn_amount"]       → escrow["brn_amount_sats"]
-        Ambos estavam mascarados porque o auto-teste só roda com
-        blockchain=None e não chega até aqui.
         """
         if self.blockchain is None:
             return {"ok": False, "msg": "blockchain nao injetada"}
@@ -333,7 +386,8 @@ class L2Manager:
         brn_amount_sats = int(escrow["brn_amount_sats"])
 
         # atualiza status para BTC_DETECTED
-        self.db.update_l2_escrow_status(escrow_id, STATUS_BTC_DETECTED, btc_txid=btc_txid)
+        self.db.update_l2_escrow_status(escrow_id, STATUS_BTC_DETECTED,
+                                         btc_txid=btc_txid)
 
         # monta l2_tx para blockchain.add_l2_transaction
         l2_tx = {
@@ -360,13 +414,13 @@ class L2Manager:
         }
 
     # ============================================================
-    # FORMAT
+    # FORMAT — [FIX v1.2] completado (estava truncado)
     # ============================================================
     @staticmethod
     def _format_order(row: dict) -> dict:
         status = row.get("status", "")
 
-        # [FIX v1.1] Aceita os dois formatos de chave que podem aparecer
+        # [KEEP v1.1] Aceita os dois formatos de chave que podem aparecer
         # em escrows antigos salvos no DB.
         btc_sats = int(
             row.get("btc_amount_sats")
@@ -379,6 +433,10 @@ class L2Manager:
             or 0
         )
 
+        # [NEW v1.2] timestamps legíveis para UI
+        created_at = int(row.get("created_at", 0) or 0)
+        expires_at = int(row.get("expires_at", 0) or 0)
+
         return {
             "escrow_id":         row.get("escrow_id", ""),
             "creator":           row.get("creator", ""),
@@ -389,9 +447,84 @@ class L2Manager:
             "btc_txid":          row.get("btc_txid", ""),
             "btc_amount":        str(sats_to_coin(btc_sats)),
             "btc_amount_sats":   btc_sats,
-            # alias retroativo — alguns callers antigos procuram este nome
+            # [KEEP v1.1] alias retroativo — btc_watcher usa este nome
             "btc_expected_sats": btc_sats,
             "brn_amount":        str(sats_to_coin(brn_sats)),
             "brn_amount_sats":   brn_sats,
-            "created_at":        int(row.get("created_at", 0) or 0),
-            "expires_at":        int(row
+            "created_at":        created_at,
+            "expires_at":        expires_at,
+            # [NEW v1.2] campos adicionais (opcionais, não quebram nada)
+            "l2_hash":           row.get("l2_hash", ""),
+            "l2_txid":           row.get("l2_txid", ""),
+            "created_at_str":    _fmt_ts(created_at),
+            "expires_at_str":    _fmt_ts(expires_at),
+        }
+
+
+# ============================================================
+# AUTO-TESTE (sem rede / sem DB real)
+# ============================================================
+if __name__ == "__main__":
+    import sys
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+
+    print(f"l2_manager.py v1.2 — auto-teste")
+    print("=" * 60)
+
+    # 1. sats/coin roundtrip
+    assert sats_to_coin(1) == Decimal("0.00000001")
+    assert coin_to_sats("0.00000001") == 1
+    assert coin_to_sats("1.0") == 100_000_000
+    print("  [ok] sats_to_coin / coin_to_sats")
+
+    # 2. _confirmations_required existe
+    c = _confirmations_required()
+    assert isinstance(c, int) and c >= 1
+    print(f"  [ok] _confirmations_required() = {c}")
+
+    # 3. _format_order com chaves antigas
+    row_old = {
+        "escrow_id": "esc1", "btc_expected_sats": 100_000,
+        "brn_amount": 50_000_000_000, "status": "OPEN",
+        "created_at": 1700000000, "expires_at": 1700086400,
+    }
+    fmt = L2Manager._format_order(row_old)
+    assert fmt["btc_amount_sats"] == 100_000
+    assert fmt["btc_expected_sats"] == 100_000
+    assert fmt["brn_amount_sats"] == 50_000_000_000
+    print("  [ok] _format_order (chaves antigas)")
+
+    # 4. _format_order com chaves novas
+    row_new = {
+        "escrow_id": "esc2", "btc_amount_sats": 200_000,
+        "brn_amount_sats": 100_000_000_000, "status": "BTC_DETECTED",
+        "created_at": 1700000000, "expires_at": 1700086400,
+        "l2_hash": "abc123",
+    }
+    fmt2 = L2Manager._format_order(row_new)
+    assert fmt2["btc_amount_sats"] == 200_000
+    assert fmt2["btc_expected_sats"] == 200_000  # alias
+    assert fmt2["l2_hash"] == "abc123"
+    print("  [ok] _format_order (chaves novas)")
+
+    # 5. _fmt_ts
+    s = _fmt_ts(1700000000)
+    assert s.startswith("2023-")
+    assert _fmt_ts(0) == ""
+    assert _fmt_ts(None) == ""
+    print("  [ok] _fmt_ts")
+
+    # 6. L2Error
+    try:
+        raise L2Error("teste")
+    except L2Error as e:
+        assert str(e) == "teste"
+    print("  [ok] L2Error")
+
+    print()
+    print("=" * 60)
+    print(" TODOS OS TESTES PASSARAM")
+    print("=" * 60)
