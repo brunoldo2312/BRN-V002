@@ -1,6 +1,20 @@
 """
-security.py — Camada de segurança HTTP do BRN (v6.3)
+security.py — Camada de segurança HTTP do BRN (v6.4)
 ================================================================
+v6.4 (2026-12-23) — FIXES DE REDAÇÃO E SANITIZAÇÃO:
+  [FIX] _is_sensitive_key: adiciona "sk_hex", "sk-" e "private" como
+        substrings sensíveis. Antes, "validator_sk_hex" e "priv_key"
+        (com hífen) NÃO eram redigidos no audit log, vazando chave
+        privada em texto puro.
+  [FIX] _sanitize: remove caracteres de controle (\\r, \\n, ANSI
+        escapes, null bytes) de strings antes de logar. Antes, um
+        User-Agent com "\\n" injetava linhas falsas no audit.log.
+        Afeta só o audit log (a request original não é alterada).
+  [FIX] _rotate_audit_if_needed: remove .tmp se os.replace falhar
+        (deixava arquivos órfãos em caso de erro de disco).
+  [KEEP] 100% do v6.3: fix do ReturnDocument.AFTER, rate limits
+         backup_*, BRN_DISABLE_RATE_LIMIT, audit rotation.
+
 v6.3 (2026-11-20):
   [FIX] Arquivo estava truncado em `def _open_audit(): global`
         (SyntaxError). Completado.
@@ -271,12 +285,11 @@ class RateLimiterMongo:
         doc_id = f"{key}:{ip}:{bucket}"
         expires_at = (bucket + 2) * window
         try:
-            # [v6.3] ReturnDocument.AFTER em vez de True (pymongo 4.x)
             try:
                 from pymongo import ReturnDocument
                 rd = ReturnDocument.AFTER
             except Exception:
-                rd = True  # compat com pymongo 3.x
+                rd = True
             result = coll.find_one_and_update(
                 {"_id": doc_id},
                 {"$inc": {"count": 1},
@@ -385,7 +398,9 @@ def require_rate_limit(endpoint_key: str):
     def decorator(fn):
         @wraps(fn)
         def wrapper(*args, **kwargs):
-            if request.method == "OPTIONS": return ("", 200)
+            if request.method == "OPTIONS":
+                from flask import make_response
+                return make_response("", 200)
             ip = get_client_ip()
             ok, retry, remaining = _limiter.check(endpoint_key, ip, limit, window)
             backend = getattr(_limiter, "backend", "memory")
@@ -421,21 +436,19 @@ def _open_audit():
         return None
 
 def _rotate_audit_if_needed() -> None:
-    # [v6.3] Implementação real (antes era `pass`)
+    """[v6.4] Remove .tmp órfãos se os.replace falhar."""
     global _audit_fp
     try:
         if not os.path.exists(LOG_FILE): return
         if os.path.getsize(LOG_FILE) < AUDIT_MAX_BYTES: return
     except Exception:
         return
-    # fecha antes de rotacionar
     try:
         if _audit_fp:
             _audit_fp.close()
     except Exception:
         pass
     _audit_fp = None
-    # rotaciona log.1 -> log.2 -> ... e log -> log.1
     if AUDIT_BACKUPS <= 0:
         try: os.remove(LOG_FILE)
         except Exception: pass
@@ -443,14 +456,28 @@ def _rotate_audit_if_needed() -> None:
     for i in range(AUDIT_BACKUPS, 0, -1):
         src = f"{LOG_FILE}.{i-1}" if i > 1 else LOG_FILE
         dst = f"{LOG_FILE}.{i}"
+        tmp = f"{dst}.tmp.{os.getpid()}"
         try:
             if os.path.exists(src):
                 if os.path.exists(dst):
                     try: os.remove(dst)
                     except Exception: pass
-                os.replace(src, dst)
+                try:
+                    with open(src, "rb") as fsrc, open(tmp, "wb") as fdst:
+                        fdst.write(fsrc.read())
+                    os.replace(tmp, dst)
+                    try: os.remove(src)
+                    except Exception: pass
+                except Exception:
+                    try: os.replace(src, dst)
+                    except Exception:
+                        try:
+                            if os.path.exists(tmp): os.remove(tmp)
+                        except Exception: pass
         except Exception:
-            pass
+            try:
+                if os.path.exists(tmp): os.remove(tmp)
+            except Exception: pass
 
 _SENSITIVE_KEYS = frozenset({
     "private_key", "priv", "sk", "secret", "password", "senha", "mnemonic",
@@ -460,6 +487,8 @@ _SENSITIVE_KEYS = frozenset({
 _SENSITIVE_SUBSTRINGS = (
     "password", "passwd", "secret", "private", "mnemonic", "api_key",
     "apikey", "admin_token", "bearer_token",
+    # [FIX v6.4] chaves com "sk" ou "priv" no meio
+    "sk_hex", "sk-", "_sk_", "priv_key", "privkey", "x-brn-sk",
 )
 
 def _is_sensitive_key(k: str) -> bool:
@@ -469,10 +498,26 @@ def _is_sensitive_key(k: str) -> bool:
         if frag in lk: return True
     return False
 
+
+def _sanitize_str(value: str, max_len: int = 80) -> str:
+    """[FIX v6.4] Remove caracteres de controle (\\r, \\n, ANSI, NUL).
+
+    Impede log injection: um User-Agent com "\\n" forjaria linhas
+    falsas no audit.log. Afeta só o log — a request não é alterada.
+    """
+    cleaned = "".join(
+        c if (c == "\t" or 32 <= ord(c) < 127 or ord(c) >= 160) else "?"
+        for c in value
+    )
+    if len(cleaned) > max_len:
+        return cleaned[:32] + f"...({len(cleaned)} chars)"
+    return cleaned
+
+
 def _sanitize(value: Any, depth: int = 0) -> Any:
     if depth > 6: return "<max_depth>"
     if isinstance(value, str):
-        return value[:32] + f"...({len(value)} chars)" if len(value) > 80 else value
+        return _sanitize_str(value)
     if isinstance(value, dict):
         out = {}
         for k, v in value.items():
