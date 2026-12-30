@@ -1,5 +1,13 @@
 """blockchain.py — Núcleo da Blockchain BRN
-Versão: 9.7.5 | Data: 23/12/2026
+Versão: 9.7.6 | Data: 23/12/2026
+================================================================
+v9.7.6 (2026-12-23) — REORG WRAPPER:
+  [FIX] _reorg_to_method agora aceita remote_peer_id e repassa.
+  [FIX] max_depth=None usa DEFAULT_MAX_DEPTH de reorg.py (respeita
+        BRN_REORG_MAX_DEPTH env). Antes era 2000 hardcoded.
+  [MELH] _reorg_to_method captura exceções de reorg.py e retorna
+         (False, "reorg falhou: ...") em vez de propagar.
+  [NEW] Blockchain.diagnose_reorg() — status do reorg no boot.
 ================================================================
 v9.7.5 (2026-12-23) — PROPAGAÇÃO ROBUSTA SEM DUPLICAÇÃO:
   [FIX] _fire_block_mined() reescrita:
@@ -24,7 +32,7 @@ v9.7.5 (2026-12-23) — PROPAGAÇÃO ROBUSTA SEM DUPLICAÇÃO:
 """
 from __future__ import annotations
 
-__version__ = "9.7.5"
+__version__ = "9.7.6"
 
 import os
 import time
@@ -2097,14 +2105,65 @@ class Blockchain:
         return snap
 
 
-def _reorg_to_method(self, new_blocks, max_depth=MAX_REORG_DEPTH,
-                     allow_genesis_reorg=False):
+# ============================================================
+# [v9.7.6] Wrappers de reorg / chain_validator
+# ============================================================
+def _reorg_to_method(self, new_blocks, max_depth=None,
+                     allow_genesis_reorg=False, remote_peer_id=None):
+    """Delegado a reorg.reorg_to. Retorna (ok, msg).
+
+    [FIX v9.7.6] Aceita remote_peer_id (repassa ao reorg.py).
+    [FIX v9.7.6] max_depth=None usa DEFAULT_MAX_DEPTH do reorg.py
+                 (respeita BRN_REORG_MAX_DEPTH do env). Antes usava
+                 MAX_REORG_DEPTH=2000 hardcoded.
+    [MELH v9.7.6] Captura exceções de reorg.py e retorna (False, msg).
+    """
     try:
         from reorg import reorg_to as _reorg_to
-        res = _reorg_to(self, new_blocks, max_depth, allow_genesis_reorg)
-        return res.to_tuple()
     except ImportError as e:
         return False, f"reorg indisponivel: {e}"
+
+    kwargs = {
+        "allow_genesis_reorg": allow_genesis_reorg,
+        "remote_peer_id": remote_peer_id,
+    }
+    if max_depth is not None:
+        kwargs["max_depth"] = max_depth
+
+    try:
+        res = _reorg_to(self, new_blocks, **kwargs)
+        return res.to_tuple()
+    except Exception as e:
+        log.exception("[reorg] reorg_to falhou: %s", e)
+        return False, f"reorg falhou: {type(e).__name__}: {e}"
+
+
+def _diagnose_reorg_method(self):
+    """[NEW v9.7.6] Diagnóstico de reorg (chamar do server/CLI)."""
+    out = {
+        "reorg_module": False,
+        "reorg_fn": False,
+        "reorg_version": "?",
+        "max_depth_env": os.environ.get("BRN_REORG_MAX_DEPTH", "(default 200)"),
+        "checkpoints_count": len(_checkpoints),
+        "db_methods_available": [],
+    }
+    try:
+        import reorg as _rg
+        out["reorg_module"] = True
+        out["reorg_fn"] = hasattr(_rg, "reorg_to")
+        out["reorg_version"] = getattr(_rg, "__version__", "?")
+    except ImportError:
+        pass
+    try:
+        out["db_methods_available"] = [
+            m for m in ("truncate_to", "remove_blocks_above", "prune_above",
+                        "reset_to_height", "rollback_block", "delete_blocks_above")
+            if hasattr(self.db, m)
+        ]
+    except Exception:
+        pass
+    return out
 
 
 def _find_fork_method(self, remote_blocks, max_depth=1000):
@@ -2140,4 +2199,5 @@ Blockchain.reorg_to = _reorg_to_method
 Blockchain.find_fork_point = _find_fork_method
 Blockchain.verify_chain = _verify_chain_method
 Blockchain.verify_chain_dict = _verify_chain_dict_method
+Blockchain.diagnose_reorg = _diagnose_reorg_method
 log.info("reorg.py e chain_validator.py plugados em Blockchain (modo lazy)")
