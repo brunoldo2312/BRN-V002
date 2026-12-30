@@ -1,38 +1,41 @@
-"""brn_autoconfig.py — Auto-configuração do nó BRN (v2)
+"""brn_autoconfig.py — Auto-configuração do nó BRN (v2.1)
 ================================================================
+v2.1 (2026-12-23) — FIXES DE ROBUSTEZ:
+  [FIX] detect_tailscale_ips(): não retorna mais cedo no caminho
+        JSON quando data é vazio (Self/Peer null). Antes, se
+        tailscaled rodava mas sem login, self ficava vazio e o
+        fallback `tailscale ip -4` nunca rodava.
+  [FIX] peer.get("Online", False) is False → not peer.get("Online", False).
+        Antes, Online=None não era filtrado (peer offline entrava).
+  [FIX] Fallback LAN: detect_lan_ips() retorna apenas IPs locais
+        (nossos). Antes, lan[1:] era adicionado como peer candidate,
+        causando auto-conexão em máquinas com múltiplos NICs.
+        Agora LAN só é exibida como informativa.
+  [FIX] env_changed=True era setado mesmo quando ENV_FILE não existia
+        (contraditório com env_skipped=True). Agora só é True em
+        dry-run ou quando o arquivo é realmente gravado.
+  [FIX] _try_enable_windows_ansi() preserva flags existentes do
+        console (mode|4) em vez de sobrescrever com 7.
+  [FIX] _is_invalid_peer_ip() valida isinstance(ip, str) — evita
+        AttributeError se ip for None/int.
+  [MELH] JSON output: campos 'ok' e 'synced' garantidos como bool
+        (não None). Adicionado 'needs_restart'.
+  [MELH] --peers / --remove / --reset agora em mutually_exclusive_group.
+  [MELH] Ordem do relatório: env_skipped aparece ANTES de env_changed
+        (evita mensagens contraditórias).
+
 v2 (2026-10-22):
   [FIX] CRÍTICO: NameError em `changes` quando não há peers detectados
-        nem bootstrap existente. O `if` pulava o `else` que definia
-        `changes`, mas a linha `needs_restart = (changes[...])` ainda
-        era executada → crash.
+        nem bootstrap existente.
   [FIX] CRÍTICO: `except urllib.error.HTTPError` quebrava com NameError
-        porque `urllib.error` não estava importado explicitamente
-        (dependia de import transitivo de `urllib.request`, que não
-        é garantido pelo Python spec).
-  [NEW] --version  (mostra versão e sai)
-  [NEW] --peers IP:PORT[,IP:PORT]  (adiciona peer(s) manualmente)
-  [NEW] --remove IP:PORT           (remove peer específico)
-  [NEW] --reset                    (limpa TODOS os peers)
-  [NEW] --port PORT                (override BRN_P2P_PORT para o probe)
-  [NEW] --timeout SECONDS          (timeout global para testes)
-  [NEW] --json                     (saída JSON para automação)
-  [NEW] --probe                    (só testa, não altera config)
-  [FIX] Filtra self IP da lista de peers detectados (antes poderia
-        se auto-adicionar como peer se Tailscale retornasse o self
-        por bug de parsing)
-  [FIX] Filtra Docker IPs (172.17.0.0/16, 172.18.0.0/16, etc.)
-  [FIX] Filtra loopback (127.0.0.0/8) e 0.0.0.0
-  [FIX] Detecta se `brn_network.env` não existe e avisa (antes criava
-        env file com apenas 1 chave, deletando o resto)
-  [FIX] --auto/--yes: mensagem clara "não consigo reiniciar daqui"
-        (antes fingia que reiniciava)
-  [NEW] `tailscale ping` para cada peer (probe extra no relatório)
-  [CLEAN] Removido parâmetro `env` morto de print_report()
-v1:
-  - Detecta Tailscale + LAN
-  - Atualiza brn_network.env + bootstrap_peers.json
-  - Consulta o nó via HTTP
-  - Relatório com cores
+        porque `urllib.error` não estava importado explicitamente.
+  [NEW] --version, --peers, --remove, --reset, --port, --timeout,
+        --json, --probe.
+  [FIX] Filtra self IP, Docker IPs, loopback.
+  [FIX] Detecta se `brn_network.env` não existe e avisa.
+  [FIX] --auto/--yes: mensagem clara "não consigo reiniciar daqui".
+  [NEW] `tailscale ping` para cada peer.
+  [CLEAN] Removido parâmetro `env` morto de print_report().
 
 Uso:
     python brn_autoconfig.py                # interativo
@@ -60,7 +63,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-__version__ = "2.0"
+__version__ = "2.1"
 
 
 # ============================================================
@@ -96,12 +99,18 @@ class C:
 
 
 def _try_enable_windows_ansi():
+    """[FIX v2.1] Preserva flags existentes do console (mode | 4)."""
     if not IS_WINDOWS:
         return
     try:
         import ctypes
         kernel32 = ctypes.windll.kernel32
-        kernel32.SetConsoleMode(kernel32.GetStdHandle(-11), 7)
+        handle = kernel32.GetStdHandle(-11)
+        mode = ctypes.c_ulong()
+        if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            kernel32.SetConsoleMode(handle, mode.value | 4)
+        else:
+            kernel32.SetConsoleMode(handle, 7)
     except Exception:
         pass
 
@@ -117,14 +126,18 @@ def title(msg): print(f"\n{C.BOLD}═══ {msg} ═══{C.RST}")
 # HELPERS
 # ============================================================
 def _is_invalid_peer_ip(ip: str, self_ip: str = "") -> bool:
-    """Retorna True se o IP não deve ser adicionado como peer."""
-    if not ip:
+    """Retorna True se o IP não deve ser adicionado como peer.
+
+    [FIX v2.1] Valida isinstance(str) — evita AttributeError com
+    ip=None, ip=int, etc.
+    """
+    if not ip or not isinstance(ip, str):
         return True
     if ip in ("0.0.0.0", "127.0.0.1", "localhost"):
         return True
     if ip.startswith("127."):
         return True
-    if ip == self_ip:
+    if self_ip and ip == self_ip:
         return True
     for prefix in _DOCKER_PREFIXES:
         if ip.startswith(prefix):
@@ -174,7 +187,7 @@ def find_tailscale() -> str | None:
 def http_get_json(url: str, timeout: float = 5.0):
     """GET JSON. Retorna (ok, data_or_msg)."""
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "brn-autoconfig/2"})
+        req = urllib.request.Request(url, headers={"User-Agent": "brn-autoconfig/2.1"})
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return True, json.loads(r.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
@@ -220,8 +233,7 @@ def load_env_file() -> dict:
 def save_env_file(data: dict) -> bool:
     """
     Reescreve brn_network.env preservando comentários.
-    Retorna False se arquivo não existir (evita criar env mínimo
-    que deletaria todas as outras chaves críticas).
+    Retorna False se arquivo não existir.
     """
     if not ENV_FILE.exists():
         warn(f"{ENV_FILE.name} nao existe — pulando atualizacao do env")
@@ -282,6 +294,10 @@ def detect_tailscale_ips() -> dict:
     """
     Retorna {"self": "100.x.x.x", "peers": [...], "names": {...},
              "available": bool, "ping_ok": set()}.
+
+    [FIX v2.1] No caminho JSON, só retorna cedo se self ou peers
+    foi preenchido. Antes, JSON válido mas vazio (tailscaled sem
+    login) fazia return prematuro e pulava o `tailscale ip -4`.
     """
     out = {"self": "", "peers": [], "names": {}, "available": False,
            "ping_ok": set()}
@@ -306,7 +322,8 @@ def detect_tailscale_ips() -> dict:
             if self_ips:
                 out["self"] = self_ips[0]
             for _, peer in (data.get("Peer") or {}).items():
-                if peer.get("Online", False) is False:
+                # [FIX v2.1] `is False` não filtra Online=None.
+                if not peer.get("Online", False):
                     continue
                 ips = peer.get("TailscaleIPs") or []
                 if not ips:
@@ -315,7 +332,9 @@ def detect_tailscale_ips() -> dict:
                 if ip and ip != out["self"] and not _is_invalid_peer_ip(ip, out["self"]):
                     out["peers"].append(ip)
                     out["names"][ip] = peer.get("HostName", ip)
-            return out
+            # [FIX v2.1] Só retorna cedo se extraímos algo útil.
+            if out["self"] or out["peers"]:
+                return out
         except Exception:
             pass
 
@@ -347,13 +366,20 @@ def tailscale_ping(ip: str, timeout: float = 3.0) -> bool:
     ts = find_tailscale()
     if not ts:
         return False
-    rc, out, _ = run_cmd([ts, "ping", "-c", "1", "--timeout", f"{int(timeout)}s", ip],
-                         timeout=timeout + 2)
+    rc, out, _ = run_cmd(
+        [ts, "ping", "-c", "1", "--timeout", f"{int(timeout)}s", ip],
+        timeout=timeout + 2,
+    )
     return rc == 0 and "pong" in out.lower()
 
 
 def detect_lan_ips() -> list:
-    """IPs da LAN local (filtra docker/loopback)."""
+    """IPs da LAN local (filtra docker/loopback).
+
+    NOTA: retorna apenas IPs LOCAIS (nossos próprios). Não faz
+    varredura ARP/ICMP. Útil como informativo; NÃO usar como
+    fonte de peers.
+    """
     ips = set()
     try:
         for probe in ("10.255.255.255", "192.168.255.255", "172.16.255.255"):
@@ -424,6 +450,9 @@ def update_configs(peer_ips: list, dry: bool = False,
     Atualiza brn_network.env e bootstrap_peers.json com os peers.
     Retorna {"env_changed": bool, "bootstrap_changed": bool,
              "env_skipped": bool}.
+
+    [FIX v2.1] env_changed só é True em dry-run (mostra o que SERIA)
+    ou quando arquivo foi realmente gravado.
     """
     result = {
         "env_changed": False,
@@ -450,11 +479,13 @@ def update_configs(peer_ips: list, dry: bool = False,
     new_peers_str = ",".join(new_peers)
 
     if new_peers_str != cur_peers_str:
-        result["env_changed"] = True
-        if not dry and ENV_FILE.exists():
+        if dry:
+            result["env_changed"] = True
+        elif ENV_FILE.exists():
             env["BRN_BOOTSTRAP_PEERS"] = new_peers_str
-            if not save_env_file(env):
-                result["env_changed"] = False
+            if save_env_file(env):
+                result["env_changed"] = True
+            else:
                 result["env_skipped"] = True
 
     cur_json = []
@@ -472,10 +503,11 @@ def update_configs(peer_ips: list, dry: bool = False,
             merged.append(old)
 
     if merged != cur_json:
-        result["bootstrap_changed"] = True
         if not dry:
-            if not save_bootstrap(merged):
-                result["bootstrap_changed"] = False
+            if save_bootstrap(merged):
+                result["bootstrap_changed"] = True
+        else:
+            result["bootstrap_changed"] = True
 
     return result
 
@@ -504,7 +536,6 @@ def print_report(ts: dict, lan: list, peers_before: list,
         if ts["peers"]:
             for ip in ts["peers"]:
                 name = ts["names"].get(ip, "?")
-                # Probe: tailscale ping
                 ping_ok = tailscale_ping(ip, timeout=timeout)
                 marker = "✓" if ping_ok else "✗"
                 print(f"  {marker} {ip} ({name})")
@@ -582,37 +613,43 @@ def print_report(ts: dict, lan: list, peers_before: list,
 
 
 def build_json_output(ts, lan, peers_before, peers_after,
-                      node_ok, chain_ok, chain, sync, peers_db) -> dict:
-    """Monta o objeto JSON de saída."""
+                      node_ok, chain_ok, chain, sync, peers_db,
+                      needs_restart: bool = False) -> dict:
+    """Monta o objeto JSON de saída.
+
+    [FIX v2.1] 'ok' e 'synced' garantidos como bool (não None).
+    [NEW v2.1] Campo 'needs_restart' para automação.
+    """
     return {
         "version": __version__,
         "hostname": socket.gethostname(),
         "platform": platform.system(),
         "tailscale": {
-            "available": ts.get("available", False),
-            "self_ip": ts.get("self", ""),
-            "peers": ts.get("peers", []),
-            "names": ts.get("names", {}),
+            "available": bool(ts.get("available", False)),
+            "self_ip": ts.get("self", "") or "",
+            "peers": list(ts.get("peers", []) or []),
+            "names": dict(ts.get("names", {}) or {}),
         },
-        "lan_ips": lan,
-        "peers_before": peers_before,
-        "peers_after": peers_after,
+        "lan_ips": list(lan or []),
+        "peers_before": list(peers_before or []),
+        "peers_after": list(peers_after or []),
         "node": {
-            "ok": node_ok,
-            "chain_ok": chain_ok,
+            "ok": bool(node_ok),
+            "chain_ok": bool(chain_ok),
             "height": chain.get("height") if chain_ok else None,
             "tip_hash": chain.get("tip_hash") if chain_ok else None,
             "difficulty": chain.get("difficulty") if chain_ok else None,
         },
         "sync": {
-            "ok": sync.get("ok", False),
-            "synced": sync.get("synced", False),
-            "progress": sync.get("progress", 0),
+            "ok": bool(sync.get("ok", False)),
+            "synced": bool(sync.get("synced", False)),
+            "progress": sync.get("progress", 0) if sync.get("progress") is not None else 0,
             "local_height": sync.get("local_height"),
             "target_height": sync.get("target_height"),
-            "peers_known": sync.get("peers_known", 0),
+            "peers_known": int(sync.get("peers_known", 0) or 0),
         },
-        "peers_db": peers_db.get("peers", []),
+        "peers_db": list(peers_db.get("peers", []) or []),
+        "needs_restart": bool(needs_restart),
         "timestamp": time.time(),
     }
 
@@ -639,12 +676,12 @@ def _add_manual_peers(peer_args: str, port_override: str | None,
     if dry:
         info(f"(dry-run) adicionaria: {entries}")
     else:
-        if changes["env_changed"]:
+        if changes["env_skipped"]:
+            warn("brn_network.env nao existe — só bootstrap_peers.json foi alterado")
+        elif changes["env_changed"]:
             ok("brn_network.env atualizado")
         if changes["bootstrap_changed"]:
             ok("bootstrap_peers.json atualizado")
-        if changes["env_skipped"]:
-            warn("brn_network.env nao existe — só bootstrap_peers.json foi alterado")
     return 0
 
 
@@ -664,7 +701,6 @@ def _remove_peer(peer_arg: str, dry: bool) -> int:
         return 0
     env["BRN_BOOTSTRAP_PEERS"] = ",".join(new)
     save_env_file(env)
-    # bootstrap json
     if BOOTSTRAP_FILE.exists():
         try:
             cur_json = json.loads(BOOTSTRAP_FILE.read_text(encoding="utf-8"))
@@ -708,16 +744,20 @@ def main() -> int:
                    help="Só testa conectividade, não altera nada")
     p.add_argument("--json", action="store_true",
                    help="Saída JSON (para automação)")
-    p.add_argument("--peers", metavar="LIST", default=None,
-                   help="Adiciona peers: '1.2.3.4:6001,5.6.7.8:6001'")
-    p.add_argument("--remove", metavar="ADDR", default=None,
-                   help="Remove peer específico: '1.2.3.4:6001'")
-    p.add_argument("--reset", action="store_true",
-                   help="Limpa TODOS os peers (env + json)")
     p.add_argument("--port", metavar="PORT", default=None,
                    help="Override BRN_P2P_PORT para probes")
     p.add_argument("--timeout", metavar="SECONDS", type=float, default=5.0,
                    help="Timeout de testes de rede (default 5s)")
+
+    # [MELH v2.1] --peers/--remove/--reset mutuamente exclusivos
+    mx = p.add_mutually_exclusive_group()
+    mx.add_argument("--peers", metavar="LIST", default=None,
+                    help="Adiciona peers: '1.2.3.4:6001,5.6.7.8:6001'")
+    mx.add_argument("--remove", metavar="ADDR", default=None,
+                    help="Remove peer específico: '1.2.3.4:6001'")
+    mx.add_argument("--reset", action="store_true",
+                    help="Limpa TODOS os peers (env + json)")
+
     args = p.parse_args()
 
     if args.version:
@@ -787,12 +827,11 @@ def main() -> int:
             if not _is_invalid_peer_ip(ip, ts.get("self", "")):
                 candidate_ips.append(ip)
 
-    if not candidate_ips and lan:
-        primary = lan[0] if lan else ""
-        for ip in lan[1:]:
-            if same_subnet(primary, ip) and ip not in candidate_ips:
-                if not _is_invalid_peer_ip(ip):
-                    candidate_ips.append(ip)
+    # [FIX v2.1] LAN só é informativa — não adiciona IPs locais como peers
+    if not candidate_ips and lan and not args.json:
+        info(f"LAN contém apenas IPs locais ({lan}) — "
+             f"sem peers para adicionar via LAN")
+        info(f"  (use --peers IP:PORT para adicionar manualmente)")
 
     if candidate_ips and not args.json:
         ok(f"Peers detectados: {candidate_ips}")
@@ -835,7 +874,11 @@ def main() -> int:
                                  port_override=args.port)
 
         if not args.json:
-            if changes["env_changed"]:
+            # [MELH v2.1] env_skipped primeiro (evita msg contraditória)
+            if changes["env_skipped"]:
+                warn("brn_network.env não existe — "
+                     "só bootstrap_peers.json foi alterado")
+            elif changes["env_changed"]:
                 if dry:
                     info("(dry-run) brn_network.env SERIA alterado")
                 else:
@@ -851,17 +894,12 @@ def main() -> int:
             else:
                 info("bootstrap_peers.json não precisou mudar")
 
-            if changes["env_skipped"]:
-                warn("brn_network.env não existe — só bootstrap_peers.json foi alterado")
-
-        # relê para o relatório
         if not dry:
             env = load_env_file()
             peers_after = [p.strip() for p in
                            env.get("BRN_BOOTSTRAP_PEERS", "").split(",")
                            if p.strip()]
         else:
-            # em dry-run, mostra o que SERIA
             p2p_port = args.port or env.get("BRN_P2P_PORT", "6001")
             peers_after = list(cur_peers)
             for ip in candidate_ips:
@@ -897,17 +935,7 @@ def main() -> int:
     elif not args.json:
         err("HTTP :5000 não respondeu")
 
-    # 7. Relatório
-    if args.json:
-        output = build_json_output(ts, lan, cur_peers, peers_after,
-                                   node_ok, chain_ok, chain, sync, peers_db)
-        print(json.dumps(output, indent=2, ensure_ascii=False))
-    else:
-        print_report(ts, lan, cur_peers, peers_after,
-                     node_ok, chain_ok, chain, sync, peers_db,
-                     timeout=args.timeout)
-
-    # 8. Aviso de reinício
+    # 7. Aviso de reinício (calculado antes do output para incluir no JSON)
     needs_restart = (
         not dry
         and not args.probe
@@ -915,6 +943,18 @@ def main() -> int:
         and node_ok
     )
 
+    # 8. Relatório
+    if args.json:
+        output = build_json_output(ts, lan, cur_peers, peers_after,
+                                   node_ok, chain_ok, chain, sync, peers_db,
+                                   needs_restart=needs_restart)
+        print(json.dumps(output, indent=2, ensure_ascii=False))
+    else:
+        print_report(ts, lan, cur_peers, peers_after,
+                     node_ok, chain_ok, chain, sync, peers_db,
+                     timeout=args.timeout)
+
+    # 9. Aviso final
     if needs_restart and not args.json:
         print()
         warn("Configuração alterada — reinicie o nó para aplicar.")
