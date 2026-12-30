@@ -1,5 +1,24 @@
-"""auto_discovery.py — Descoberta automática de peers via Tailscale (v2.0)
+"""auto_discovery.py — Descoberta automática de peers via Tailscale (v2.1)
 ================================================================
+v2.1 (2026-12-23) — TTL DE PEERS + FILTRO DOCKER:
+  [FIX] Peers mortos ficavam em peers_discovered.json para SEMPRE
+        (all_peers = current | ts | persisted, persisted nunca era
+        podado). Resultado: BRN_BOOTSTRAP_PEERS crescia unbounded,
+        peers offline entravam como bootstrap, timeouts no boot,
+        _peer_healer_loop pingava IPs inexistentes.
+        Agora: _save_discovered_peers grava {"peers", "active", "ts"}
+        e _load_discovered_peers expira peers inativos após
+        PEER_TTL_S (default 86400s = 1 dia, configurável via
+        BRN_DISCOVERY_TTL).
+  [FIX] _is_valid_ip agora rejeita Docker bridge (172.17-172.24),
+        igual ao brn_autoconfig.py. Consistência entre os dois.
+  [FIX] new_peers calculado como (ts_peers - current - persisted)
+        em vez de (combined - current - persisted). Antes, um peer
+        persistido que já não estava no Tailscale era contado de
+        novo como "novo" após ser removido do env manualmente.
+  [KEEP] _save_discovered_peers aceita formato antigo (lista) se
+        active=None — compat retroativa com v2.0.
+
 v2.0 (2026-12-23) — ROBUSTEZ + MULTI-PEER:
   [FIX] IndexError em Self.TailscaleIPs vazia — proteção com [:1]
   [FIX] ip vazio retornava ":6001" — valida ip antes de formatar
@@ -24,12 +43,13 @@ v2.0 (2026-12-23) — ROBUSTEZ + MULTI-PEER:
 """
 from __future__ import annotations
 
-__version__ = "2.0"
+__version__ = "2.1"
 
 import json
 import logging
 import os
 import subprocess
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -43,6 +63,10 @@ TS_TIMEOUT_S = float(os.environ.get("BRN_TS_TIMEOUT", "10") or "10")
 DEFAULT_P2P_PORT = int(os.environ.get("BRN_P2P_PORT", "6001") or "6001")
 DRY_RUN = os.environ.get("BRN_DISCOVERY_DRY_RUN", "0") == "1"
 
+# [NEW v2.1] TTL para peers mortos em peers_discovered.json.
+# Um peer que não aparece no Tailscale há > TTL é removido.
+PEER_TTL_S = float(os.environ.get("BRN_DISCOVERY_TTL", "86400") or "86400")
+
 # IPs que nunca devem entrar na lista
 _INVALID_IP_PREFIXES = (
     "127.",         # loopback IPv4
@@ -52,6 +76,12 @@ _INVALID_IP_PREFIXES = (
     "fe80:",        # link-local IPv6
     "fc",           # ULA IPv6
     "fd",
+)
+
+# [NEW v2.1] Docker bridge prefixes — mesmo filtro do brn_autoconfig.py
+_DOCKER_PREFIXES = (
+    "172.17.", "172.18.", "172.19.", "172.20.",
+    "172.21.", "172.22.", "172.23.", "172.24.",
 )
 
 
@@ -68,6 +98,10 @@ def _is_valid_ip(ip: str) -> bool:
     if s.lower() in ("localhost", "localhost."):
         return False
     for pfx in _INVALID_IP_PREFIXES:
+        if s.startswith(pfx):
+            return False
+    # [FIX v2.1] Docker bridge (mesmo filtro do brn_autoconfig.py)
+    for pfx in _DOCKER_PREFIXES:
         if s.startswith(pfx):
             return False
     if len(s) > 255:
@@ -228,19 +262,34 @@ def get_tailscale_peers_info(timeout: Optional[float] = None) -> Dict[str, Any]:
 # ============================================================
 # Persistência em peers_discovered.json
 # ============================================================
-def _save_discovered_peers(peers: List[str]) -> bool:
-    """Persiste peers em peers_discovered.json (consumido pelo main.py).
+def _save_discovered_peers(peers: List[str],
+                            active: Optional[List[str]] = None) -> bool:
+    """Persiste peers em peers_discovered.json.
 
-    [v2.0] Escreve atômico (tmp + rename). Mantém formato lista de
-    strings ("ip:6001"), que main._read_all_peer_sources já lê.
+    [FIX v2.1] Aceita `active` — a lista de peers ATIVOS neste ciclo
+    (do Tailscale). Grava {"peers": [...], "active": [...], "ts": ...}
+    para o loader expirar peers inativos depois de PEER_TTL_S.
+
+    Mantém retrocompatibilidade: se `active` for None, grava formato
+    antigo (lista) — o loader detecta os dois formatos.
     """
     if DRY_RUN:
         return False
     try:
         tmp = PEERS_DISCOVERED_FILE.with_suffix(
             f".json.tmp.{os.getpid()}")
+        payload: Any
+        if active is not None:
+            # [FIX v2.1] Formato novo: dict com peers + active + ts
+            payload = {
+                "peers": sorted(set(peers)),
+                "active": sorted(set(active)),
+                "ts": time.time(),
+            }
+        else:
+            payload = sorted(set(peers))
         tmp.write_text(
-            json.dumps(sorted(set(peers)), indent=2, ensure_ascii=False),
+            json.dumps(payload, indent=2, ensure_ascii=False),
             encoding="utf-8",
         )
         os.replace(tmp, PEERS_DISCOVERED_FILE)
@@ -251,13 +300,37 @@ def _save_discovered_peers(peers: List[str]) -> bool:
 
 
 def _load_discovered_peers() -> List[str]:
-    """Lê peers_discovered.json se existir."""
+    """Lê peers_discovered.json se existir.
+
+    [FIX v2.1] Aceita formato antigo (lista) e novo (dict com
+    peers/active/ts). Peers inativos há > PEER_TTL_S são removidos.
+    """
     if not PEERS_DISCOVERED_FILE.exists():
         return []
     try:
         data = json.loads(PEERS_DISCOVERED_FILE.read_text(encoding="utf-8"))
         if isinstance(data, list):
+            # Formato antigo (v2.0)
             return [str(x).strip() for x in data if str(x).strip()]
+        if isinstance(data, dict):
+            peers = data.get("peers") or []
+            active = set(data.get("active") or [])
+            ts = float(data.get("ts") or 0)
+            age = time.time() - ts if ts else float("inf")
+            # Se o arquivo é recente, mantém todos
+            if age < PEER_TTL_S:
+                return [str(x).strip() for x in peers if str(x).strip()]
+            # Arquivo antigo: mantém apenas o que estava ativo
+            # na última gravação
+            out = []
+            for x in peers:
+                s = str(x).strip()
+                if s and s in active:
+                    out.append(s)
+            if peers and not out:
+                log.info("[AUTO-DISCOVERY] %d peer(s) expirados "
+                         "(TTL=%.0fs)", len(peers), PEER_TTL_S)
+            return out
     except Exception:
         pass
     return []
@@ -269,7 +342,7 @@ def _load_discovered_peers() -> List[str]:
 def auto_configure_bootstrap() -> Dict[str, Any]:
     """Atualiza BRN_BOOTSTRAP_PEERS com peers do Tailscale + manual.
 
-    [v2.0] Retorna dict com stats para o main.py logar:
+    [v2.1] Retorna dict com stats para o main.py logar:
       {
         "ok": bool,
         "self_ip": str,
@@ -303,15 +376,18 @@ def auto_configure_bootstrap() -> Dict[str, Any]:
     ts_peers = get_tailscale_peers()
     result["tailscale_peers"] = len(ts_peers)
 
-    # Merge manual + tailscale + já persistido (para não perder histórico)
+    # [FIX v2.1] Carrega peers persistidos (com TTL) — peers mortos
+    # há mais de PEER_TTL_S são removidos automaticamente.
     persisted = _load_discovered_peers()
-    result["persisted"] = bool(persisted)  # já existia do boot anterior
+    result["persisted"] = bool(persisted)
 
+    # [FIX v2.1] Merge: manual + tailscale + persisted SOBREVIVENTE.
     combined = set(current_list) | set(ts_peers) | set(persisted)
-    # [v2.0] sorted() garante ordem determinística entre boots
     all_peers = sorted(combined)
 
-    new_peers = sorted(combined - set(current_list) - set(persisted))
+    # [FIX v2.1] "Novos" = peers que entraram neste ciclo (do
+    # Tailscale agora) e não estavam em nenhum lugar antes.
+    new_peers = sorted(set(ts_peers) - set(current_list) - set(persisted))
     result["new_peers"] = len(new_peers)
     result["total_peers"] = len(all_peers)
 
@@ -328,7 +404,6 @@ def auto_configure_bootstrap() -> Dict[str, Any]:
         result["bootstrap_env"] = new_bootstrap
         result["ok"] = True
 
-        # Log inteligente: só detalha se mudou algo
         if new_peers or not result["persisted"]:
             log.info("[AUTO-DISCOVERY] Bootstrap atualizado: %s",
                      new_bootstrap)
@@ -339,16 +414,17 @@ def auto_configure_bootstrap() -> Dict[str, Any]:
             log.debug("[AUTO-DISCOVERY] bootstrap inalterado (%d peers)",
                       len(all_peers))
 
-        # Persiste para peers_discovered.json (main.py v13.9.30 consome)
-        wrote = _save_discovered_peers(all_peers)
+        # [FIX v2.1] Passa `ts_peers` como lista `active` — para o
+        # loader saber quem estava realmente ativo neste ciclo.
+        wrote = _save_discovered_peers(all_peers, active=ts_peers)
         if wrote:
             log.debug("[AUTO-DISCOVERY] peers_discovered.json atualizado "
-                      "(%d peers)", len(all_peers))
+                      "(%d peers, %d ativos)",
+                      len(all_peers), len(ts_peers))
     else:
-        # [v2.0] log explícito quando 0 peers (antes era silencioso)
         log.warning("[AUTO-DISCOVERY] 0 peers — "
                     "Tailscale offline ou sem peers?")
-        result["ok"] = True  # não é erro, apenas não há peers
+        result["ok"] = True
         result["bootstrap_env"] = current_bootstrap
 
     return result
