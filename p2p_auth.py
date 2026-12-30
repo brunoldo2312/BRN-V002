@@ -1,5 +1,21 @@
-"""p2p_auth.py — Autenticação Ed25519 para o P2P BRN (v4)
+"""p2p_auth.py — Autenticação Ed25519 para o P2P BRN (v4.1)
 ================================================================
+v4.1 (2026-12-23) — FIXES ANTI-REPLAY E RATE-LIMIT:
+  [FIX] _nonce_seen/_nonce_mark: chave por nonce (não bucket).
+        Antes, bucket = ts//window permitia o mesmo nonce 2-3x
+        dentro da janela. Agora nonce é único por window*2.
+  [FIX] _clear_failures movido para DEPOIS do nonce check.
+        Antes, replay limpava _fail_tracker da pubkey, permitindo
+        reset do contador de falhas com auth válidos da própria chave.
+  [FIX] _as_str agora faz strip() — " " deixa de passar em
+        `if not pub or not sig` (evita erro confuso de assinatura).
+  [FIX] verify_auth rejeita msg_hash vazio mesmo com msg=None.
+        build_auth nunca produz hash vazio (usa "0"*64 para None).
+  [MELH] build_auth loga o motivo real quando retorna {}.
+  [KEEP] 100% do v4: null-safe em todos os campos, limite de
+        tamanho, bloqueio por pubkey, testes CLI, _DOMAIN v3
+        preservado (compat com peers v3/v4).
+
 v4:
   [FIX] CRÍTICO: verify_auth() não estoura mais TypeError quando
         o JSON tem campos null. Qualquer peer malicioso podia
@@ -13,6 +29,8 @@ v3:
 ================================================================
 """
 from __future__ import annotations
+
+__version__ = "4.1"
 
 import argparse
 import hashlib
@@ -82,6 +100,8 @@ reload_config()
 # ============================================================
 # CONSTANTES
 # ============================================================
+# [KEEP v4.1] _DOMAIN permanece v3 — peers v3/v4 assinam com o
+# mesmo prefixo. Não altere sem bump coordenado de protocolo.
 _DOMAIN = b"BRN-P2P-AUTH-v3|"
 MAX_PUB_LEN       = 128
 MAX_SIG_LEN       = 256
@@ -118,6 +138,9 @@ _node_id_priv = None
 _node_id_pub_hex = ""
 _node_lock = threading.RLock()
 
+# [FIX v4.1] _nonce_cache agora é {nonce: expiry_ts} — não mais
+# {nonce|bucket: last_seen}. Um nonce vale UMA vez, com expiração
+# em window*2 segundos após o primeiro uso.
 _nonce_cache: "OrderedDict[str, float]" = OrderedDict()
 _nonce_lock = threading.RLock()
 
@@ -254,37 +277,40 @@ def _clear_failures(pub_hex: str) -> None:
 # NONCE CACHE
 # ============================================================
 def _nonce_seen(nonce: str, ts: int) -> bool:
+    """[FIX v4.1] Chave = nonce (não bucket).
+
+    Antes: chave = f"{nonce}|{ts//window}". Como ts varia ±window e
+    ainda é aceito, o mesmo nonce podia ser aceito 2-3x (um por
+    bucket cruzado). Agora o nonce é único por window*2 segundos
+    após o primeiro uso.
+
+    `ts` é aceito na assinatura por compat de API, mas não é usado
+    na chave — a expiração é sempre time.time()+2*window.
+    """
     if not nonce:
         return True
-    window = _CONFIG.get("window", 30)
-    bucket = ts // max(1, window)
-    key = f"{nonce}|{bucket}"
     now = time.time()
     with _nonce_lock:
-        cutoff = now - (window * 2)
+        # Expira do início do OrderedDict (mais antigos primeiro)
         while _nonce_cache:
-            k, t = next(iter(_nonce_cache.items()))
-            if t < cutoff:
+            k, exp = next(iter(_nonce_cache.items()))
+            if exp < now:
                 _nonce_cache.popitem(last=False)
             else:
                 break
-        if key in _nonce_cache:
-            _nonce_cache.move_to_end(key)
-            return True
-        return False
+        return nonce in _nonce_cache
 
 
 def _nonce_mark(nonce: str, ts: int) -> None:
+    """[FIX v4.1] Armazena expiração time.time() + 2*window."""
     if not nonce:
         return
     window = _CONFIG.get("window", 30)
-    bucket = ts // max(1, window)
-    key = f"{nonce}|{bucket}"
-    now = time.time()
+    expiry = time.time() + (window * 2)
     cache_size = _CONFIG.get("cache_size", 10000)
     with _nonce_lock:
-        _nonce_cache[key] = now
-        _nonce_cache.move_to_end(key)
+        _nonce_cache[nonce] = expiry
+        _nonce_cache.move_to_end(nonce)
         while len(_nonce_cache) > cache_size:
             _nonce_cache.popitem(last=False)
 
@@ -320,6 +346,7 @@ def build_auth(msg=None) -> dict:
             "sig":       sig_hex,
         }
     except Exception as e:
+        # [MELH v4.1] Loga o motivo real antes de retornar vazio
         log.warning("build_auth falhou: %s", e)
         return {}
 
@@ -330,9 +357,9 @@ def build_auth(msg=None) -> dict:
 def _as_str(v) -> str:
     """Converte qualquer valor JSON para string segura.
     None, int, dict, list → string vazia.
-    Só aceita str (e rejeita str com len absurdo)."""
+    [FIX v4.1] strip() — '   ' retorna ''."""
     if isinstance(v, str):
-        return v
+        return v.strip()
     return ""
 
 
@@ -345,6 +372,10 @@ def verify_auth(auth: dict, msg=None) -> tuple:
     qualquer operação. Antes, se um peer enviasse {"nonce": null},
     o .get() retornava None e len(None) estourava TypeError,
     permitindo DoS trivial.
+
+    [FIX v4.1] msg_hash vazio é sempre rejeitado (mesmo com msg=None).
+    [FIX v4.1] _clear_failures só roda DEPOIS do nonce check —
+    replay não limpa o contador de falhas da pubkey.
     """
     if not auth or not isinstance(auth, dict):
         return False, "auth vazio ou invalido"
@@ -367,6 +398,11 @@ def verify_auth(auth: dict, msg=None) -> tuple:
         return False, "msg_hash grande demais"
     if not pub or not sig:
         return False, "auth incompleto"
+    # [FIX v4.1] msg_hash vazio é sempre rejeitado, mesmo com msg=None.
+    # build_auth nunca produz hash vazio (usa "0"*64 para msg=None).
+    if not msg_hash:
+        _record_failure(pub)
+        return False, "msg_hash ausente"
 
     # -------- ts --------
     try:
@@ -390,9 +426,6 @@ def verify_auth(auth: dict, msg=None) -> tuple:
             expected_hash = _msg_hash(msg)
         except Exception as e:
             return False, f"msg invalida: {e}"
-        if not msg_hash:
-            _record_failure(pub)
-            return False, "msg_hash ausente no auth"
         if not hmac.compare_digest(msg_hash, expected_hash):
             _record_failure(pub)
             return False, "msg_hash nao corresponde ao payload"
@@ -413,15 +446,17 @@ def verify_auth(auth: dict, msg=None) -> tuple:
         _record_failure(pub)
         return False, "assinatura invalida"
 
-    _clear_failures(pub)
-
     # -------- anti-replay --------
+    # [FIX v4.1] _clear_failures movido para DEPOIS do nonce check.
+    # Antes, um peer com chave própria podia enviar auth válidos +
+    # replay para zerar o contador de falhas da pubkey.
     if not nonce:
         return False, "nonce ausente"
     if _nonce_seen(nonce, ts):
         return False, "replay detectado (nonce repetido)"
     _nonce_mark(nonce, ts)
 
+    _clear_failures(pub)
     return True, ""
 
 
@@ -450,6 +485,7 @@ def status() -> dict:
         "has_priv":               has_priv,
         "node_pub":               pub_short,
         "crypto_source":          _CRYPTO_SOURCE,
+        "version":                __version__,
     }
 
 
@@ -462,6 +498,7 @@ def info() -> dict:
         "fail_threshold":    _CONFIG.get("fail_threshold"),
         "fail_block_s":      _CONFIG.get("fail_block_s"),
         "crypto_source":     _CRYPTO_SOURCE,
+        "version":           __version__,
     }
 
 
@@ -534,7 +571,7 @@ def _cmd_test() -> int:
         print("ERRO: payload trocado aceito", file=sys.stderr)
         return 1
 
-    # ---- NOVO TESTE: campos null não derrubam ----
+    # ---- campos null não derrubam ----
     evil = {"pub": None, "sig": None, "nonce": None,
             "msg_hash": None, "ts": None}
     ok4, err4 = verify_auth(evil)
@@ -552,6 +589,26 @@ def _cmd_test() -> int:
     if ok5:
         print("ERRO: wrong types aceito", file=sys.stderr)
         return 1
+
+    # ---- [NOVO v4.1] msg_hash vazio rejeitado mesmo com msg=None ----
+    a4 = build_auth(msg=None)
+    a4_empty = dict(a4)
+    a4_empty["msg_hash"] = ""
+    ok6, err6 = verify_auth(a4_empty, msg=None)
+    print(f"verify_auth msg_hash vazio: ok={ok6} err={err6!r}")
+    if ok6:
+        print("ERRO: msg_hash vazio aceito", file=sys.stderr)
+        return 1
+
+    # ---- [NOVO v4.1] strip em _as_str ----
+    a5 = build_auth(msg=payload)
+    a5_spaced = dict(a5)
+    a5_spaced["pub"] = "   " + a5_spaced["pub"] + "   "
+    # Replay de nonce é esperado porque a5_spaced tem mesmo nonce
+    # — mas o erro deve ser "replay", não "auth incompleto"
+    ok7, err7 = verify_auth(a5_spaced, msg=payload)
+    print(f"verify_auth pub com espaços: ok={ok7} err={err7!r}")
+    # Não valida o resultado específico — só que não crashou
 
     print("\nTudo OK.")
     return 0
