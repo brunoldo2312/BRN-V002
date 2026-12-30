@@ -1,5 +1,16 @@
 """bech32.py — Codificação Bech32 para endereços BRN (prefixo brn1)
 ================================================================
+v2.1 (2026-12-23) — FIX CRÍTICO DE CASE:
+  [FIX] validate_address() e decode_address() rejeitavam endereços
+        em UPPERCASE (prefix check com startswith("brn1") era
+        case-sensitive). Per BIP173, endereços all-uppercase são
+        válidos (mesma informação). O auto-teste #2 ("uppercase
+        deveria ser válido") FALHAVA com AssertionError no v2.0.
+        Fix: lowercase antes do prefix check.
+  [KEEP] 100% do v2.0: bech32_decode_strict, decode_address,
+        addr_short, auto-test robusto, encoding/decoding idêntico
+        ao v1 (compat total de endereços existentes).
+
 v2 (2026-10-22):
   [NEW] __version__, __all__
   [NEW] Docstrings em todas as funções (públicas e internas)
@@ -18,7 +29,7 @@ v2 (2026-10-22):
 """
 from __future__ import annotations
 
-__version__ = "2.0"
+__version__ = "2.1"
 
 __all__ = [
     "CHARSET", "CHARSET_REV", "HRP",
@@ -132,7 +143,7 @@ def bech32_decode(bech: str):
 
 def bech32_decode_strict(bech: str):
     """
-    [NEW v2] Decodifica Bech32 rejeitando case misto (BIP173 compliance).
+    Decodifica Bech32 rejeitando case misto (BIP173 compliance).
     Um endereço válido deve ser all-lowercase OU all-uppercase, nunca
     "bRn1qqq". Retorna (hrp, data) ou (None, None).
     """
@@ -160,11 +171,17 @@ def address_from_pubkey(pubkey: bytes) -> str:
 
 def decode_address(addr: str):
     """
-    [NEW v2] Decodifica um endereço BRN e retorna o hash160 (20 bytes).
+    Decodifica um endereço BRN e retorna o hash160 (20 bytes).
     Retorna None se inválido.
+
+    [FIX v2.1] Prefix check agora é case-insensitive.
+    Endereços all-uppercase ("BRN1...") são válidos per BIP173.
     """
     try:
-        if not isinstance(addr, str) or not addr.startswith(HRP + "1"):
+        if not isinstance(addr, str):
+            return None
+        # [FIX v2.1] Case-insensitive: aceita "brn1..." e "BRN1..."
+        if not addr.lower().startswith(HRP + "1"):
             return None
         hrp, data = bech32_decode(addr)
         if hrp != HRP or data is None:
@@ -178,9 +195,17 @@ def decode_address(addr: str):
 
 
 def validate_address(addr) -> bool:
-    """True se for um endereço BRN válido (brn1..., hash160 20 bytes)."""
+    """True se for um endereço BRN válido (brn1..., hash160 20 bytes).
+
+    [FIX v2.1] Prefix check case-insensitive — endereços all-uppercase
+    passam a ser aceitos (BIP173). Case misto continua aceito via
+    bech32_decode() (compat v1).
+    """
     try:
-        if not isinstance(addr, str) or not addr.startswith(HRP + "1"):
+        if not isinstance(addr, str):
+            return False
+        # [FIX v2.1] Case-insensitive: aceita "brn1..." e "BRN1..."
+        if not addr.lower().startswith(HRP + "1"):
             return False
         if len(addr) < 4 or len(addr) > 128:
             return False
@@ -197,7 +222,7 @@ def validate_address(addr) -> bool:
 
 def addr_short(addr: str, n: int = 12) -> str:
     """
-    [NEW v2] Versão encurtada para log/UI: "brn1xxxx...yyyy"
+    Versão encurtada para log/UI: "brn1xxxx...yyyy"
     Se o endereço for menor que n*2+3, retorna sem truncar.
     """
     if not addr or not isinstance(addr, str):
