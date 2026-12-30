@@ -1,54 +1,38 @@
-"""main.py — Entrypoint do nó BRN (v13.9.31)
+"""main.py — Entrypoint do nó BRN (v13.9.32)
 ================================================================
+v13.9.32 (2026-12-23) — COMPAT COM auto_discovery v2.1:
+  [FIX] _read_all_peer_sources(): reconhece peers_discovered.json
+        em formato dict novo {"peers": [...], "active": [...],
+        "ts": ...}. Antes iterava sobre .keys() e adicionava
+        "peers:6001", "active:6001", "ts:6001" como peers
+        inválidos no BRN_BOOTSTRAP_PEERS.
+  [FIX] _read_bootstrap_json(): também detecta dict com chave
+        "peers" (auto_discovery/brn_autoconfig podem gravar assim).
+  [NEW] --with-monitor: propaga para app_wallet_v3.launch_gui
+        (compat com app_wallet_v3 v2.5.2+). Abre janela do
+        monitor.html junto com o wallet em pywebview.
+  [KEEP] 100% do v13.9.31.
+
 v13.9.31 (2026-12-23) — INTEGRAÇÃO OPCIONAL DE MÓDULOS CLI:
   [NEW] _verify_reorg_integration(): loga se blockchain.py expõe
         reorg_to. Read-only, não altera nada.
   [NEW] _validator_diagnostics_loop(): roda validator_manager.mode_check()
         periodicamente (opt-in via BRN_VALIDATOR_DIAG_INTERVAL).
-        Read-only — lê o JSON, não escreve.
   [NEW] _sync_global_fallback_loop(): fallback via sync_global.py
         SOMENTE quando P2P off E HTTP-sync off, e opt-in via
-        BRN_USE_SYNC_GLOBAL=1. Evita race com ChainSyncManager.
-  [MELH] Aviso de auto-promote falho agora aponta para o comando
-        manual correto (pare o nó + validator_manager.py --promote).
+        BRN_USE_SYNC_GLOBAL=1.
 
 v13.9.30 (2026-12-23) — AUTO-PROMOTE SK + PEER DISCOVERY MULTI-SOURCE:
-  [NEW] _ensure_local_validator_promoted(): promove automaticamente
-        a SK local no trust (is_validator=True, trust_score=1000,
-        trust_level=validator, connected=True) após _install_sk.
-        ANTES era necessário rodar `validator_manager.py --promote`
-        manualmente. Sem isso, get_active_validators() ficava vazio
-        e o nó não conseguia entrar em consenso.
-        É chamado dentro de _auto_configure() (3s após boot) sempre
-        que SK existir e trust estiver injetado.
-
-  [NEW] _read_all_peer_sources(): lê peers de 4 fontes e retorna
-        lista dedupada:
-          1. BRN_BOOTSTRAP_PEERS (env)
-          2. bootstrap_peers.json (arquivo)
-          3. peers_discovered.json (arquivo — NOVO!)
-          4. auto_discovery.get_tailscale_peers() (runtime)
-        Antes só lia as fontes 1 e 2. Se o operador tinha
-        peers_discovered.json com peers válidos mas NÃO os listou
-        no .env, eles eram ignorados.
-
-  [NEW] --auto-mine CLI arg (força auto-mine mesmo sem ser origin
-        e sem BRN_AUTO_MINE=1 no env).
-
-  [FIX] _peer_healer_loop(): se P2PClient não existir em
-        p2p_unified.py (v6.7.16 não tem), usa HTTP GET
-        /api/status como fallback. Antes, o healer inteiro era
-        silenciosamente desativado (return cedo), deixando a
-        tabela peers do SQLite vazia para sempre.
-
-  [KEEP] 100% do v13.9.29: setup multi-process, fast-sync,
-        HTTP-sync fallback, wallet watchdog, explorer, GUI/web,
-        _setup_broadcast com broadcast_block.
+  [NEW] _ensure_local_validator_promoted()
+  [NEW] _read_all_peer_sources() — 4 fontes
+  [NEW] --auto-mine CLI arg
+  [FIX] _peer_healer_loop() — fallback HTTP
+  [KEEP] 100% do v13.9.29
 ================================================================
 """
 from __future__ import annotations
 
-__version__ = "13.9.31"
+__version__ = "13.9.32"
 
 import argparse
 import hashlib
@@ -69,7 +53,7 @@ os.chdir(BASE_DIR)
 try:
     from version import VERSION, BUILD_DATE
 except ImportError:
-    VERSION = "13.9.31"
+    VERSION = "13.9.32"
     BUILD_DATE = "2026-12-23"
 
 try:
@@ -143,6 +127,9 @@ def parse_args():
     p.add_argument("--force-http-resync", action="store_true")
     p.add_argument("--fast-sync-until", type=int, default=None)
     p.add_argument("--no-fast-sync", action="store_true")
+    # [NEW v13.9.32]
+    p.add_argument("--with-monitor", action="store_true",
+                   help="Com pywebview: abre monitor.html em janela extra")
     return p.parse_args()
 
 
@@ -169,6 +156,7 @@ def _load_env_file():
 
 
 def _read_bootstrap_json() -> str:
+    """[FIX v13.9.32] Aceita dict com 'peers' E o formato auto_discovery v2.1."""
     p = BASE_DIR / "bootstrap_peers.json"
     if not p.exists():
         return ""
@@ -176,8 +164,10 @@ def _read_bootstrap_json() -> str:
         data = json.loads(p.read_text(encoding="utf-8"))
         if isinstance(data, list):
             return ",".join(str(x).strip() for x in data if str(x).strip())
-        if isinstance(data, dict) and "peers" in data:
-            return ",".join(str(x).strip() for x in data["peers"] if str(x).strip())
+        if isinstance(data, dict):
+            peers = data.get("peers")
+            if isinstance(peers, list):
+                return ",".join(str(x).strip() for x in peers if str(x).strip())
     except Exception:
         pass
     return ""
@@ -332,42 +322,9 @@ def _verify_validators_synced(chain, min_validators: int = 1,
 
 
 # ============================================================
-# [NEW v13.9.30] AUTO-PROMOTE SK
+# AUTO-PROMOTE SK
 # ============================================================
 def _ensure_local_validator_promoted(chain, trust, log) -> dict:
-    """Auto-promove a SK local no trust.
-
-    Equivalente a rodar `validator_manager.py --promote`, mas feito
-    automaticamente em _auto_configure (3s após boot) sempre que
-    houver SK instalada e trust injetado.
-
-    Sem isso, o nó local fica em trust com is_validator=False —
-    get_active_validators() retorna [] (a não ser pela adição
-    automática da própria SK em blockchain._get_active_validators),
-    e o consenso/validação de blocos falha.
-
-    Executa:
-      1. Lê pubkey da chain._local_validator_sk
-      2. Se nó não está no trust, registra (sync_local_validator)
-      3. Se está no trust mas is_validator=False, promove:
-         - is_validator = True
-         - trust_score = max(score, 1000.0)
-         - trust_level = "validator"
-         - connected = True
-         - last_seen = now
-         - last_connect_time = now
-         - validator_since = now (se não existia)
-      4. Persiste (trust.flush() ou save() ou save_to_disk())
-
-    Retorna dict:
-      {
-        "promoted": bool,       # True se promoveu agora
-        "already": bool,        # True se já era validator
-        "pubkey": str,          # pubkey local
-        "reason": str,          # motivo/diagnóstico
-        "persisted": bool,      # True se flush()/save() funcionou
-      }
-    """
     out = {"promoted": False, "already": False,
            "pubkey": "", "reason": "", "persisted": False}
 
@@ -403,14 +360,12 @@ def _ensure_local_validator_promoted(chain, trust, log) -> dict:
 
     node = nodes.get(local_pk) or nodes.get(local_pk.upper())
     if node is None:
-        # tenta case-insensitive
         for k, v in nodes.items():
             if (getattr(v, "public_key", "") or "").lower() == local_pk:
                 node = v
                 break
 
     if node is None:
-        # Registra no trust
         try:
             if hasattr(trust, "sync_local_validator"):
                 trust.sync_local_validator(local_pk, local_addr, "")
@@ -431,12 +386,10 @@ def _ensure_local_validator_promoted(chain, trust, log) -> dict:
         out["reason"] = "nó não ficou no trust após register"
         return out
 
-    # Já é validator?
     already_val = bool(getattr(node, "is_validator", False))
     current_score = float(getattr(node, "trust_score", 0) or 0)
 
     if already_val and current_score >= 500:
-        # Já era — só atualiza last_seen/connected
         try:
             node.last_seen = now
             node.connected = True
@@ -447,7 +400,6 @@ def _ensure_local_validator_promoted(chain, trust, log) -> dict:
         out["reason"] = "já era validator"
         return out
 
-    # Promove
     try:
         node.is_validator = True
         node.trust_score = max(current_score, 1000.0)
@@ -467,7 +419,6 @@ def _ensure_local_validator_promoted(chain, trust, log) -> dict:
              "is_validator=True score=1000.0 trust_level=validator",
              local_pk[:16])
 
-    # Persiste
     for name in ("flush", "save", "save_to_disk", "persist", "_save"):
         m = getattr(trust, name, None)
         if not callable(m):
@@ -488,25 +439,13 @@ def _ensure_local_validator_promoted(chain, trust, log) -> dict:
 
 
 # ============================================================
-# [NEW v13.9.30] PEER DISCOVERY MULTI-SOURCE
+# PEER DISCOVERY MULTI-SOURCE
 # ============================================================
 def _read_all_peer_sources() -> list:
     """Lê peers de TODAS as fontes disponíveis e devolve lista dedupada.
 
-    Fontes (ordem, primeira ocorrência vence):
-      1. BRN_BOOTSTRAP_PEERS (env)
-      2. bootstrap_peers.json (arquivo)
-      3. peers_discovered.json (arquivo — peers descobertos)
-      4. auto_discovery.get_tailscale_peers() (runtime)
-
-    Cada peer pode vir como:
-      - "ip:port" (formato bootstrap)
-      - "ip" (só IP; usa porta 6001 default)
-      - "http://ip:port" (URL completa; porta extraída)
-      - "ip:port/scheme" (ignora scheme)
-
-    Retorna lista de "ip:port" únicos, sem loopback (127.*,
-    0.0.0.0, localhost, ::1).
+    [FIX v13.9.32] peers_discovered.json: reconhece o formato dict
+    novo do auto_discovery v2.1 {"peers", "active", "ts"}.
     """
     seen = set()
     out = []
@@ -518,22 +457,17 @@ def _read_all_peer_sources() -> list:
         s = str(item).strip()
         if not s:
             return
-        # Strip http(s)://
         for pfx in ("http://", "https://"):
             if s.startswith(pfx):
                 s = s[len(pfx):]
                 break
-        # Strip query string
         if "?" in s:
             s = s.split("?", 1)[0]
-        # Strip path/scheme suffix
         if "/" in s:
             s = s.split("/", 1)[0]
-        # Default port if missing
         if ":" not in s:
             s = f"{s}:{default_p2p_port}"
         s = s.strip()
-        # Reject loopback
         try:
             ip = s.rsplit(":", 1)[0]
         except Exception:
@@ -566,7 +500,7 @@ def _read_all_peer_sources() -> list:
         except Exception:
             pass
 
-    # 3. peers_discovered.json (NOVO!)
+    # 3. peers_discovered.json
     p2 = BASE_DIR / "peers_discovered.json"
     if p2.exists():
         try:
@@ -575,8 +509,16 @@ def _read_all_peer_sources() -> list:
                 for item in data:
                     _add(item)
             elif isinstance(data, dict):
-                for item in data.keys():
-                    _add(item)
+                # [FIX v13.9.32] Formato novo auto_discovery v2.1
+                if "peers" in data and isinstance(data["peers"], list):
+                    for item in data["peers"]:
+                        _add(item)
+                else:
+                    for item in data.keys():
+                        if isinstance(item, str) and (
+                            item[0].isdigit() or item.startswith("http")
+                        ):
+                            _add(item)
         except Exception:
             pass
 
@@ -594,14 +536,9 @@ def _read_all_peer_sources() -> list:
 
 
 # ============================================================
-# [NEW v13.9.31] Integração opcional de módulos CLI
+# Integração opcional de módulos CLI
 # ============================================================
 def _verify_reorg_integration(log) -> dict:
-    """Loga se blockchain.py expõe reorg_to e se reorg.py é importável.
-
-    Read-only — não altera estado. Serve para o operador saber se
-    reorgs automáticas estão realmente cabeadas.
-    """
     out = {"blockchain_reorg_to": False, "reorg_module": False}
     try:
         from blockchain import Blockchain
@@ -626,11 +563,6 @@ def _verify_reorg_integration(log) -> dict:
 
 def _validator_diagnostics_loop(stop_evt: threading.Event,
                                 interval: int = 600) -> None:
-    """Roda validator_manager.mode_check() periodicamente.
-
-    Read-only: só lê trust_network.json e imprime. NÃO promove nem
-    grava nada. Opt-in via BRN_VALIDATOR_DIAG_INTERVAL (>=60s).
-    """
     log = logging.getLogger("main")
     try:
         import validator_manager as _vm
@@ -638,7 +570,6 @@ def _validator_diagnostics_loop(stop_evt: threading.Event,
         log.debug("[validator-mgr] indisponível: %s", e)
         return
 
-    # Espera o boot estabilizar antes do primeiro check
     if stop_evt.wait(30):
         return
     while True:
@@ -655,12 +586,6 @@ def _validator_diagnostics_loop(stop_evt: threading.Event,
 def _sync_global_fallback_loop(peers: list, db_path: str,
                                stop_evt: threading.Event,
                                interval: int = 300) -> None:
-    """Fallback de sync via sync_global.py.
-
-    SÓ pode rodar quando NÃO existe ChainSyncManager ativo nem HTTP-sync
-    contra pool_url — do contrário ambos chamam accept_block em
-    concorrência e corrompem a altura (race no SQLite WAL).
-    """
     log = logging.getLogger("main")
     if not peers:
         return
@@ -672,7 +597,6 @@ def _sync_global_fallback_loop(peers: list, db_path: str,
 
     log.info("[sync-global] fallback ATIVO (peers=%d, intervalo=%ds)",
              len(peers), interval)
-    # Espera 60s antes do primeiro ciclo
     if stop_evt.wait(60):
         return
     while True:
@@ -695,17 +619,9 @@ def _sync_global_fallback_loop(peers: list, db_path: str,
 
 
 # ============================================================
-# PEER HEALER (com fallback HTTP se P2PClient ausente)
+# PEER HEALER
 # ============================================================
 def _peer_healer_loop(chain, p2p, stop_evt: threading.Event, interval: int = 15):
-    """Atualiza tabela peers do SQLite periodicamente.
-
-    [FIX v13.9.30] Se P2PClient não existir em p2p_unified.py
-    (v6.7.16 não tem), usa HTTP GET /api/status como fallback.
-    Antes o healer inteiro era silenciosamente desativado (return
-    cedo) — deixando a tabela `peers` vazia e bloqueando
-    _verify_validators_synced (que exige ≥1 peer no DB).
-    """
     log = logging.getLogger("main")
     log.info("[Peer-Healer] iniciado (interval=%ds)", interval)
     if not p2p:
@@ -715,7 +631,6 @@ def _peer_healer_loop(chain, p2p, stop_evt: threading.Event, interval: int = 15)
         log.info("[Peer-Healer] db sem upsert_peer — inativo")
         return
 
-    # Detecta P2PClient; se ausente, usa HTTP
     _has_client = False
     try:
         from p2p_unified import P2PClient  # noqa: F401
@@ -916,12 +831,6 @@ def _setup_trust(chain, node_id_priv, is_origin: bool):
 
 
 def _setup_p2p(chain, node_id_priv, p2p_port: int):
-    """Compatível com p2p_unified v6.7.16.
-
-    [FIX v13.9.30] Usa _read_all_peer_sources() em vez de só
-    BRN_BOOTSTRAP_PEERS + bootstrap_peers.json. Adiciona também
-    peers do peers_discovered.json e do auto_discovery (tailscale).
-    """
     log = logging.getLogger("main")
     try:
         from p2p_unified import P2PManager
@@ -959,7 +868,6 @@ def _setup_p2p(chain, node_id_priv, p2p_port: int):
     except Exception as e:
         log.warning("[p2p] chain.set_p2p falhou: %s", e)
 
-    # [FIX v13.9.30] Lê TODAS as fontes de peers
     peer_list = _read_all_peer_sources()
     if peer_list and hasattr(p2p, "add_discovered_peer"):
         n = 0
@@ -972,7 +880,6 @@ def _setup_p2p(chain, node_id_priv, p2p_port: int):
         log.info("[p2p] %d peer(s) adicionados do bootstrap multi-source: %s",
                  n, ", ".join(peer_list[:5]) + ("..." if len(peer_list) > 5 else ""))
 
-    # Inicia o servidor
     if hasattr(p2p, "start_server"):
         try:
             p2p.start_server()
@@ -1268,7 +1175,9 @@ def _open_browser_later(url: str, delay: float = 2.5,
     threading.Thread(target=_do, daemon=True, name="OpenBrowser").start()
 
 
-def _start_gui(allow_interactive: bool = True) -> bool:
+def _start_gui(allow_interactive: bool = True,
+               with_monitor: bool = False) -> bool:
+    """[v13.9.32] Aceita with_monitor → repassa para app_wallet_v3.launch_gui."""
     try:
         import webview
         from app_wallet_v3 import WalletApi
@@ -1277,9 +1186,28 @@ def _start_gui(allow_interactive: bool = True) -> bool:
         web_port = int(os.environ.get("BRN_WEB_PORT")
                        or os.environ.get("PORT") or "5000")
         url = _wallet_url(web_port, os.environ.get("BRN_PEER_ID", ""))
-        log.info("[gui] pywebview abrindo %s", url)
+        log.info("[gui] pywebview abrindo %s (with_monitor=%s)",
+                 url, with_monitor)
         webview.create_window("BRN Wallet", url=url,
                               width=1100, height=780, js_api=api)
+        if with_monitor:
+            # Reusa lógica do app_wallet_v3 para descobrir monitor.html
+            try:
+                from app_wallet_v3 import _monitor_http_url, _monitor_file_path
+                mon_url = _monitor_http_url()
+                if mon_url is None:
+                    mf = _monitor_file_path()
+                    if mf is not None:
+                        mon_url = mf.as_uri()
+                if mon_url:
+                    webview.create_window("BRN — Monitor de Rede",
+                                          mon_url,
+                                          width=1400, height=900)
+                    log.info("[gui] monitor em janela extra: %s", mon_url)
+                else:
+                    log.warning("[gui] --with-monitor: monitor.html não encontrado")
+            except Exception as e:
+                log.debug("[gui] monitor window: %s", e)
         webview.start()
         return True
     except ImportError:
@@ -1369,7 +1297,7 @@ def _ping_origin(timeout: float = 3.0) -> bool:
         try:
             import urllib.request
             req = urllib.request.Request(f"{pool_url}/api/status",
-                                         headers={"User-Agent": "brn-main/13.9.30"})
+                                         headers={"User-Agent": "brn-main/13.9.32"})
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 return r.status == 200
         except Exception:
@@ -1807,7 +1735,7 @@ def _auto_configure(chain, p2p, trust, web_port: int, is_origin: bool,
         "error": "" if sk_hex else "não foi possível resolver SK",
     })
     log.info("=" * 64)
-    log.info(" [SK RESOLUTION v13.9.30]")
+    log.info(" [SK RESOLUTION v13.9.32]")
     log.info("  source     : %s", source or "(nenhum)")
     log.info("  ADDRESS    : %s", (address[:40] + "…") if address else "(vazio)")
     log.info("  PUBKEY     : %s", (pubkey[:40] + "…") if pubkey else "(vazio)")
@@ -1819,13 +1747,11 @@ def _auto_configure(chain, p2p, trust, web_port: int, is_origin: bool,
 
     _install_sk_local_only(chain, sk_hex, address, pubkey)
 
-    # [NEW v13.9.30] AUTO-PROMOTE SK no trust
     if trust is not None:
         try:
             prom = _ensure_local_validator_promoted(chain, trust, log)
             if prom.get("promoted"):
-                log.info("[AUTO-CONFIG] ✅ SK promovida: %s… "
-                         "(persisted=%s)",
+                log.info("[AUTO-CONFIG] ✅ SK promovida: %s… (persisted=%s)",
                          prom.get("pubkey", "")[:16],
                          prom.get("persisted"))
             elif prom.get("already"):
@@ -2008,7 +1934,6 @@ def main() -> int:
     log.info("[CONFIG] BRN_POOL_URL: %s (%s)",
              cfg["pool_url"] or "(vazio)", cfg["pool_url_source"])
 
-    # [NEW v13.9.30] Mostra quantos peers foram lidos de todas as fontes
     try:
         all_peers = _read_all_peer_sources()
         log.info("[CONFIG] peers disponíveis (multi-source): %d — %s",
@@ -2096,10 +2021,8 @@ def main() -> int:
     if p2p:
         _setup_broadcast(chain, p2p)
 
-    # [NEW v13.9.31] Verifica integração de reorg (read-only)
     _verify_reorg_integration(log)
 
-    # [NEW v13.9.31] Fallback sync_global — opt-in e mutuamente exclusivo
     _http_sync_active = (not is_origin
                          and bool(cfg["pool_url"])
                          and _HAS_REQUESTS)
@@ -2131,7 +2054,6 @@ def main() -> int:
                  "(sync_mgr=%s http_sync=%s)",
                  bool(sync_mgr), _http_sync_active)
 
-    # [NEW v13.9.31] Diagnóstico periódico de validadores (opt-in)
     try:
         diag_interval = int(os.environ.get(
             "BRN_VALIDATOR_DIAG_INTERVAL", "0") or "0")
@@ -2200,7 +2122,8 @@ def main() -> int:
 
     if want_pywebview:
         log.info("[gui] tentando pywebview (modo legado)...")
-        if _start_gui(allow_interactive=not args.no_interactive):
+        if _start_gui(allow_interactive=not args.no_interactive,
+                      with_monitor=args.with_monitor):
             return 0
         log.info("[gui] pywebview não abriu — caindo para modo web")
         want_open_browser = True
