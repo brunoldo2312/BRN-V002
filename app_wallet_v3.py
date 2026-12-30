@@ -1,5 +1,18 @@
-"""app_wallet_v3.py — WalletApi (pywebview) + CLI (v2.5.1)
+"""app_wallet_v3.py — WalletApi (pywebview) + CLI (v2.5.2)
 ================================================================
+v2.5.2 (2026-12-23) — INTEGRAÇÃO COM monitor.html:
+  [NEW] WalletApi.get_monitor_url() — retorna URL do monitor.html
+        (prefere /monitor do server.py; senão file://).
+  [NEW] WalletApi.open_monitor(use_browser=True) — abre o monitor
+        no browser padrão (nova aba) ou em janela pywebview.
+  [NEW] launch_monitor_window() — janela pywebview standalone
+        do monitor (sem abrir o wallet GUI).
+  [NEW] --monitor CLI arg — abre o monitor e sai.
+  [NEW] --monitor-window CLI arg — janela pywebview do monitor.
+  [NEW] --with-monitor CLI arg — abre wallet E monitor juntos.
+  [NEW] launch_gui(with_monitor=False) — se True, abre monitor
+        em janela paralela (pywebview permite múltiplas janelas).
+
 v2.5.1 (2026-12-16) — CORREÇÕES FINAIS DE ROBUSTEZ:
   [FIX] has_wallet() agora verifica também wallets/current_wallet.enc
         (backup automático criado pelo secure_store).
@@ -14,7 +27,7 @@ v2.5.1 (2026-12-16) — CORREÇÕES FINAIS DE ROBUSTEZ:
 """
 from __future__ import annotations
 
-__version__ = "2.5.1"
+__version__ = "2.5.2"
 
 import argparse
 import hashlib
@@ -26,6 +39,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import webbrowser
 from pathlib import Path
 
 log = logging.getLogger("app_wallet_v3")
@@ -158,11 +172,98 @@ def _http_post(path: str, payload: dict, timeout: float = 10.0) -> dict:
 
 
 # ============================================================
-# Launcher da GUI nativa (pywebview)
+# [NEW v2.5.2] Descoberta do monitor.html
 # ============================================================
+def _monitor_file_path() -> Path | None:
+    """Localiza monitor.html na pasta do projeto.
+
+    Procura em 3 lugares comuns; retorna None se não encontrado.
+    """
+    candidates = [
+        BASE_DIR / "monitor.html",
+        BASE_DIR / "monitor_mineracao.html",
+        BASE_DIR / "web" / "monitor.html",
+    ]
+    for p in candidates:
+        if p.exists() and p.is_file():
+            return p
+    return None
+
+
+def _monitor_http_url() -> str | None:
+    """Retorna URL /monitor do server.py se a rota responder.
+
+    Testa com GET; qualquer 2xx/3xx (ou até 4xx que não seja "não
+    conectou") indica que a rota existe. Se o server nem rodar,
+    retorna None.
+    """
+    try:
+        url = f"http://127.0.0.1:{_web_port()}/monitor"
+        req = urllib.request.Request(url, method="HEAD")
+        try:
+            with urllib.request.urlopen(req, timeout=2.0) as r:
+                if 200 <= r.status < 400:
+                    return url
+        except urllib.error.HTTPError as e:
+            # 4xx/5xx = server existe mas rota /monitor pode não existir
+            # Se for 404, provavelmente não tem rota
+            if e.code != 404:
+                return url
+    except Exception:
+        pass
+    return None
+
+
+# ============================================================
+# [NEW v2.5.2] Launchers
+# ============================================================
+def launch_monitor_window(url: str | None = None,
+                          title: str = "BRN — Monitor de Rede",
+                          width: int = 1400, height: int = 900) -> bool:
+    """Abre monitor em janela pywebview standalone.
+
+    [NEW v2.5.2] Não abre o wallet GUI; só o monitor.
+    Se url=None, tenta /monitor do server, senão file://.
+    """
+    try:
+        import webview  # type: ignore
+    except ImportError:
+        log.error("[launch_monitor_window] pywebview não instalado "
+                  "(pip install pywebview)")
+        return False
+
+    if url is None:
+        url = _monitor_http_url()
+    if url is None:
+        mf = _monitor_file_path()
+        if mf is None:
+            log.error("[launch_monitor_window] monitor.html não encontrado "
+                      "em %s", BASE_DIR)
+            return False
+        url = mf.as_uri()
+        log.warning("[launch_monitor_window] abrindo via file:// — "
+                    "fetch cross-origin pode falhar sem CORS no server.py")
+
+    log.info("[launch_monitor_window] abrindo %s", url)
+    try:
+        webview.create_window(title, url, width=width, height=height)
+        webview.start()
+        return True
+    except Exception as e:
+        log.error("[launch_monitor_window] falhou: %s", e)
+        return False
+
+
 def launch_gui(chain=None, url: str | None = None,
                title: str = "BRN Wallet",
-               width: int = 1280, height: int = 860) -> bool:
+               width: int = 1280, height: int = 860,
+               with_monitor: bool = False) -> bool:
+    """Abre o wallet GUI (pywebview).
+
+    [NEW v2.5.2] with_monitor=True abre também uma janela paralela
+    com o monitor.html (pywebview permite múltiplas janelas em
+    sequência via start()).
+    """
     try:
         import webview  # type: ignore
     except ImportError:
@@ -176,9 +277,28 @@ def launch_gui(chain=None, url: str | None = None,
     api = WalletApi()
     gui_url = url or f"http://127.0.0.1:{_web_port()}/wallet"
     log.info("[launch_gui] abrindo %s", gui_url)
+
+    monitor_url = None
+    if with_monitor:
+        monitor_url = _monitor_http_url()
+        if monitor_url is None:
+            mf = _monitor_file_path()
+            if mf is not None:
+                monitor_url = mf.as_uri()
+                log.warning("[launch_gui] monitor via file:// — "
+                            "fetch cross-origin pode precisar de CORS")
+            else:
+                log.warning("[launch_gui] --with-monitor setado mas "
+                            "monitor.html não encontrado")
+
     try:
         webview.create_window(title, gui_url,
                               js_api=api, width=width, height=height)
+        if monitor_url:
+            webview.create_window("BRN — Monitor de Rede",
+                                  monitor_url,
+                                  width=1400, height=900)
+            log.info("[launch_gui] segunda janela: %s", monitor_url)
         webview.start()
         return True
     except Exception as e:
@@ -667,9 +787,7 @@ class WalletApi:
                     "total": int(r.get("peers_total") or r.get("peers") or 0)}
         return {"ok": False, "msg": "sem chain e sem HTTP"}
 
-    # ============================================================
-    # ENVIO — send_transaction (a linha 395 antiga estava aqui)
-    # ============================================================
+    # ---------------- envio ----------------
     def send_transaction(self, to_address: str, amount_sats: int,
                           fee_sats: int = 0) -> dict:
         err = self._require_unlocked()
@@ -703,7 +821,6 @@ class WalletApi:
                     "msg": f"saldo insuficiente: {available} sats "
                            f"< {amount_sats + fee_sats} sats (amount+fee)"}
 
-        # Caminho 1: HTTP /api/transfer  ← era aqui o payload = { que truncou
         payload = {
             "from": from_addr,
             "to": to_address,
@@ -721,7 +838,6 @@ class WalletApi:
                     "msg": r.get("error") or r.get("msg") or
                     "server recusou a tx", "raw": r}
 
-        # Caminho 2: chain.create_transfer
         chain = _discover_chain()
         if chain is not None and hasattr(chain, "create_transfer"):
             try:
@@ -736,7 +852,6 @@ class WalletApi:
             except Exception as e:
                 log.warning("[WalletApi] create_transfer falhou: %s", e)
 
-        # Caminho 3: monta manualmente
         return self._build_and_submit_tx_local(from_addr, to_address,
                                                 amount_sats, fee_sats)
 
@@ -1008,6 +1123,82 @@ class WalletApi:
             "chain_injected": _discover_chain() is not None,
         }
 
+    # ============================================================
+    # [NEW v2.5.2] MONITOR
+    # ============================================================
+    def get_monitor_url(self) -> dict:
+        """Retorna URL para abrir monitor.html.
+
+        Preferência:
+          1. http://127.0.0.1:PORT/monitor (se server.py tem a rota)
+          2. file:///.../monitor.html (fallback)
+        """
+        http_url = _monitor_http_url()
+        if http_url:
+            return {"ok": True, "url": http_url, "via": "http",
+                    "note": "rota /monitor encontrada no server.py"}
+
+        mf = _monitor_file_path()
+        if mf is None:
+            return {"ok": False,
+                    "msg": f"monitor.html não encontrado em {BASE_DIR}",
+                    "url": ""}
+
+        file_url = mf.as_uri()
+        return {"ok": True, "url": file_url, "via": "file",
+                "warning": "monitor aberto via file:// — fetch cross-origin "
+                           "precisa de CORS liberado em server.py "
+                           "(Access-Control-Allow-Origin: *)",
+                "path": str(mf)}
+
+    def open_monitor(self, use_browser: bool = True) -> dict:
+        """Abre o monitor.html em aba do browser padrão (ou janela pywebview).
+
+        [NEW v2.5.2] Retorno contém 'via' (browser/http, browser/file,
+        pywebview) para diagnóstico.
+        """
+        info = self.get_monitor_url()
+        if not info.get("ok"):
+            return info
+
+        url = info["url"]
+
+        if use_browser:
+            try:
+                webbrowser.open(url, new=2, autoraise=True)
+                return {"ok": True, "url": url, "via": f"browser/{info['via']}",
+                        "warning": info.get("warning", "")}
+            except Exception as e:
+                return {"ok": False,
+                        "msg": f"webbrowser falhou: {e}", "url": url}
+
+        # pywebview (janela separada)
+        try:
+            import webview  # type: ignore
+            webview.create_window("BRN — Monitor de Rede", url,
+                                  width=1400, height=900)
+            # Se chamado fora do main thread, start() bloqueia.
+            # Se chamado de dentro de uma JS API do pywebview (já rodando),
+            # create_window é suficiente — a window é adicionada e aparece.
+            try:
+                webview.start()
+            except Exception:
+                pass  # já estava rodando
+            return {"ok": True, "url": url, "via": f"pywebview/{info['via']}"}
+        except ImportError:
+            # Fallback: browser
+            try:
+                webbrowser.open(url, new=2, autoraise=True)
+                return {"ok": True, "url": url,
+                        "via": f"browser-fallback/{info['via']}",
+                        "msg": "pywebview ausente — usei browser"}
+            except Exception as e:
+                return {"ok": False,
+                        "msg": f"sem pywebview e webbrowser falhou: {e}",
+                        "url": url}
+        except Exception as e:
+            return {"ok": False, "msg": f"pywebview falhou: {e}", "url": url}
+
 
 # ============================================================
 # CLI
@@ -1116,6 +1307,25 @@ def _cli_verify_sk() -> int:
     return 0
 
 
+def _cli_monitor(window: bool = False) -> int:
+    """[NEW v2.5.2] Abre o monitor.html."""
+    api = WalletApi()
+    if window:
+        r = api.open_monitor(use_browser=False)
+    else:
+        r = api.open_monitor(use_browser=True)
+
+    if not r.get("ok"):
+        print(f"[X] {r.get('msg')}", file=sys.stderr)
+        return 1
+
+    print(f"[✓] monitor aberto via {r.get('via')}")
+    print(f"    url: {r.get('url')}")
+    if r.get("warning"):
+        print(f"    ⚠  {r['warning']}")
+    return 0
+
+
 def main(argv: list | None = None) -> int:
     logging.basicConfig(
         level=logging.INFO,
@@ -1128,7 +1338,17 @@ def main(argv: list | None = None) -> int:
     ap.add_argument("--gui", action="store_true")
     ap.add_argument("--url", default=None)
     ap.add_argument("--send", nargs=2, metavar=("TO", "AMOUNT_SATS"))
+    # [NEW v2.5.2]
+    ap.add_argument("--monitor", action="store_true",
+                    help="Abre monitor.html no browser padrão (nova aba)")
+    ap.add_argument("--monitor-window", action="store_true",
+                    help="Abre monitor.html em janela pywebview")
+    ap.add_argument("--with-monitor", action="store_true",
+                    help="Com --gui: abre wallet E monitor juntos")
     args = ap.parse_args(argv)
+
+    if args.monitor or args.monitor_window:
+        return _cli_monitor(window=args.monitor_window)
 
     if args.verify_sk:
         return _cli_verify_sk()
@@ -1136,7 +1356,8 @@ def main(argv: list | None = None) -> int:
         api = WalletApi()
         return 0 if api.has_wallet().get("exists") else 1
     if args.gui:
-        return 0 if launch_gui(url=args.url) else 1
+        return 0 if launch_gui(url=args.url,
+                                with_monitor=args.with_monitor) else 1
     if args.send:
         api = WalletApi()
         pwd = os.environ.get("BRN_WALLET_PASSWORD", "")
@@ -1162,6 +1383,7 @@ def main(argv: list | None = None) -> int:
         "wallet_api": api.get_version(),
         "has_wallet": api.has_wallet(),
         "active": api.get_active_wallet(),
+        "monitor": api.get_monitor_url(),
     }, indent=2, ensure_ascii=False))
     return 0
 
