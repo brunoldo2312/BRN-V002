@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-p2p_node.py — Processo P2P dedicado do nó BRN (v1.0)
+p2p_node.py — Processo P2P dedicado do nó BRN (v1.1)
 ================================================================
 Usado pela arquitetura multi-processos (main.py é o orquestrador):
 
@@ -13,17 +13,36 @@ Usado pela arquitetura multi-processos (main.py é o orquestrador):
   * (opcional) anuncia no tracker HTTP via RendezvousHTTP quando
     BRN_TRACKER_URL está definido.
 
+v1.1 (2026-12-23) — FIXES DE PRODUÇÃO:
+  [FIX] Reconnect loop não usa mais `discovered_peers` para pular
+        bootstrap. Antes, após a primeira falha, o peer ficava em
+        discovered_peers e NUNCA mais era reconectado (peer morto
+        permanentemente). Agora usa cooldown de 60s por endereço.
+  [FIX] _bootstrap_addrs() normaliza endereços:
+          - remove prefixo http:// / https:// / tcp://
+          - converte :5000 (HTTP API) → :6001 (P2P port)
+          - default = BRN_P2P_PORT se sem porta
+  [FIX] P2PManager init tenta variantes de assinatura (igual main.py),
+        não morre se p2p_unified mudar.
+  [FIX] trust.shutdown() chamado no finally — não perde flush.
+  [FIX] getattr() defensivo em mgr.peers / mgr.running.
+  [NEW] --version CLI.
+
 Este arquivo NÃO serve HTTP e NÃO minera. Levante junto com:
   python3 server.py        (API :5000)
-  python3 miner_loop.py   (PoW)
+  python3 miner_loop.py    (PoW)
 ================================================================
 """
 from __future__ import annotations
 
+__version__ = "1.1"
+
+import argparse
 import json
 import os
 import signal
 import socket
+import sys
 import threading
 import time
 import logging
@@ -39,9 +58,55 @@ logging.basicConfig(
 )
 log = logging.getLogger("p2p")
 
+# Cooldown entre tentativas de reconexão por endereço (segundos)
+RECONNECT_COOLDOWN_S = 60
+
+
+def _normalize_peer_addr(raw: str, default_port: int) -> str:
+    """Converte 'http://ip:5000', 'ip:6001', 'ip' → 'ip:port' TCP.
+
+    Regras:
+      - Prefixos http://, https://, tcp:// são removidos
+      - Path/query strings descartados
+      - :5000 (HTTP API) → default_port (P2P é outro socket)
+      - Sem porta → default_port
+    """
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    for pfx in ("http://", "https://", "tcp://"):
+        if s.startswith(pfx):
+            s = s[len(pfx):]
+            break
+    if "/" in s:
+        s = s.split("/", 1)[0]
+    if "?" in s:
+        s = s.split("?", 1)[0]
+    if not s:
+        return ""
+    if ":" not in s:
+        return f"{s}:{default_port}"
+    host, port_str = s.rsplit(":", 1)
+    try:
+        port = int(port_str)
+    except ValueError:
+        return f"{host}:{default_port}"
+    # :5000 é a API HTTP, não o socket P2P — usa default
+    if port == 5000:
+        return f"{host}:{default_port}"
+    return f"{host}:{port}"
+
 
 def _bootstrap_addrs() -> list[str]:
-    """Lê peers de env (BRN_BOOTSTRAP_PEERS) e bootstrap_peers.json."""
+    """Lê peers de env (BRN_BOOTSTRAP_PEERS) e bootstrap_peers.json.
+
+    [FIX v1.1] Normaliza todos os endereços para formato TCP host:port.
+    """
+    try:
+        default_port = int(os.environ.get("BRN_P2P_PORT", "6001") or "6001")
+    except (ValueError, TypeError):
+        default_port = 6001
+
     addrs: list[str] = []
     env = os.environ.get("BRN_BOOTSTRAP_PEERS", "").strip()
     if env:
@@ -58,15 +123,69 @@ def _bootstrap_addrs() -> list[str]:
     seen: set[str] = set()
     out: list[str] = []
     for a in addrs:
-        if a and a not in seen:
-            seen.add(a)
-            out.append(a)
+        norm = _normalize_peer_addr(a, default_port)
+        if not norm:
+            continue
+        # Rejeita loopback (peer é sempre remoto)
+        host = norm.rsplit(":", 1)[0]
+        if host in ("127.0.0.1", "0.0.0.0", "localhost", "::1"):
+            continue
+        if norm in seen:
+            continue
+        seen.add(norm)
+        out.append(norm)
     return out
 
 
+def _make_p2p_manager(chain, trust, port: int, logger):
+    """Instancia P2PManager tentando variantes de assinatura.
+
+    [FIX v1.1] Espelha o fallback do main.py _setup_p2p(). Antes,
+    se p2p_unified.py mudasse a assinatura, o processo morria no boot.
+    """
+    try:
+        from p2p_unified import P2PManager
+    except ImportError as e:
+        logger.error("[P2P] p2p_unified indisponível: %s", e)
+        return None
+
+    variants = [
+        ("chain, trust, port", lambda: P2PManager(chain, trust, port)),
+        ("chain, trust_net=, port=",
+         lambda: P2PManager(chain, trust_net=trust, port=port)),
+        ("chain, port=", lambda: P2PManager(chain, port=port)),
+        ("chain only", lambda: P2PManager(chain)),
+    ]
+    for label, fn in variants:
+        try:
+            mgr = fn()
+            logger.info("[P2P] P2PManager instanciado: %s", label)
+            return mgr
+        except TypeError as e:
+            logger.debug("[P2P] %s falhou: %s", label, e)
+        except Exception as e:
+            logger.warning("[P2P] %s exception: %s", label, e)
+    logger.error("[P2P] não consegui instanciar P2PManager")
+    return None
+
+
 def main() -> int:
+    ap = argparse.ArgumentParser(prog="p2p_node.py")
+    ap.add_argument("--version", action="store_true")
+    ap.add_argument("--db", default=None)
+    ap.add_argument("--p2p-port", type=int, default=None)
+    args = ap.parse_args()
+
+    if args.version:
+        print(f"BRN p2p_node v{__version__}")
+        return 0
+
+    if args.db:
+        os.environ["BRN_DB"] = args.db
+    if args.p2p_port is not None:
+        os.environ["BRN_P2P_PORT"] = str(args.p2p_port)
+
     from blockchain import Blockchain
-    from p2p_unified import P2PManager
 
     db_path = os.environ.get("BRN_DB", "brn_v2_chain.db")
     chain = Blockchain(db_path, auto_genesis=True)
@@ -86,8 +205,15 @@ def main() -> int:
         log.warning("[P2P] trust_network indisponível: %s", e)
 
     port = int(os.environ.get("BRN_P2P_PORT", "6001"))
-    mgr = P2PManager(chain, trust, port=port)
-    chain.set_p2p(mgr)
+    mgr = _make_p2p_manager(chain, trust, port, log)
+    if mgr is None:
+        log.error("[P2P] abortando — sem P2PManager")
+        return 2
+
+    try:
+        chain.set_p2p(mgr)
+    except Exception as e:
+        log.warning("[P2P] chain.set_p2p falhou: %s", e)
 
     # Substitui a aplicação direta em db.put_block (método inexistente
     # no db.py v9.9.x) pela validação completa de chain.accept_block.
@@ -109,11 +235,19 @@ def main() -> int:
     mgr.start_server()
     threading.Thread(target=mgr.accept_loop, daemon=True,
                      name="P2PAccept").start()
-    threading.Thread(target=mgr.discovery_loop, daemon=True,
-                     name="P2PDiscovery").start()
+    if hasattr(mgr, "discovery_loop"):
+        threading.Thread(target=mgr.discovery_loop, daemon=True,
+                         name="P2PDiscovery").start()
 
-    for addr in _bootstrap_addrs():
-        mgr.connect_outbound(addr)
+    bootstrap = _bootstrap_addrs()
+    attempt_ts: dict[str, float] = {}
+    now = time.time()
+    for addr in bootstrap:
+        attempt_ts[addr] = now
+        try:
+            mgr.connect_outbound(addr)
+        except Exception as e:
+            log.debug("[P2P] connect_outbound(%s): %s", addr, e)
 
     # Tracker HTTP opcional (descoberta externa)
     tracker_url = os.environ.get("BRN_TRACKER_URL", "").strip()
@@ -128,7 +262,7 @@ def main() -> int:
                 tcp_port=port,
                 node_uuid=node_uuid,
                 on_peer=lambda ip, p: mgr.add_discovered_peer(f"{ip}:{p}"),
-                running_flag=lambda: mgr.running,
+                running_flag=lambda: bool(getattr(mgr, "running", True)),
                 blockchain=chain,
             )
             rdv.start()
@@ -137,8 +271,7 @@ def main() -> int:
         except Exception as e:
             log.warning("[TRACKER] rendezvous_http indisponível: %s", e)
 
-    log.info("[P2P] escutando :%d | bootstrap=%s",
-             port, _bootstrap_addrs())
+    log.info("[P2P] escutando :%d | bootstrap=%s", port, bootstrap)
 
     stop_evt = threading.Event()
 
@@ -150,15 +283,42 @@ def main() -> int:
 
     try:
         while not stop_evt.wait(15):
-            # Reconecta peers de bootstrap que caíram
+            # [FIX v1.1] Reconecta bootstrap com cooldown por endereço.
+            # Antes, `if addr in mgr.discovered_peers: continue` impedia
+            # reconexão permanente após a primeira falha.
+            connected = getattr(mgr, "peers", {}) or {}
+            try:
+                connected_keys = set(connected.keys())
+            except Exception:
+                connected_keys = set()
+
+            now = time.time()
             for addr in _bootstrap_addrs():
-                if addr in mgr.peers:
+                if addr in connected_keys:
                     continue
-                if addr in mgr.discovered_peers:
+                last = attempt_ts.get(addr, 0.0)
+                if now - last < RECONNECT_COOLDOWN_S:
                     continue
-                mgr.connect_outbound(addr)
+                attempt_ts[addr] = now
+                try:
+                    mgr.connect_outbound(addr)
+                    log.debug("[P2P] reconnect → %s", addr)
+                except Exception as e:
+                    log.debug("[P2P] reconnect(%s) falhou: %s", addr, e)
     finally:
-        mgr.stop()
+        try:
+            mgr.stop()
+        except Exception as e:
+            log.debug("[P2P] mgr.stop: %s", e)
+        # [FIX v1.1] Persiste trust antes de sair
+        if trust is not None:
+            try:
+                if hasattr(trust, "shutdown"):
+                    trust.shutdown()
+                elif hasattr(trust, "flush"):
+                    trust.flush()
+            except Exception as e:
+                log.debug("[P2P] trust shutdown: %s", e)
         log.info("[P2P] encerrado")
     return 0
 
