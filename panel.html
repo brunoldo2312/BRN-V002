@@ -5,7 +5,6 @@
 <title>BRN Node — Painel de Controle</title>
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <style>
-  /* [MANTENHA O CSS ORIGINAL AQUI, ELE ESTÁ PERFEITO] */
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0d1117; color: #e6edf3; padding: 20px; font-size: 14px; line-height: 1.5; }
   .container { max-width: 1200px; margin: 0 auto; }
@@ -54,6 +53,7 @@
   .alert { padding: 10px 14px; border-radius: 6px; margin-bottom: 12px; font-size: 0.85rem; }
   .alert.err { background: rgba(248,81,73,0.1); border: 1px solid rgba(248,81,73,0.4); color: #f85149; }
   .alert.warn { background: rgba(210,153,34,0.1); border: 1px solid rgba(210,153,34,0.4); color: #d29922; }
+  .alert.ok { background: rgba(63,185,80,0.1); border: 1px solid rgba(63,185,80,0.4); color: #3fb950; }
   .pagination { display: flex; justify-content: space-between; align-items: center; margin-top: 10px; gap: 10px; }
   @media (max-width: 600px) { .card .value { font-size: 1.3rem; } .row { flex-direction: column; gap: 4px; } h1 { font-size: 1.1rem; } .pagination { flex-direction: column; } }
 </style>
@@ -122,18 +122,48 @@
 </div>
 
 <script>
+"use strict";
+
 // ⚠️ IP DO UBUNTU PARA O PAINEL CONECTAR
-const API = "http://100.111.253.8:5000"; 
+// [MELHORIA v1.1] Aceita override via query string: ?api=http://ip:5000
+// Ex.: painel.html?api=http://100.64.151.67:5000
+const API = (() => {
+  try {
+    const qs = new URLSearchParams(location.search);
+    const o = qs.get("api");
+    if (o) return o.replace(/\/$/, "");
+  } catch (e) {}
+  return "http://100.111.253.8:5000";
+})();
+
 let autoTimer = null;
 let lastStatusOk = false;
 let blockPage = 0;
+let loadAllInFlight = false;
 const BLOCKS_PER_PAGE = 50;
+
+// ============================================================
+// HELPERS SEGUROS
+// ============================================================
+function toInt(v, def = 0) {
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.trunc(n) : def;
+}
+function toNum(v, def = 0) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : def;
+}
 
 async function fetchJSON(path, options = {}) {
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), 10000);
   try {
-    const r = await fetch(API + path, { ...options, signal: ctrl.signal });
+    // [FIX v1.1] cache: no-store → não usa cache do browser
+    const r = await fetch(API + path, {
+      ...options,
+      signal: ctrl.signal,
+      cache: "no-store",
+    });
     clearTimeout(t);
     if (!r.ok) throw new Error("HTTP " + r.status);
     return await r.json();
@@ -158,27 +188,74 @@ function setConn(online, msg) {
 function showAlert(type, msg) {
   const el = document.getElementById("alerts");
   if (!msg) { el.innerHTML = ""; return; }
-  el.innerHTML = `<div class="alert ${type}">${msg}</div>`;
+  // [FIX v1.1] Escapa msg — evita XSS quando vem de data.msg do server
+  const cls = (type === "err" || type === "warn" || type === "ok") ? type : "err";
+  el.innerHTML = `<div class="alert ${cls}">${escapeHtml(msg)}</div>`;
 }
 
-function shortHash(h) { return h ? h.slice(0, 20) + "…" : "—"; }
-function formatUptime(s) { if (!s) return "—"; const h = Math.floor(s / 3600); const m = Math.floor((s % 3600) / 60); const sec = s % 60; if (h > 0) return `${h}h ${m}m`; if (m > 0) return `${m}m ${sec}s`; return `${sec}s`; }
-function formatAgo(s) { if (s == null) return "—"; if (s < 60) return `${s}s`; if (s < 3600) return `${Math.floor(s / 60)}m`; return `${Math.floor(s / 3600)}h`; }
-function formatNum(n) { return n == null ? "—" : Number(n).toLocaleString("pt-BR"); }
-function escapeHtml(s) { if (s == null) return ""; return String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
+function shortHash(h) {
+  const s = String(h == null ? "" : h);
+  if (!s) return "—";
+  if (s.length < 20) return s;
+  return s.slice(0, 20) + "…";
+}
+function formatUptime(s) {
+  s = toInt(s);
+  if (!s) return "—";
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = s % 60;
+  if (h > 0) return `${h}h ${m}m`;
+  if (m > 0) return `${m}m ${sec}s`;
+  return `${sec}s`;
+}
+function formatAgo(s) {
+  if (s == null) return "—";
+  s = toInt(s);
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}m`;
+  return `${Math.floor(s / 3600)}h`;
+}
+function formatNum(n) {
+  // [FIX v1.1] Não retorna "NaN" para string
+  if (n == null || n === "") return "—";
+  const num = Number(n);
+  if (!Number.isFinite(num)) return String(n);
+  return num.toLocaleString("pt-BR");
+}
+function escapeHtml(s) {
+  if (s == null) return "";
+  return String(s).replace(/[&<>"']/g, c => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+  }[c]));
+}
 
+// ============================================================
+// LOADERS
+// ============================================================
 async function loadStatus() {
   try {
-    const [status, chain] = await Promise.all([ fetchJSON("/api/status"), fetchJSON("/api/chain-info") ]);
-    if (status.error) { setConn(false, "server offline"); showAlert("err", "⚠ server.py não está respondendo."); return; }
+    const [status, chain] = await Promise.all([
+      fetchJSON("/api/status"),
+      fetchJSON("/api/chain-info"),
+    ]);
+    if (status.error) {
+      setConn(false, "server offline");
+      showAlert("err", "⚠ server.py não está respondendo.");
+      return;
+    }
     document.getElementById("cHeight").textContent = formatNum(status.height);
     document.getElementById("cTipHash").textContent = shortHash(chain.tip_hash);
     document.getElementById("cPeers").textContent = formatNum(status.peers ?? 0);
-    document.getElementById("cPeersActive").textContent = `${formatNum(status.peers ?? 0)} conectados`;
+    // [FIX v1.1] peers_total se existir; senão usa peers
+    const active = status.peers_active ?? status.peers ?? 0;
+    const total = status.peers_total ?? status.peers ?? 0;
+    document.getElementById("cPeersActive").textContent =
+      `${formatNum(active)} ativos / ${formatNum(total)} total`;
     document.getElementById("cMempool").textContent = formatNum(status.mempool ?? 0);
     document.getElementById("cDifficulty").textContent = status.difficulty ?? "—";
     document.getElementById("cUtxos").textContent = formatNum(status.utxos ?? 0);
-    const reward = status.reward ?? 0;
+    const reward = toNum(status.reward, 0);
     document.getElementById("cReward").textContent = (reward / 1e8).toFixed(0) + " BRN";
     setConn(true); showAlert(null, null); lastStatusOk = true;
   } catch (e) {
@@ -192,18 +269,23 @@ async function loadSync() {
   try {
     const s = await fetchJSON("/api/sync/status");
     if (s.error) return;
-    const progress = Math.min(100, s.progress ?? 0);
+    // [FIX v1.1] progress pode vir como string; coage antes
+    const progress = Math.max(0, Math.min(100, toNum(s.progress, 0)));
     const bar = document.getElementById("syncBar");
     bar.style.width = progress + "%";
     if (s.forking) {
-      bar.classList.add("forking"); document.getElementById("syncText").textContent = `⚠ FORK — reorg em andamento`;
+      bar.classList.add("forking");
+      document.getElementById("syncText").textContent = "⚠ FORK — reorg em andamento";
     } else {
-      bar.classList.remove("forking"); document.getElementById("syncText").textContent = `${progress.toFixed(1)}% — ${s.eta_legivel || ""}`;
+      bar.classList.remove("forking");
+      document.getElementById("syncText").textContent =
+        `${progress.toFixed(1)}% — ${s.eta_legivel || ""}`;
     }
     document.getElementById("syncLocal").textContent = s.local_height ?? "—";
     document.getElementById("syncTarget").textContent = s.target_height ?? "—";
     document.getElementById("syncPeer").textContent = s.active_peer || "—";
-    document.getElementById("syncReorgs").textContent = `${s.reorgs_total ?? 0} (último: #${s.last_reorg_height ?? "—"})`;
+    document.getElementById("syncReorgs").textContent =
+      `${s.reorgs_total ?? 0} (último: #${s.last_reorg_height ?? "—"})`;
     let tag = '<span class="tag info">sincronizando</span>';
     if (s.forking) tag = '<span class="tag err">reorg</span>';
     else if (s.synced) tag = '<span class="tag ok">sincronizado</span>';
@@ -215,15 +297,27 @@ async function loadMiner() {
   try {
     const m = await fetchJSON("/api/miner/status");
     if (m.error) return;
-    const badge = m.running ? '<span class="tag ok">● Rodando</span>' : '<span class="tag warn">○ Parado</span>';
+    const badge = m.running
+      ? '<span class="tag ok">● Rodando</span>'
+      : '<span class="tag warn">○ Parado</span>';
     document.getElementById("minerStatus").innerHTML = badge;
-    document.getElementById("minerAddress").innerHTML = m.address ? `<code>${m.address}</code>` : "—";
+    const addr = m.address ? escapeHtml(m.address) : "";
+    document.getElementById("minerAddress").innerHTML =
+      addr ? `<code>${addr}</code>` : "—";
     document.getElementById("minerBlocks").textContent = m.blocks_mined ?? 0;
     document.getElementById("minerUptime").textContent = formatUptime(m.uptime ?? 0);
-    document.getElementById("minerError").textContent = m.last_error || "—";
+    // [FIX v1.1] last_error: se objeto, serializa
+    let errTxt = m.last_error;
+    if (errTxt && typeof errTxt === "object") {
+      try { errTxt = JSON.stringify(errTxt); } catch (e) { errTxt = String(errTxt); }
+    }
+    document.getElementById("minerError").textContent = errTxt || "—";
     document.getElementById("minerForkAborts").textContent = m.fork_aborts ?? 0;
     const filaTamanho = m.fila_tamanho || 0;
-    document.getElementById("minerBootstrapStatus").innerHTML = m.rede_descentralizada ? '<span class="tag ok">Descentralizada</span>' : `<span class="tag warn">Bootstrap: ${filaTamanho}/20 na fila</span>`;
+    document.getElementById("minerBootstrapStatus").innerHTML =
+      m.rede_descentralizada
+        ? '<span class="tag ok">Descentralizada</span>'
+        : `<span class="tag warn">Bootstrap: ${filaTamanho}/20 na fila</span>`;
   } catch (e) {}
 }
 
@@ -232,18 +326,27 @@ async function loadPeers() {
     const data = await fetchJSON("/api/peers/score");
     if (!data || !data.peers) return;
     const tbody = document.getElementById("peersTable");
-    const peers = data.peers || [];
-    if (peers.length === 0) { tbody.innerHTML = '<tr><td colspan="5" style="color:#8b949e">Nenhum peer conectado</td></tr>'; return; }
+    const peers = Array.isArray(data.peers) ? data.peers : [];
+    if (peers.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="5" style="color:#8b949e">Nenhum peer conectado</td></tr>';
+      return;
+    }
     tbody.innerHTML = "";
     const now = Date.now() / 1000;
     for (const p of peers) {
+      if (!p || typeof p !== "object") continue;
       const tr = document.createElement("tr");
+      // [FIX v1.1] node_id como string antes de .slice
+      const nid = String(p.node_id == null ? "" : p.node_id);
+      const nidShort = nid ? nid.slice(0, 16) + "…" : "—";
+      const addr = String(p.address == null ? "—" : p.address);
+      const lastSeen = p.last_seen ? formatAgo(Math.floor(now - toNum(p.last_seen))) : "—";
       tr.innerHTML = `
-        <td><code>${p.address || "—"}</code></td>
-        <td><code>${(p.node_id || "").slice(0, 16)}…</code></td>
-        <td>${p.height || 0}</td>
-        <td>${p.score ?? 0}</td>
-        <td>${p.last_seen ? formatAgo(Math.floor(now - p.last_seen)) : "—"}</td>
+        <td><code>${escapeHtml(addr)}</code></td>
+        <td><code>${escapeHtml(nidShort)}</code></td>
+        <td>${toInt(p.height, 0)}</td>
+        <td>${toInt(p.score, 0)}</td>
+        <td>${escapeHtml(lastSeen)}</td>
       `;
       tbody.appendChild(tr);
     }
@@ -253,7 +356,14 @@ async function loadPeers() {
 async function loadBlocks() {
   try {
     const info = await fetchJSON("/api/chain-info");
-    const topHeight = info.height || 0;
+    const topHeight = toInt(info.height, 0);
+
+    // [FIX v1.1] Se blockPage ficou fora da faixa (reorg encolheu chain),
+    // reseta para 0
+    if (blockPage > 0 && topHeight < blockPage * BLOCKS_PER_PAGE) {
+      blockPage = 0;
+    }
+
     let start = Math.max(0, topHeight - (blockPage + 1) * BLOCKS_PER_PAGE + 1);
     let end = Math.min(topHeight, start + BLOCKS_PER_PAGE - 1);
     if (start > end) start = end;
@@ -261,38 +371,71 @@ async function loadBlocks() {
     const r = await fetchJSON(`/api/blocks?start=${start}&limit=${BLOCKS_PER_PAGE}`);
     if (r.error) throw new Error(r.error);
 
-    let blocks = (r.blocks || []).sort((a, b) => b.height - a.height);
-    const tbody = document.getElementById("blocksTable");
+    let blocks = Array.isArray(r.blocks) ? r.blocks.slice() : [];
+    blocks.sort((a, b) => toInt(b.height) - toInt(a.height));
 
-    document.getElementById("pageInfo").textContent = `Blocos ${start} até ${end} (de ${topHeight})`;
+    const tbody = document.getElementById("blocksTable");
+    document.getElementById("pageInfo").textContent =
+      `Blocos ${start} até ${end} (de ${topHeight})`;
     document.getElementById("btnPrevBlocks").disabled = (blockPage === 0);
     document.getElementById("btnNextBlocks").disabled = (start === 0);
 
-    if (blocks.length === 0) { tbody.innerHTML = '<tr><td colspan="5" style="color:#8b949e">Nenhum bloco nesta faixa</td></tr>'; return; }
+    if (blocks.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="5" style="color:#8b949e">Nenhum bloco nesta faixa</td></tr>';
+      return;
+    }
     tbody.innerHTML = "";
     for (const b of blocks) {
-      const ts = b.timestamp ? new Date(b.timestamp * 1000).toLocaleString("pt-BR") : "—";
-      const txs = b.transactions ? b.transactions.length : (b.txs || 0);
+      if (!b || typeof b !== "object") continue;
+      const ts = b.timestamp
+        ? new Date(toInt(b.timestamp) * 1000).toLocaleString("pt-BR")
+        : "—";
+      const txs = Array.isArray(b.transactions)
+        ? b.transactions.length
+        : toInt(b.txs, 0);
       const tr = document.createElement("tr");
-      tr.innerHTML = `<td><strong>${b.height}</strong></td><td><code>${shortHash(b.hash)}</code></td><td>${ts}</td><td>${b.difficulty ?? "—"}</td><td>${txs}</td>`;
+      // [FIX v1.1] shortHash escapado — evita XSS se hash tiver <script>
+      tr.innerHTML = `
+        <td><strong>${toInt(b.height, 0)}</strong></td>
+        <td><code>${escapeHtml(shortHash(b.hash))}</code></td>
+        <td>${escapeHtml(ts)}</td>
+        <td>${escapeHtml(String(b.difficulty ?? "—"))}</td>
+        <td>${txs}</td>
+      `;
       tbody.appendChild(tr);
     }
   } catch (e) {
-    document.getElementById("blocksTable").innerHTML = '<tr><td colspan="5" style="color:#ffa198">Erro: ' + escapeHtml(e.message) + '</td></tr>';
+    document.getElementById("blocksTable").innerHTML =
+      '<tr><td colspan="5" style="color:#ffa198">Erro: ' +
+      escapeHtml(e.message) + '</td></tr>';
   }
 }
 
-function changeBlockPage(dir) { blockPage -= dir; if (blockPage < 0) blockPage = 0; loadBlocks(); }
+function changeBlockPage(dir) {
+  blockPage -= dir;
+  if (blockPage < 0) blockPage = 0;
+  loadBlocks();
+}
 
 async function startMiner() {
   if (!confirm("Iniciar mineração com a carteira atual?")) return;
   try {
-    const r = await fetch(API + "/api/miner/start", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({}) });
+    const r = await fetch(API + "/api/miner/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
     const data = await r.json();
-    if (data.ok) { showAlert("warn", "✅ Miner iniciado"); setTimeout(() => showAlert(null, null), 3000); }
-    else { showAlert("err", "❌ " + (data.msg || "falha ao iniciar")); }
+    if (data.ok) {
+      showAlert("ok", "✅ Miner iniciado");
+      setTimeout(() => showAlert(null, null), 3000);
+    } else {
+      showAlert("err", "❌ " + (data.msg || "falha ao iniciar"));
+    }
     loadMiner();
-  } catch (e) { showAlert("err", "❌ Erro: " + e.message); }
+  } catch (e) {
+    showAlert("err", "❌ Erro: " + e.message);
+  }
 }
 
 async function stopMiner() {
@@ -300,22 +443,47 @@ async function stopMiner() {
   try {
     const r = await fetch(API + "/api/miner/stop", { method: "POST" });
     const data = await r.json();
-    if (data.ok) { showAlert("warn", "✅ Miner parado"); setTimeout(() => showAlert(null, null), 3000); }
-    else { showAlert("err", "❌ " + (data.msg || "falha ao parar")); }
+    if (data.ok) {
+      showAlert("ok", "✅ Miner parado");
+      setTimeout(() => showAlert(null, null), 3000);
+    } else {
+      showAlert("err", "❌ " + (data.msg || "falha ao parar"));
+    }
     loadMiner();
-  } catch (e) { showAlert("err", "❌ Erro: " + e.message); }
+  } catch (e) {
+    showAlert("err", "❌ Erro: " + e.message);
+  }
 }
 
 async function loadAll(includeBlocks = true) {
-  const promessas = [loadStatus(), loadSync(), loadMiner(), loadPeers()];
-  if (includeBlocks) promessas.push(loadBlocks());
-  await Promise.all(promessas);
+  // [FIX v1.1] Lock — evita N× requisições em cliques repetidos
+  if (loadAllInFlight) return;
+  loadAllInFlight = true;
+  try {
+    const promessas = [loadStatus(), loadSync(), loadMiner(), loadPeers()];
+    if (includeBlocks) promessas.push(loadBlocks());
+    await Promise.all(promessas);
+  } finally {
+    loadAllInFlight = false;
+  }
 }
 
-function startAuto() { if (autoTimer) clearInterval(autoTimer); autoTimer = setInterval(() => loadAll(false), 3000); }
-function stopAuto() { if (autoTimer) clearInterval(autoTimer); autoTimer = null; }
+function startAuto() {
+  if (autoTimer) clearInterval(autoTimer);
+  autoTimer = setInterval(() => {
+    // [MELHORIA v1.1] Pausa auto-refresh quando aba oculta
+    if (document.hidden) return;
+    loadAll(false);
+  }, 3000);
+}
+function stopAuto() {
+  if (autoTimer) clearInterval(autoTimer);
+  autoTimer = null;
+}
 
-document.getElementById("autoRefresh").addEventListener("change", (e) => { if (e.target.checked) startAuto(); else stopAuto(); });
+document.getElementById("autoRefresh").addEventListener("change", (e) => {
+  if (e.target.checked) startAuto(); else stopAuto();
+});
 loadAll();
 startAuto();
 </script>
