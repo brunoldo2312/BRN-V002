@@ -1,23 +1,29 @@
-# wallet.py — Carteira BRN com Schnorr BIP-340 + fallback ECDSA (v3.2)
+# wallet.py — Carteira BRN com Schnorr BIP-340 + fallback ECDSA (v3.3)
 # ================================================================
+# v3.3 (2026-12-23) — FIXES DE ROBUSTEZ:
+#   [FIX] WalletManager.validate_address() fallback era case-sensitive
+#         (`addr.startswith("brn1")`). Se _bech32_validate() lançasse
+#         (ex: bech32 module missing), endereços all-uppercase
+#         ("BRN1...") eram rejeitados — inconsistente com bech32.py
+#         v2.1 (case-insensitive per BIP173). Agora usa .lower().
+#   [FIX] verify_transaction() aceitava tx com inputs=[] (loop itera
+#         zero vezes → retorna (True, "ok")). blockchain.validate_tx()
+#         rejeita, mas verify_transaction() é chamado antes em alguns
+#         fluxos. Agora rejeita inputs vazios (defense in depth).
+#   [KEEP] 100% do v3.2: Schnorr/ECDSA, chave vazia rejeitada,
+#         deepcopy em sign_transaction, HDWallet, WalletManager.
+#
 # v3.2 (2026-12-21) — FIX DE SEGURANÇA (chave silenciosamente descartada):
 #   [FIX CRÍTICO] Wallet(private_key_hex="") gerava uma chave NOVA
-#         silenciosamente. Antes: `if private_key_hex:` era falsy para
-#         "", caía no `else: self.priv = generate_private_key()`.
-#         Sintoma: current_wallet.json com "private_key":"" (corrompido
-#         ou legacy) → operador perdia a chave antiga sem warning.
-#         Fix: distingue None (gerar nova) de "" (erro explícito).
-#   [FIX] from_dict() agora valida que private_key é string não-vazia
-#         ANTES de delegar ao __init__. Antes: {"private_key":""}
-#         passava e gerava chave nova (mesmo bug acima, rota diferente).
-#   [KEEP] 100% do v3.1: Schnorr BIP-340, fallback ECDSA, BRN_SIG_SCHEME,
-#         HDWallet, WalletManager, sign/verify_transaction, deepcopy,
-#         validação de range 1 <= priv < N, from_dict ignora
-#         address/pubkey divergentes.
+#         silenciosamente. Fix: distingue None (gerar nova) de "" (erro).
+#   [FIX] from_dict() valida private_key não-vazia antes de delegar.
+#   [KEEP] 100% do v3.1: Schnorr, ECDSA, BRN_SIG_SCHEME, HDWallet,
+#         WalletManager, sign/verify_transaction, deepcopy, range check,
+#         from_dict ignora address/pubkey divergentes.
 # ================================================================
 from __future__ import annotations
 
-__version__ = "3.2"
+__version__ = "3.3"
 
 import copy
 import os
@@ -93,17 +99,11 @@ class Wallet:
                  label: str = ""):
         """Constrói uma Wallet.
 
-        [FIX v3.2] Distingue `None` (gerar nova) de `""` (erro):
+        Distingue `None` (gerar nova) de `""` (erro):
           - private_key_hex=None  → gera chave nova (aleatória)
-          - private_key_hex=""    → ValueError (NÃO gera chave nova
-                                    silenciosamente)
+          - private_key_hex=""    → ValueError (NÃO gera chave nova)
           - private_key_hex="ab.." → deriva de hex; ValueError se inválido
-
-        Este fix fecha a rota onde `current_wallet.json` com
-        `"private_key": ""` ou `Wallet(d.get("private_key", ""))`
-        descartava a chave antiga sem aviso.
         """
-        # [FIX v3.2] Distinguir None (intencional) de "" (erro)
         if private_key_hex is None:
             self.priv = generate_private_key()
         else:
@@ -122,7 +122,6 @@ class Wallet:
             self.priv = _validate_priv_bytes(raw)
 
         self.pub = pubkey_from_priv(self.priv, compressed=True)
-        # [FIX v3.1] Address/pubkey SEMPRE derivados da priv. Nunca confia no JSON.
         derived_addr = pubkey_to_address(self.pub.hex())
         derived_pk = self.pub.hex()
         if address and address != derived_addr:
@@ -174,7 +173,7 @@ class Wallet:
             raw = bytes.fromhex(priv_hex)
         except Exception as e:
             raise ValueError(f"private_key hex inválido: {e}") from e
-        _validate_priv_bytes(raw)  # rejeita 0 e >= N antes de derivar
+        _validate_priv_bytes(raw)
         return cls(private_key_hex=priv_hex)
 
     def sign(self, msg_hash: bytes) -> str:
@@ -227,11 +226,6 @@ class Wallet:
 
     @classmethod
     def from_dict(cls, d: dict) -> "Wallet":
-        """[FIX v3.2] Valida private_key não-vazia antes de delegar.
-
-        Antes: {"private_key": ""} passava pelo `if "private_key" in d`
-        e gerava chave nova no __init__ (bug de chave descartada).
-        """
         if not isinstance(d, dict) or "private_key" not in d:
             raise ValueError("from_dict: dict sem 'private_key'")
         pk_hex = (d.get("private_key") or "")
@@ -273,11 +267,17 @@ class WalletManager:
 
     @staticmethod
     def validate_address(addr) -> bool:
+        """[FIX v3.3] fallback agora case-insensitive.
+
+        Consistente com bech32.py v2.1 (BIP173 aceita all-uppercase).
+        Antes, se _bech32_validate lançasse (ex: bech32 module ausente),
+        endereços "BRN1..." eram rejeitados.
+        """
         try:
             return bool(_bech32_validate(addr))
         except Exception:
             return (isinstance(addr, str)
-                    and addr.startswith("brn1")
+                    and addr.lower().startswith("brn1")
                     and 20 < len(addr) < 128)
 
     @staticmethod
@@ -476,7 +476,7 @@ def sign_transaction(wallet: Wallet, tx: dict) -> dict:
     """Preenche pubkey + signature + txid. NÃO muta a tx original (deepcopy)."""
     from blockchain import signing_hash, txid
 
-    tx = copy.deepcopy(tx)  # [FIX v3.1] antes era dict(tx) shallow — mutava o chamador
+    tx = copy.deepcopy(tx)
     pub_hex = wallet.pub_hex
     for inp in tx.get("inputs", []):
         inp["pubkey"] = pub_hex
@@ -490,11 +490,21 @@ def sign_transaction(wallet: Wallet, tx: dict) -> dict:
 
 
 def verify_transaction(tx: dict) -> tuple:
-    """Retorna (ok, msg). Aceita Schnorr e ECDSA (auto)."""
+    """Retorna (ok, msg). Aceita Schnorr e ECDSA (auto).
+
+    [FIX v3.3] Rejeita tx com inputs vazios. Antes, o loop iterava
+    zero vezes e retornava (True, "ok") — uma tx sem inputs passava
+    como "assinatura válida". blockchain.validate_tx() já rejeita,
+    mas esta é a primeira camada (chamada em testes e endpoints).
+    """
     try:
         from blockchain import signing_hash
+        # [FIX v3.3] defense in depth — rejeita inputs vazios
+        inputs = tx.get("inputs")
+        if not inputs:
+            return False, "tx sem inputs"
         h = signing_hash(tx)
-        for i, inp in enumerate(tx.get("inputs", [])):
+        for i, inp in enumerate(inputs):
             sig = inp.get("signature", "")
             pk = inp.get("pubkey", "")
             if not sig or not pk:
@@ -620,7 +630,6 @@ if __name__ == "__main__":
         ok, msg = verify_transaction(signed)
         assert ok, msg
         assert signed["inputs"][0]["signature"] == signed["inputs"][1]["signature"]
-        # [FIX v3.1] original NÃO pode ter sido mutada
         assert tx["inputs"][0]["signature"] == orig_sig == ""
         assert tx["txid"] == ""
     _check("sign_transaction não muta original + verify", t6)
@@ -635,7 +644,6 @@ if __name__ == "__main__":
     _check("to_dict/from_dict", t7)
 
     def t7b():
-        # [FIX v3.1] JSON com address errado -> usa o derivado, não o JSON
         w = Wallet.create()
         d = w.to_dict()
         d["address"] = "brn1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq"
@@ -654,7 +662,6 @@ if __name__ == "__main__":
                 pass
     _check("from_private_key rejeita 0 e >= N", t7c)
 
-    # [NEW v3.2] testa que "" é rejeitado, não gera chave nova
     def t7d():
         try:
             Wallet(private_key_hex="")
@@ -668,7 +675,6 @@ if __name__ == "__main__":
             pass
     _check("Wallet('') rejeita (não gera chave nova silenciosa)", t7d)
 
-    # [NEW v3.2] testa que from_dict com private_key="" é rejeitado
     def t7e():
         try:
             Wallet.from_dict({"private_key": "", "address": "brn1..."})
@@ -687,11 +693,10 @@ if __name__ == "__main__":
             pass
     _check("from_dict rejeita private_key vazia/None", t7e)
 
-    # [NEW v3.2] None ainda gera chave nova (comportamento esperado)
     def t7f():
-        w1 = Wallet()          # None implícito
-        w2 = Wallet(private_key_hex=None)  # None explícito
-        assert w1.address != w2.address  # chaves diferentes (aleatórias)
+        w1 = Wallet()
+        w2 = Wallet(private_key_hex=None)
+        assert w1.address != w2.address
         assert len(w1.priv_hex) == 64
         assert len(w2.priv_hex) == 64
     _check("Wallet(None) ainda gera chave nova", t7f)
@@ -711,6 +716,31 @@ if __name__ == "__main__":
         set_sig_scheme("auto")
         assert get_sig_scheme() == "auto"
     _check("set_sig_scheme / get_sig_scheme", t9)
+
+    # [NEW v3.3] verify_transaction rejeita inputs vazios
+    def t10():
+        set_sig_scheme("auto")
+        empty_tx = {
+            "txid": "",
+            "inputs": [],
+            "outputs": [{"address": "brn1q" + "0" * 40, "amount": 1000,
+                         "pubkey": ""}],
+            "timestamp": 1234567890,
+        }
+        ok, msg = verify_transaction(empty_tx)
+        assert not ok, f"tx sem inputs deveria rejeitar, got {ok} {msg}"
+        assert "sem inputs" in msg.lower() or "inputs" in msg.lower()
+    _check("verify_transaction rejeita inputs vazios", t10)
+
+    # [NEW v3.3] validate_address aceita uppercase no fallback
+    def t11():
+        set_sig_scheme("auto")
+        w = Wallet.create()
+        addr_lower = w.address
+        addr_upper = addr_lower.upper()
+        assert WalletManager.validate_address(addr_lower) is True
+        assert WalletManager.validate_address(addr_upper) is True
+    _check("validate_address aceita uppercase (bech32 v2.1)", t11)
 
     set_sig_scheme("auto")
     print()
