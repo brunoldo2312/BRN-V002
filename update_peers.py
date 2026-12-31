@@ -1,6 +1,28 @@
 """
-update_peers.py — Heartbeat do nó local em peers.json (v3)
+update_peers.py — Heartbeat do nó local em peers.json (v3.1)
 ================================================================
+v3.1 (2026-12-23) — FIXES DE ROBUSTEZ:
+  [FIX] Windows: msvcrt.locking falhava em lock file vazio
+        (lock além do EOF é rejeitado por _locking). Antes, o
+        PRIMEIRO update_peers.py em Windows travava 5s e falhava
+        com TimeoutError. Agora: garante 1 byte no arquivo antes
+        de bloquear (POSIX não precisa, flock é livre).
+  [FIX] Validação de BRN_SEU_ENDERECO era no import — se inválido,
+        `--dump`, `--cleanup`, `--remove-address` também crashavam
+        no boot. Agora valida sob demanda (só quando precisa).
+        CLI de diagnóstico funciona mesmo com env var malformada.
+  [FIX] _cli_dump: `(dados["id"] or "")[:16]` crashava com TypeError
+        quando `id` era int (dado legado ou edição manual). Agora
+        usa `str(...)` antes do slice.
+  [FIX] _cli_dump e _cli_cleanup: `int(ts or 0)` crashava com
+        ValueError/TypeError quando `ts` não era numérico. Agora
+        usa _safe_int() com fallback 0.
+  [MELH] _validate_address: preserva brackets de IPv6 ([::1]:6001).
+        Antes, o `strip("[]")` + reformatação perdia os brackets,
+        tornando o endereço ambíguo no JSON.
+  [KEEP] 100% do v3: flock POSIX+Windows, lock file dedicado,
+        temp com PID, atomic replace, CLI dump/remove/cleanup.
+
 v3 (2026-10-20):
   [SECURITY] fcntl.flock inter-processo (POSIX + Windows).
   [SECURITY] Lock file dedicado (.json.lock).
@@ -32,6 +54,12 @@ except (ValueError, TypeError):
 
 
 def _validate_address(addr: str) -> str:
+    """Valida 'host:port' e retorna normalizado.
+
+    [MELH v3.1] Preserva brackets para IPv6 ([::1]:6001) —
+    antes o strip("[]") + refmt perdia-os e o JSON ficava com
+    endereço ambíguo.
+    """
     if not addr:
         raise ValueError("SEU_ENDERECO vazio")
     if ":" not in addr:
@@ -40,6 +68,8 @@ def _validate_address(addr: str) -> str:
             f"recebido: {addr!r}"
         )
     host, _, port_s = addr.rpartition(":")
+    # Detecta brackets IPv6 antes de strip
+    had_brackets = host.startswith("[") and host.endswith("]")
     host = host.strip("[]").strip()
     if not host:
         raise ValueError(f"SEU_ENDERECO sem host: {addr!r}")
@@ -49,22 +79,67 @@ def _validate_address(addr: str) -> str:
         raise ValueError(f"SEU_ENDERECO porta inválida: {port_s!r}")
     if not (1 <= port <= 65535):
         raise ValueError(f"SEU_ENDERECO porta fora do range: {port}")
+    # [MELH v3.1] IPv6 preservado com brackets
+    if had_brackets or ":" in host:
+        return f"[{host}]:{port}"
     return f"{host}:{port}"
 
 
-SEU_ENDERECO = os.environ.get("BRN_SEU_ENDERECO", "").strip()
+# [FIX v3.1] Não valida no import — só quando precisa.
+# Se BRN_SEU_ENDERECO estiver malformado, --dump/--cleanup ainda funcionam.
+SEU_ENDERECO_RAW = os.environ.get("BRN_SEU_ENDERECO", "").strip()
+_SEU_ENDERECO_CACHE: dict = {"validated": False, "value": ""}
 
-if SEU_ENDERECO:
+
+def _get_seu_endereco() -> str:
+    """Retorna SEU_ENDERECO validado (ou '' se não setado).
+
+    [FIX v3.1] Lança ValueError SOMENTE quando o caller pede
+    explicitamente — antes, a validação era no import e derrubava
+    o CLI de diagnóstico.
+    """
+    if _SEU_ENDERECO_CACHE["validated"]:
+        return _SEU_ENDERECO_CACHE["value"]
+    if not SEU_ENDERECO_RAW:
+        _SEU_ENDERECO_CACHE["validated"] = True
+        _SEU_ENDERECO_CACHE["value"] = ""
+        return ""
+    validated = _validate_address(SEU_ENDERECO_RAW)
+    _SEU_ENDERECO_CACHE["validated"] = True
+    _SEU_ENDERECO_CACHE["value"] = validated
+    return validated
+
+
+def _safe_int(v, default: int = 0) -> int:
+    """[FIX v3.1] int() seguro contra strings/dicts/lists."""
     try:
-        SEU_ENDERECO = _validate_address(SEU_ENDERECO)
-    except ValueError as e:
-        raise ValueError(str(e))
+        if v is None:
+            return default
+        return int(v)
+    except (ValueError, TypeError):
+        return default
+
+
+def _safe_str(v, default: str = "") -> str:
+    """[FIX v3.1] str() seguro para id/endereços."""
+    if v is None:
+        return default
+    return str(v)
 
 
 if os.name == "nt":
     import msvcrt
 
     def _lock_exclusive(fd: int, timeout: float) -> bool:
+        # [FIX v3.1] Garante >= 1 byte no arquivo — msvcrt.locking
+        # rejeita lock além do EOF. Antes, o primeiro boot em Windows
+        # travava com TimeoutError (lock file tinha 0 bytes).
+        try:
+            pos_end = os.lseek(fd, 0, os.SEEK_END)
+            if pos_end == 0:
+                os.write(fd, b"\x00")
+        except OSError:
+            pass
         deadline = time.time() + timeout
         while True:
             try:
@@ -178,30 +253,37 @@ def _atomic_save_peers(peers: dict) -> None:
 
 
 def update_local_timestamp(height: int = 0, node_id: str = "") -> int:
-    if not SEU_ENDERECO:
+    # [FIX v3.1] Valida SEU_ENDERECO só aqui (não no import)
+    try:
+        seu_endereco = _get_seu_endereco()
+    except ValueError as e:
+        raise RuntimeError(f"BRN_SEU_ENDERECO inválido: {e}") from e
+
+    if not seu_endereco:
         raise RuntimeError(
             "BRN_SEU_ENDERECO não configurado — não há onde registrar. "
             "Defina em brn_network.env ou como variável de ambiente."
         )
+
     agora = int(time.time())
     with _lock_thread:
         with _FileLock(LOCK_FILE, timeout=LOCK_TIMEOUT_S):
             peers = _load_peers()
-            dados_no = peers.get(SEU_ENDERECO, {})
+            dados_no = peers.get(seu_endereco, {})
             if not isinstance(dados_no, dict):
                 dados_no = {}
             dados_no["ts"] = agora
             if height and height > 0:
                 dados_no["h"] = height
             if node_id:
-                dados_no["id"] = str(node_id)[:32]
-            peers[SEU_ENDERECO] = dados_no
+                dados_no["id"] = _safe_str(node_id)[:32]
+            peers[seu_endereco] = dados_no
             _atomic_save_peers(peers)
-            _id = dados_no.get("id", "")
+            _id = _safe_str(dados_no.get("id", ""))
             _id_short = _id[:8] + "..." if _id else "(sem id)"
             _h = dados_no.get("h", "?")
             print(
-                f"[update_peers] {SEU_ENDERECO} | ts={agora} | "
+                f"[update_peers] {seu_endereco} | ts={agora} | "
                 f"h={_h} | id={_id_short}"
             )
             return agora
@@ -229,14 +311,16 @@ def _cli_dump() -> int:
         if not isinstance(dados, dict):
             print(f"{addr:<30} <malformado>")
             continue
-        ts = int(dados.get("ts", 0) or 0)
+        # [FIX v3.1] _safe_int para ts (era int() cru, crashava com "abc")
+        ts = _safe_int(dados.get("ts", 0), 0)
         if ts:
             idade_s = max(0, agora - ts)
             idade = f"{idade_s}s"
         else:
             idade = "?"
         h = dados.get("h", "?")
-        id_short = (dados.get("id", "") or "")[:16] or "-"
+        # [FIX v3.1] _safe_str para id (era slice direto, crashava com int)
+        id_short = _safe_str(dados.get("id", ""))[:16] or "-"
         print(f"{addr:<30} {ts:<12} {idade:<10} {str(h):<8} {id_short}")
     return 0
 
@@ -270,7 +354,8 @@ def _cli_cleanup(max_age_s: int) -> int:
                 del peers[addr]
                 removidos += 1
                 continue
-            ts = int(dados.get("ts", 0) or 0)
+            # [FIX v3.1] _safe_int para ts
+            ts = _safe_int(dados.get("ts", 0), 0)
             if ts and (agora - ts) > max_age_s:
                 del peers[addr]
                 removidos += 1
