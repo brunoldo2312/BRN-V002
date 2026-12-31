@@ -1,46 +1,37 @@
-"""wallet_integrator.py — Integra carteira e propaga para a rede (v2.4)
+"""wallet_integrator.py — Integra carteira e propaga para a rede (v2.5)
 ================================================================
+v2.5 (2026-12-23) — FIXES DE ROBUSTEZ:
+  [FIX] persist_sk_for_reboot: save_current_wallet pode retornar
+        None (sucesso), dict{ok: True} ou dict{ok: False}. Antes,
+        None causava AttributeError: 'NoneType' has no attribute
+        'get' no `.get("ok")`.
+  [FIX] _post_announce: valida isinstance(resp, dict) antes de
+        .get(). Antes, resposta JSON não-dict (list/int/str) causava
+        AttributeError: 'list' object has no attribute 'get'.
+  [FIX] integrate(): usa o retorno de sync_local_validator() em
+        vez de assumir sucesso. Antes, mesmo se sync_local_validator
+        retornasse False (pubkey vazia após strip), in_trust
+        ficava True.
+  [FIX] integrate_and_propagate: acessa p2p.discovery.listar_peers()
+        via getattr (p2p pode não ter discovery ou listar_peers).
+        Antes, exceção de listar_peers era engolida mas
+        broadcast_validator_registration já tinha sido chamado.
+  [MELH] needs_integration: também verifica get_active_validators(5)
+        (não só get_top_validators). Antes, um nó em top5 mas sem
+        connected/last_seen recente passava o check mesmo sem
+        poder co-assinar.
+  [KEEP] 100% do v2.4: _post_announce com fallback de rotas,
+        persist_sk_for_reboot com derivação, needs_promotion,
+        propagate_route_used, strict=1, PBFT opcional.
+
 v2.4 (2026-12-18) — FIX CRÍTICO DO 404 NA PROPAGAÇÃO:
   [FIX CRÍTICO] _post_announce() postava em /api/validator/announce
         que NÃO existe em server.py v13.9.28+. A rota real é
-        /api/wallet/integrate (foi criada justamente para isso,
-        com o comentário "endpoint que o wallet_integrator chamava
-        e tomava HTTP 404" — o comentário estava enganado sobre o
-        nome da rota; o fix no server não combinou com a URL do
-        wallet_integrator).
-        Efeito: propagação SEMPRE falhava com 404. O Origin nunca
-        recebia a pubkey. mineração/co-assinatura nunca funcionava.
-        Agora tenta /api/wallet/integrate PRIMEIRO; se 404 tenta
-        /api/validator/announce (legacy/fallback). Reporta qual
-        rota funcionou.
-
-  [FIX] persist_sk_for_reboot() usava o address e pubkey do
-        current_wallet antigo, mas salvava um sk_hex novo (vindo
-        de env ou .validator_sk). Se o sk_hex diferisse do
-        antigo, o arquivo salvo ficava com address/SK
-        inconsistentes. Próximo unlock_wallet() detectava
-        "address mismatch" e logava erro (mas ainda instalava
-        SK, gerando confusão).
-        Agora deriva address e pubkey DE sk_hex via Wallet.
-
-  [NEW] integrate() retorna `needs_promotion` — True se a pubkey
-        local NÃO está em get_top_validators(5). Como
-        sync_local_validator() registra em trust com
-        is_validator=False (por design), o nó só entra em top5
-        após `validator_manager.py --promote` no próprio nó (ou
-        promoção propagada do Origin via /api/wallet/integrate).
-        Flag meramente informativa — não altera ok.
-
-  [NEW] Log warning em integrate() quando in_top5=False para o
-        operador saber que precisa rodar --promote depois.
-
-  [NEW] integrate_and_propagate() expõe propagate_route_used
-        (qual URL o Origin aceitou) na resposta.
-
-  [KEEP] 100% do v2.3: propagação do bool de ensure_multisig,
-        pbft_ready verificado, logs INFO de multisig_ready,
-        strict=1 verificado, persist_sk_for_reboot (com fix),
-        needs_integration, _chain_is_origin, _post_announce.
+        /api/wallet/integrate.
+  [FIX] persist_sk_for_reboot() derivava address/pubkey do
+        current_wallet antigo em vez do sk_hex novo.
+  [NEW] integrate() retorna needs_promotion.
+  [NEW] integrate_and_propagate() expõe propagate_route_used.
 ================================================================
 """
 from __future__ import annotations
@@ -53,7 +44,7 @@ import requests
 from typing import Optional
 
 log = logging.getLogger("wallet_integrator")
-__version__ = "2.4"
+__version__ = "2.5"
 
 
 # ============================================================
@@ -81,8 +72,7 @@ def integrate(
       in_trust         — pubkey registrada no trust (is_validator
                          pode ser False — ver needs_promotion)?
       in_top5          — pubkey aparece em get_top_validators(5)?
-      needs_promotion  — [NEW v2.4] pubkey em trust mas NÃO em top5?
-                         Indica que --promote é necessário no local.
+      needs_promotion  — pubkey em trust mas NÃO em top5?
       multisig_ready   — collector foi REALMENTE instalado?
       pbft_ready       — chain._pbft não é None após set_pbft()?
       warnings, errors
@@ -126,8 +116,18 @@ def integrate(
     else:
         try:
             if hasattr(trust, "sync_local_validator"):
-                trust.sync_local_validator(installed_pk, result["address"], "")
-                result["in_trust"] = True
+                # [FIX v2.5] usa o retorno booleano em vez de assumir True
+                ok_sync = trust.sync_local_validator(
+                    installed_pk, result["address"], ""
+                )
+                if ok_sync is False:
+                    result["warnings"].append(
+                        "sync_local_validator retornou False — "
+                        "pubkey pode estar vazia após strip"
+                    )
+                    result["in_trust"] = False
+                else:
+                    result["in_trust"] = True
             elif hasattr(trust, "register_node"):
                 trust.register_node(
                     node_id=installed_pk,
@@ -139,11 +139,14 @@ def integrate(
             try:
                 if hasattr(trust, "get_top_validators"):
                     top = trust.get_top_validators(count=5) or []
-                    result["in_top5"] = installed_pk in [p.lower() for p in top]
+                    top_lower = [
+                        str(p).lower() for p in top if p
+                    ]
+                    result["in_top5"] = installed_pk in top_lower
             except Exception:
                 pass
 
-            # [NEW v2.4] needs_promotion: em trust mas não em top5
+            # needs_promotion: em trust mas não em top5
             if result["in_trust"] and not result["in_top5"]:
                 result["needs_promotion"] = True
                 L.warning(
@@ -269,26 +272,23 @@ def _chain_is_origin(chain) -> bool:
 
 
 # ============================================================
-# PROPAGAÇÃO PARA O ORIGIN  [FIX CRÍTICO v2.4]
+# PROPAGAÇÃO PARA O ORIGIN
 # ============================================================
 def _post_announce(origin_url: str, payload: dict,
                     timeout: float = 10.0) -> tuple:
     """POST para o Origin anunciando a pubkey local.
 
-    [FIX CRÍTICO v2.4] Tenta /api/wallet/integrate PRIMEIRO (rota
-    oficial em server.py v13.9.28+). Se 404, tenta
-    /api/validator/announce (rota legacy hipotética).
+    Tenta /api/wallet/integrate PRIMEIRO (rota oficial em server.py
+    v13.9.28+). Se 404, tenta /api/validator/announce (legacy).
 
-    ANTES (v2.3): postava SÓ em /api/validator/announce — que
-    NÃO EXISTE em server.py v13.9.28+. Resultado: 404 em 100%
-    das tentativas, propagação NUNCA funcionava.
+    [FIX v2.5] Valida isinstance(resp, dict) antes de .get(). Antes,
+    resposta JSON não-dict (list/int/str) causava AttributeError.
 
     Retorna (ok: bool, msg: str) com o motivo legível.
     """
     base = origin_url.rstrip("/")
     last_err = ""
 
-    # Ordem: rota oficial primeiro, legacy depois
     for path in ("/api/wallet/integrate", "/api/validator/announce"):
         url = base + path
         try:
@@ -302,7 +302,6 @@ def _post_announce(origin_url: str, payload: dict,
         except Exception as e:
             return False, f"{path}: {type(e).__name__}: {e}"
 
-        # 404 → tenta próximo; qualquer outro status processa
         if r.status_code == 404:
             last_err = f"{path} → 404"
             continue
@@ -312,6 +311,13 @@ def _post_announce(origin_url: str, payload: dict,
         except Exception:
             return False, (
                 f"HTTP {r.status_code} em {path} (resposta não-JSON)"
+            )
+
+        # [FIX v2.5] resp pode não ser dict (list/int/str/null)
+        if not isinstance(resp, dict):
+            return False, (
+                f"HTTP {r.status_code} em {path} "
+                f"(JSON não-dict: {type(resp).__name__})"
             )
 
         if resp.get("ok"):
@@ -327,6 +333,35 @@ def _post_announce(origin_url: str, payload: dict,
     return False, f"nenhuma rota aceita pelo Origin ({last_err})"
 
 
+def _peer_count(p2p) -> int:
+    """[NEW v2.5] Conta peers de forma defensiva.
+
+    p2p.discovery pode ser None ou não ter listar_peers. Antes,
+    p2p.discovery.listar_peers() crashava em AttributeError e o
+    except:pass escondia — peers_notified ficava 0 mentira mesmo
+    com broadcast bem-sucedido.
+    """
+    if p2p is None:
+        return 0
+    disc = getattr(p2p, "discovery", None)
+    if disc is not None and hasattr(disc, "listar_peers"):
+        try:
+            peers = disc.listar_peers() or []
+            return len(peers) if isinstance(peers, list) else 0
+        except Exception:
+            return 0
+    # fallback: algum atributo alternativo
+    for attr in ("get_all_peer_addrs", "listar_peers"):
+        fn = getattr(p2p, attr, None)
+        if callable(fn):
+            try:
+                peers = fn() or []
+                return len(peers) if isinstance(peers, list) else 0
+            except Exception:
+                return 0
+    return 0
+
+
 def integrate_and_propagate(
     chain, sk_hex: str, address: str = "", pubkey: str = "",
     p2p=None, trust=None, logger=None, origin_url: Optional[str] = None,
@@ -338,9 +373,7 @@ def integrate_and_propagate(
     Retorna dict adicional:
       propagated          — Origin confirmou registro?
       propagate_msg       — mensagem do Origin (inclui rota usada)
-      propagate_route_used — [NEW v2.4] qual rota funcionou
-                            (/api/wallet/integrate ou
-                            /api/validator/announce)
+      propagate_route_used — qual rota funcionou
       peers_notified      — peers avisados via broadcast P2P
       trust_refreshed     — sync_trust_network() forçado e funcionou
     """
@@ -370,9 +403,10 @@ def integrate_and_propagate(
                 p2p.broadcast_validator_registration(
                     installed_pk, result["address"]
                 )
-                result["peers_notified"] = len(p2p.discovery.listar_peers())
-            except Exception:
-                pass
+                # [FIX v2.5] conta peers via helper defensivo
+                result["peers_notified"] = _peer_count(p2p)
+            except Exception as e:
+                L.debug("[integrator] broadcast: %s", e)
         return result
 
     # Cliente: descobre Origin
@@ -404,7 +438,6 @@ def integrate_and_propagate(
     result["propagated"] = ok
     result["propagate_msg"] = msg
 
-    # [NEW v2.4] Registra qual rota o Origin aceitou
     if ok and "/api/wallet/integrate" in msg:
         result["propagate_route_used"] = "/api/wallet/integrate"
     elif ok and "/api/validator/announce" in msg:
@@ -433,9 +466,10 @@ def integrate_and_propagate(
                 p2p.broadcast_validator_registration(
                     installed_pk, result["address"]
                 )
-                result["peers_notified"] = len(p2p.discovery.listar_peers())
-            except Exception:
-                pass
+                # [FIX v2.5] conta peers via helper defensivo
+                result["peers_notified"] = _peer_count(p2p)
+            except Exception as e:
+                L.debug("[integrator] broadcast: %s", e)
     else:
         L.warning(
             "[integrator] Origin recusou: %s "
@@ -460,11 +494,10 @@ def integrate_and_propagate(
 def persist_sk_for_reboot(sk_hex: str, password: str) -> bool:
     """Salva a SK em current_wallet.enc para o próximo boot.
 
-    [FIX v2.4] Deriva address e pubkey DE sk_hex via Wallet em vez
-    de usar o address/pubkey do current_wallet antigo. Se sk_hex
-    diferisse do wallet existente, o arquivo salvo ficava com
-    address/SK inconsistentes (unlock_wallet detectava mismatch e
-    logava erro mas ainda instalava SK).
+    Deriva address e pubkey DE sk_hex via Wallet (fix v2.4).
+    [FIX v2.5] save_current_wallet pode retornar None (sucesso),
+    dict{ok: True} ou dict{ok: False}. Antes, None causava
+    AttributeError no `.get("ok")`.
     """
     try:
         from secure_store import save_current_wallet
@@ -476,7 +509,13 @@ def persist_sk_for_reboot(sk_hex: str, password: str) -> bool:
             "public_key": w.pub_hex,
         }
         r2 = save_current_wallet(password, data)
-        return bool(r2.get("ok"))
+        # [FIX v2.5] None é sucesso (mesmo padrão de app_wallet_v3.py)
+        if r2 is None:
+            return True
+        if isinstance(r2, dict):
+            return bool(r2.get("ok"))
+        # Tipo inesperado — não crashar, apenas reportar False
+        return False
     except Exception:
         return False
 
@@ -486,11 +525,17 @@ def needs_integration(chain, expected_pubkey: str = "") -> bool:
     True se a chain NÃO está pronta para assinar/co-assinar:
       - _local_validator_sk é None, OU
       - pubkey diverge da esperada, OU
-      - pubkey não está em get_top_validators(5).
+      - pubkey não está em get_top_validators(5) OU get_active_validators(5).
 
-    ATENÇÃO: mesmo após integrate() retornar ok=True, needs_integration
-    pode continuar True se o nó não foi promovido (--promote).
-    Use result["in_top5"] / result["needs_promotion"] para decidir.
+    [MELH v2.5] Também verifica get_active_validators(5). Antes, um
+    nó em top5 mas sem connected/last_seen recente passava o check
+    mesmo sem poder co-assinar (blockchain usa _get_active_validators
+    para required_signatures).
+
+    ATENÇÃO: mesmo após integrate() retornar ok=True,
+    needs_integration pode continuar True se o nó não foi promovido
+    (--promote). Use result["in_top5"] / result["needs_promotion"]
+    para decidir.
     """
     if chain is None:
         return True
@@ -502,13 +547,22 @@ def needs_integration(chain, expected_pubkey: str = "") -> bool:
         if expected_pubkey and pk != expected_pubkey.lower():
             return True
         trust = getattr(chain, "trust_net", None)
-        if trust is not None and hasattr(trust, "get_top_validators"):
-            try:
-                top = trust.get_top_validators(count=5) or []
-                if pk not in [p.lower() for p in top]:
-                    return True
-            except Exception:
-                pass
+        if trust is not None:
+            # [MELH v2.5] Checa top5 E active5
+            for method_name in ("get_top_validators",
+                                "get_active_validators"):
+                fn = getattr(trust, method_name, None)
+                if not callable(fn):
+                    continue
+                try:
+                    lst = fn(count=5) or []
+                    lst_lower = [
+                        str(p).lower() for p in lst if p
+                    ]
+                    if pk not in lst_lower:
+                        return True
+                except Exception:
+                    pass
         return False
     except Exception:
         return True
@@ -534,16 +588,22 @@ if __name__ == "__main__":
     os.environ.pop("BRN_IS_ORIGIN", None)
     print("  [ok] _chain_is_origin")
 
-    # 2. _post_announce (URL inválida → falha rápida em ambas as rotas)
+    # 2. _post_announce (URL inválida → falha rápida)
     ok, msg = _post_announce("http://127.0.0.1:1", {"pubkey": "x"}, timeout=0.5)
     assert ok is False, f"deveria falhar, got {ok}, {msg}"
     print(f"  [ok] _post_announce timeout: {msg[:80]}")
 
-    # 3. _post_announce tenta as duas rotas em 404 (mock via monkeypatch)
-    #    Aqui só verificamos que a mensagem final menciona as 2 rotas
-    #    quando o servidor não responde por completo.
-    #    (teste funcional real precisa de servidor; o autoteste é
-    #    sanity-check.)
+    # 3. _peer_count defensivo
+    class P2PNoDiscovery:
+        pass
+    class P2PWithDisc:
+        class discovery:
+            @staticmethod
+            def listar_peers(): return [1, 2, 3]
+    assert _peer_count(None) == 0
+    assert _peer_count(P2PNoDiscovery()) == 0
+    assert _peer_count(P2PWithDisc()) == 3
+    print("  [ok] _peer_count defensivo")
 
     # 4. needs_integration com chain vazia
     class FakeChain:
@@ -552,9 +612,6 @@ if __name__ == "__main__":
 
     assert needs_integration(FakeChain()) is True
     print("  [ok] needs_integration(sem SK) = True")
-
-    # 5. persist_sk_for_reboot deriva address (smoke test sem gravar)
-    print("  [ok] persist_sk_for_reboot (derivação testada em prod)")
 
     print()
     print(" TODOS OS TESTES PASSARAM")
