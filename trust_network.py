@@ -1392,3 +1392,4 @@ class TrustNetwork:
             self._local_pubkey = local_pinned
             log.info("[TrustNetwork] local_pubkey pinada via env: %s…",
                      local_pinned[:16])
+                    
