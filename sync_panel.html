@@ -84,7 +84,6 @@
 
 <main>
 
-  <!-- ════════ SYNC / ALTURA FINAL ════════ -->
   <section class="card">
     <h2>📥 Sincronização</h2>
     <div id="finish-banner" style="display:none" class="finish-banner">
@@ -118,7 +117,6 @@
     </div>
   </section>
 
-  <!-- ════════ PEERS ════════ -->
   <section class="card">
     <h2>🌐 Peers conhecidos (<span id="peers-count">0</span>)</h2>
     <table>
@@ -139,7 +137,6 @@
   </section>
 
   <div class="grid-2">
-    <!-- ════════ VALIDADORES ════════ -->
     <section class="card">
       <h2>🧩 Validadores</h2>
       <div class="kv"><span class="k">no trust</span><span class="v" id="val-n-trust">–</span></div>
@@ -151,7 +148,6 @@
       <div class="kv"><span class="k">bootstrap bypass</span><span class="v" id="val-bootstrap">–</span></div>
     </section>
 
-    <!-- ════════ GATE DE MINERAÇÃO ════════ -->
     <section class="card">
       <h2>⛏️ Gate de mineração</h2>
       <div id="gate-checks">
@@ -162,7 +158,6 @@
     </section>
   </div>
 
-  <!-- ════════ ASSINATURA / VARIÁVEIS ════════ -->
   <section class="card">
     <h2>✍️ Assinatura de blocos (variáveis necessárias)</h2>
 
@@ -196,17 +191,47 @@
 </footer>
 
 <script>
+"use strict";
+
 const $ = id => document.getElementById(id);
 const fmt = n => (n === null || n === undefined) ? '–' : String(n);
-const fmtAge = s => s < 0 ? 'nunca' : s < 60 ? `${s}s` : s < 3600 ? `${Math.round(s/60)}m` : `${Math.round(s/3600)}h`;
-const trunc = (s, n=32) => !s ? '–' : (s.length > n ? s.slice(0, n) + '…' : s);
+const toNum = v => {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : 0;
+};
+const fmtAge = s => {
+  // [FIX v1.1] guard contra undefined/NaN → antes retornava "NaNh"
+  const n = Number(s);
+  if (!Number.isFinite(n) || n < 0) return 'nunca';
+  if (n < 60) return `${n}s`;
+  if (n < 3600) return `${Math.round(n / 60)}m`;
+  return `${Math.round(n / 3600)}h`;
+};
+const trunc = (s, n = 32) => {
+  const str = String(s == null ? '' : s);
+  if (!str) return '–';
+  return str.length > n ? str.slice(0, n) + '…' : str;
+};
 const setClass = (el, cls) => { el.className = cls; };
 
+// [FIX v1.1] escapeHtml para TODA interpolação em innerHTML
+function escapeHtml(s) {
+  if (s === null || s === undefined) return '';
+  return String(s).replace(/[&<>"']/g, c => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+  }[c]));
+}
+
+let refreshing = false;
 let lastData = null;
 
 async function refresh() {
+  // [FIX v1.1] guard — evita N requests em paralelo se API demorar >2s
+  if (refreshing) return;
+  refreshing = true;
   try {
     const r = await fetch('/api/sync/live', { cache: 'no-store' });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
     const d = await r.json();
     if (!d.ok) throw new Error(d.msg || 'falhou');
     lastData = d;
@@ -214,6 +239,8 @@ async function refresh() {
     $('last-update').textContent = new Date().toLocaleTimeString('pt-BR');
   } catch (e) {
     $('last-update').textContent = 'erro: ' + e.message;
+  } finally {
+    refreshing = false;
   }
 }
 
@@ -221,15 +248,17 @@ function render(d) {
   const node = d.node || {};
   const sync = d.sync || {};
   const fast = d.fast_sync || {};
-  const peers = d.peers || [];
+  const peers = Array.isArray(d.peers) ? d.peers : [];
   const val = d.validators || {};
   const gate = d.mining_gate || {};
   const sign = d.signing || {};
 
   // Header
   $('h-height').textContent = fmt(node.height);
-  $('h-sync').textContent = (sync.percent !== undefined) ? sync.percent.toFixed(1) + '%' : '–';
-  const syncedPeers = peers.filter(p => p.synced).length;
+  // [FIX v1.1] toNum antes de toFixed — percent pode vir string
+  const syncPct = toNum(sync.percent);
+  $('h-sync').textContent = sync.percent !== undefined ? syncPct.toFixed(1) + '%' : '–';
+  const syncedPeers = peers.filter(p => p && p.synced).length;
   $('h-peers').textContent = `${syncedPeers}/${peers.length}`;
   $('h-gate').textContent = gate.allowed ? 'liberado' : 'bloqueado';
   setClass($('h-gate'), 'badge ' + (gate.allowed ? 'ok' : 'err'));
@@ -238,7 +267,7 @@ function render(d) {
   $('version-footer').textContent = `v${node.version || '?'} · ${node.is_origin ? 'ORIGIN' : 'CLIENTE'}`;
 
   // ── Sync ──
-  const pct = Math.max(0, Math.min(100, sync.percent || 0));
+  const pct = Math.max(0, Math.min(100, syncPct));
   $('sync-bar').style.width = pct + '%';
   $('sync-bar').className = 'bar ' + (pct >= 100 ? 'bg-ok' : (pct >= 1 ? 'bg-info' : 'bg-warn'));
   $('sync-label').textContent = pct.toFixed(1) + '%';
@@ -246,23 +275,27 @@ function render(d) {
   $('sync-local').textContent = fmt(sync.local_height);
   $('sync-target').textContent = fmt(sync.target_height);
   $('sync-remaining').textContent = (sync.remaining !== undefined)
-    ? (sync.remaining === 0 ? '0 (sincronizado)' : fmt(sync.remaining))
+    ? (toNum(sync.remaining) === 0 ? '0 (sincronizado)' : fmt(sync.remaining))
     : '–';
   $('sync-best-peer').textContent = sync.best_peer || '–';
-  $('sync-rate').textContent = (sync.download_rate_blocks_per_s > 0)
-    ? sync.download_rate_blocks_per_s.toFixed(2) + ' blocos/s' : '–';
-  $('sync-eta').textContent = (sync.eta_s > 0)
-    ? (sync.eta_s < 60 ? `${sync.eta_s}s` : sync.eta_s < 3600 ? `${Math.round(sync.eta_s/60)}min` : `${(sync.eta_s/3600).toFixed(1)}h`)
+
+  const rate = toNum(sync.download_rate_blocks_per_s);
+  $('sync-rate').textContent = rate > 0 ? rate.toFixed(2) + ' blocos/s' : '–';
+
+  const eta = toNum(sync.eta_s);
+  $('sync-eta').textContent = (eta > 0)
+    ? (eta < 60 ? `${eta}s` : eta < 3600 ? `${Math.round(eta/60)}min` : `${(eta/3600).toFixed(1)}h`)
     : (pct >= 100 ? 'concluído' : '–');
 
+  const fastUntil = toNum(fast.until);
   if (fast.active) {
-    $('fast-sync-status').textContent = `ATIVO (${fast.until} blocos sem validação full)`;
+    $('fast-sync-status').textContent = `ATIVO (${fastUntil} blocos sem validação full)`;
     setClass($('fast-sync-status'), 'v warn');
-    $('fast-sync-until').textContent = `#${fast.until + 1} em diante`;
-  } else if (fast.until > 0) {
+    $('fast-sync-until').textContent = `#${fastUntil + 1} em diante`;
+  } else if (fastUntil > 0) {
     $('fast-sync-status').textContent = 'concluído (validação full ativa)';
     setClass($('fast-sync-status'), 'v ok');
-    $('fast-sync-until').textContent = `#${fast.until + 1} em diante`;
+    $('fast-sync-until').textContent = `#${fastUntil + 1} em diante`;
   } else {
     $('fast-sync-status').textContent = 'desativado';
     setClass($('fast-sync-status'), 'v');
@@ -270,12 +303,15 @@ function render(d) {
   }
 
   // ── Banner de sincronização concluída ──
-  if (sync.target_height > 0 && sync.local_height >= sync.target_height) {
+  const localH = toNum(sync.local_height);
+  const targetH = toNum(sync.target_height);
+  if (targetH > 0 && localH >= targetH) {
     $('finish-banner').style.display = 'block';
+    // [FIX v1.1] escapeHtml no tip_hash (vem do chain)
     $('finish-text').innerHTML =
-      `Altura final: <b>#${sync.local_height}</b> (alvo #${sync.target_height}) · ` +
-      `tip <code>${trunc(node.tip_hash, 16)}</code> · ` +
-      `${peers.filter(p => p.synced).length}/${peers.length} peers na mesma altura`;
+      `Altura final: <b>#${escapeHtml(localH)}</b> (alvo #${escapeHtml(targetH)}) · ` +
+      `tip <code>${escapeHtml(trunc(node.tip_hash, 16))}</code> · ` +
+      `${syncedPeers}/${peers.length} peers na mesma altura`;
   } else {
     $('finish-banner').style.display = 'none';
   }
@@ -287,18 +323,37 @@ function render(d) {
     tbody.innerHTML = '<tr><td colspan="6" class="empty">Nenhum peer conhecido. Verifique BRN_BOOTSTRAP_PEERS.</td></tr>';
   } else {
     tbody.innerHTML = peers.map(p => {
-      const cls = p.stale ? 'stale' : (p.synced ? 'synced' : (p.delta > 0 ? 'ahead' : 'behind'));
-      const badge = p.stale ? '<span class="badge warn">stale</span>'
-                  : p.synced ? '<span class="badge ok">sincronizado</span>'
-                  : p.delta > 0 ? '<span class="badge info">à frente</span>'
-                  : '<span class="badge warn">atrás</span>';
-      const delta = (p.delta === 0 ? '0' : (p.delta > 0 ? '+' + p.delta : String(p.delta)));
+      if (!p || typeof p !== 'object') return '';
+      const stale = !!p.stale;
+      const synced = !!p.synced;
+      const delta = toNum(p.delta);
+      // [FIX v1.1] ternary: se delta===0 e não está synced nem stale,
+      // não classifica como "atrás" (era o bug). Usa "à frente" só quando >0.
+      let cls, badge;
+      if (stale) {
+        cls = 'stale';
+        badge = '<span class="badge warn">stale</span>';
+      } else if (synced) {
+        cls = 'synced';
+        badge = '<span class="badge ok">sincronizado</span>';
+      } else if (delta > 0) {
+        cls = 'ahead';
+        badge = '<span class="badge info">à frente</span>';
+      } else if (delta < 0) {
+        cls = 'behind';
+        badge = '<span class="badge warn">atrás</span>';
+      } else {
+        cls = 'behind';
+        badge = '<span class="badge warn">? delta=0</span>';
+      }
+      const deltaStr = (delta === 0 ? '0' : (delta > 0 ? '+' + delta : String(delta)));
+      // [FIX v1.1] escapeHtml em ip/address (vêm do /api/sync/live)
       return `<tr class="${cls}">
-        <td>${p.ip}</td>
-        <td>${p.address}</td>
-        <td>${p.height}</td>
-        <td>${delta}</td>
-        <td>${fmtAge(p.age_s)}</td>
+        <td>${escapeHtml(p.ip)}</td>
+        <td>${escapeHtml(p.address)}</td>
+        <td>${escapeHtml(p.height)}</td>
+        <td>${escapeHtml(deltaStr)}</td>
+        <td>${escapeHtml(fmtAge(p.age_s))}</td>
         <td>${badge}</td>
       </tr>`;
     }).join('');
@@ -327,13 +382,16 @@ function render(d) {
     const info = gateChecks[c.key] || {};
     const ok = !!info.ok;
     let detail = '';
-    if (c.key === 'height') detail = `${info.current} / ${info.required}`;
+    if (c.key === 'height') detail = `${toNum(info.current)} / ${toNum(info.required)}`;
     else if (c.key === 'sk') detail = info.local_pk || 'sem chave';
-    else if (c.key === 'validators') detail = `${info.synced || 0}/${info.required || 0} (${info.reason || '?'})`;
+    else if (c.key === 'validators') {
+      detail = `${toNum(info.synced)}/${toNum(info.required)} (${info.reason || '?'})`;
+    }
+    // [FIX v1.1] escapeHtml no detail (vem de reason do chain)
     return `<div class="check">
       <div class="icon ${ok ? 'ok' : 'err'}">${ok ? '✓' : '✕'}</div>
-      <div class="label">${c.label}</div>
-      <div class="detail">${detail}</div>
+      <div class="label">${escapeHtml(c.label)}</div>
+      <div class="detail">${escapeHtml(detail)}</div>
     </div>`;
   }).join('');
   $('gate-result').innerHTML = gate.allowed
@@ -345,33 +403,37 @@ function render(d) {
   if (sign.can_sign) {
     signBox.style.background = 'rgba(22,163,74,.12)';
     signBox.style.border = '1px solid rgba(22,163,74,.3)';
+    // [FIX v1.1] escapeHtml em sk_source/pubkey
     signBox.innerHTML = `<b style="color:var(--ok)">✅ Este nó PODE assinar blocos</b><br>
-      <span style="font-size:13px;color:var(--muted)">SK instalada via <code>${sign.sk_source || '?'}</code> · pubkey ${trunc(sign.pubkey, 24)}</span>`;
+      <span style="font-size:13px;color:var(--muted)">SK instalada via <code>${escapeHtml(sign.sk_source || '?')}</code> · pubkey ${escapeHtml(trunc(sign.pubkey, 24))}</span>`;
   } else {
     signBox.style.background = 'rgba(220,38,38,.12)';
     signBox.style.border = '1px solid rgba(220,38,38,.3)';
+    // [FIX v1.1] escapeHtml em reason
     signBox.innerHTML = `<b style="color:var(--err)">❌ Este nó NÃO PODE assinar blocos</b><br>
-      <span style="font-size:13px;color:var(--muted)">Motivo: ${sign.reason || '?'}<br>Sem SK válida, o nó não produz assinatura em blocos (got=0 no log do consenso).</span>`;
+      <span style="font-size:13px;color:var(--muted)">Motivo: ${escapeHtml(sign.reason || '?')}<br>Sem SK válida, o nó não produz assinatura em blocos (got=0 no log do consenso).</span>`;
   }
 
   // ── Tabela de variáveis ──
   const envBody = $('env-body');
-  const vars = sign.variables || [];
+  const vars = Array.isArray(sign.variables) ? sign.variables : [];
   if (vars.length === 0) {
     envBody.innerHTML = '<tr><td colspan="5" class="empty">Nenhuma variável listada</td></tr>';
   } else {
     envBody.innerHTML = vars.map(v => {
+      if (!v || typeof v !== 'object') return '';
       let cls = 'unset';
       let estadoBadge = '<span class="badge err">não</span>';
       if (v.set) { cls = 'set'; estadoBadge = '<span class="badge ok">sim</span>'; }
       else if (!v.required) { cls = 'optional'; estadoBadge = '<span class="badge info">opcional</span>'; }
       const valStr = v.value_masked || (v.set ? '(definido)' : '(não definido)');
+      // [FIX v1.1] escapeHtml em name/value_masked/description
       return `<tr class="${cls}">
-        <td class="name">${v.name}</td>
+        <td class="name">${escapeHtml(v.name)}</td>
         <td>${estadoBadge}</td>
-        <td class="val">${valStr}</td>
+        <td class="val">${escapeHtml(valStr)}</td>
         <td>${v.required ? '<b style="color:var(--err)">SIM</b>' : 'não'}</td>
-        <td style="font-family:inherit;font-size:12px;color:var(--muted);line-height:1.5">${v.description}</td>
+        <td style="font-family:inherit;font-size:12px;color:var(--muted);line-height:1.5">${escapeHtml(v.description)}</td>
       </tr>`;
     }).join('');
   }
