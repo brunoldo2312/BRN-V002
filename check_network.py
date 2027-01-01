@@ -1,19 +1,46 @@
 #!/usr/bin/env python3
-"""check_network.py — Diagnóstico completo de rede e consenso BRN (v3.1)
+"""check_network.py — Diagnóstico completo de rede e consenso BRN (v3.2)
 ================================================================
+v3.2 (2026-12-23) — FIXES DE ROBUSTEZ E MODO JSON:
+  [FIX] _safe_int/_safe_float helpers. Antes, campos não-numéricos
+        no /api/trust/nodes, /api/pool/local_status, /api/miner/status
+        crashavam (float("abc"), int("abc"), f"{None:.2f}").
+  [FIX] check_consensus: valida isinstance(validators, list) antes
+        de len(). Antes, validators:null → TypeError.
+  [FIX] check_pool: hashrate_khs None/int/str via _safe_float.
+  [FIX] check_miner: blocks_mined via _safe_int.
+  [FIX] main(): em --json mode, emite JSON mesmo quando o nó não
+        responde (return 3). Antes, stdout ficava vazio — automação
+        quebrava silenciosamente.
+  [FIX] final_summary: check_sync failure agora é detectado.
+        Antes, sync={"ok": False} (sem syncing) → condição do
+        warning era False → silencioso.
+  [FIX] final_summary: INFO separado de WARN/ERR. Antes, só INFO
+        (ex: PBFT sem commits) pulava o "TUDO OK" mas retornava 0.
+  [FIX] http_get / http_get_url: proxies={"http": None, "https": None}.
+        Antes, em ambiente com HTTP_PROXY, chamadas a 127.0.0.1
+        passavam pelo proxy e falhavam. Consistente com sync_all_peers
+        v3.0 e rendezvous_http v1.1.
+  [FIX] check_peers: fallback /api/peers → /api/peers/score.
+        Antes, só tentava /api/peers; se endpoint não existisse,
+        diagnosticava "sem peers" em vez de "endpoint faltando".
+  [FIX] check_chain: fallback /api/work → chain-info.cumulative_work.
+        Antes, /api/work pode não existir (cumulative_work=0 sempre).
+  [NEW] --version flag.
+  [NEW] Windows ANSI support (SetConsoleMode) — igual brn_autoconfig.
+  [NEW] NO_COLOR env var (desliga cores — útil em CI/pipes).
+  [MELH] check_node_alive: valida JSON body tem ok!=false (evita
+        aceitar proxy error page com HTTP 200).
+  [MELH] check_config: usa os.environ direto (o top-level loader já
+        leu .env) — remove leitura redundante de arquivo.
+  [KEEP] 100% do v3.1: carrega .env antes, todos os checks, exit
+         codes 0/1/2/3.
+
 v3.1 (2026-11-05):
   [FIX CRÍTICO] Carrega brn_network.env ANTES de ler os.environ.
-        Antes, IS_ORIGIN/API/TIMEOUT/PEER_* eram lidos no nível do
-        módulo sem o .env carregado. Resultado: rodar o script num
-        shell sem BRN_IS_ORIGIN exportado fazia o Ubuntu (origem)
-        reportar como "cliente", escondendo alertas de PoolManager
-        vazio e de quórum de validadores. Também falhava se a API
-        fosse em porta diferente de 5000.
+  Resultado: IS_ORIGIN/API/TIMEOUT refletem o .env real.
 v3.0 (2026-11-04):
-  [NEW] PoolManager (mineradores, shares, blocos).
-  [NEW] PBFT (status e commits no último bloco).
-  [NEW] Trust Network (altura real dos validadores).
-  [KEEP] Detecção de fork baseada em cumulative_work.
+  [NEW] PoolManager, PBFT, Trust Network, fork via cumulative_work.
 ================================================================
 """
 from __future__ import annotations
@@ -27,6 +54,8 @@ import sys
 import time
 from pathlib import Path
 
+__version__ = "3.2"
+
 try:
     import requests
 except ImportError:
@@ -35,7 +64,7 @@ except ImportError:
 
 
 # ============================================================
-# [v3.1] CARREGA .env ANTES DE LER os.environ
+# CARREGA .env ANTES DE LER os.environ
 # ============================================================
 BASE_DIR = Path(__file__).resolve().parent
 
@@ -57,11 +86,10 @@ if _env_file.exists():
 
 
 # ============================================================
-# CONFIG (agora reflete o .env real)
+# CONFIG
 # ============================================================
 API = os.environ.get("BRN_API_URL", "http://127.0.0.1:5000").rstrip("/")
 
-# Se BRN_API_URL não veio do .env, monta a partir de BRN_WEB_PORT/BRN_WEB_HOST
 if API == "http://127.0.0.1:5000" and os.environ.get("BRN_WEB_PORT"):
     _wp = os.environ.get("BRN_WEB_PORT", "5000").strip()
     _wh = os.environ.get("BRN_WEB_HOST", "127.0.0.1").strip() or "127.0.0.1"
@@ -75,8 +103,31 @@ PEER_API_PORT = int(os.environ.get("BRN_PEER_API_PORT", "5000"))
 PEER_HTTP_TIMEOUT = max(1, int(os.environ.get("BRN_PEER_HTTP_TIMEOUT", "3")))
 IS_ORIGIN = os.environ.get("BRN_IS_ORIGIN", "0") == "1"
 
+_NO_PROXY = {"http": None, "https": None}
 
-# Cores
+
+# ============================================================
+# WINDOWS ANSI
+# ============================================================
+def _try_enable_windows_ansi():
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.GetStdHandle(-11)
+        mode = ctypes.c_ulong()
+        if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            kernel32.SetConsoleMode(handle, mode.value | 4)
+    except Exception:
+        pass
+
+_try_enable_windows_ansi()
+
+
+# ============================================================
+# Cores (com NO_COLOR)
+# ============================================================
 class C:
     RESET  = "\033[0m"
     BOLD   = "\033[1m"
@@ -85,6 +136,10 @@ class C:
     RED    = "\033[91m"
     CYAN   = "\033[96m"
     GRAY   = "\033[90m"
+
+if os.environ.get("NO_COLOR"):
+    for _attr in ("RESET", "BOLD", "GREEN", "YELLOW", "RED", "CYAN", "GRAY"):
+        setattr(C, _attr, "")
 
 _QUIET = False
 
@@ -116,12 +171,33 @@ def info(msg):
 
 
 # ============================================================
+# HELPERS DE TIPO
+# ============================================================
+def _safe_int(v, default: int = 0) -> int:
+    try:
+        if v is None:
+            return default
+        return int(v)
+    except (ValueError, TypeError):
+        return default
+
+
+def _safe_float(v, default: float = 0.0) -> float:
+    try:
+        if v is None:
+            return default
+        return float(v)
+    except (ValueError, TypeError):
+        return default
+
+
+# ============================================================
 # HELPERS DE REDE
 # ============================================================
 def http_get(path: str, timeout: int = TIMEOUT):
-    """GET na API local."""
+    """GET na API local. [FIX v3.2] sem proxy."""
     try:
-        r = requests.get(f"{API}{path}", timeout=timeout)
+        r = requests.get(f"{API}{path}", timeout=timeout, proxies=_NO_PROXY)
         if r.status_code == 200:
             return r.json()
         return {"_error": f"HTTP {r.status_code}"}
@@ -134,9 +210,8 @@ def http_get(path: str, timeout: int = TIMEOUT):
 
 
 def http_get_url(url: str, timeout: int = PEER_HTTP_TIMEOUT):
-    """GET em URL arbitrária (peer). Retorna (status, payload)."""
     try:
-        r = requests.get(url, timeout=timeout)
+        r = requests.get(url, timeout=timeout, proxies=_NO_PROXY)
         if r.status_code == 200:
             try:
                 return 200, r.json()
@@ -171,16 +246,8 @@ def check_config() -> dict:
     result = {"secret_ok": False, "fingerprint": "", "p2p_port": "6001",
               "is_origin": IS_ORIGIN, "api": API}
 
-    env_file = BASE_DIR / "brn_network.env"
-    secret = ""
-    if env_file.exists():
-        for line in env_file.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if line.startswith("BRN_NETWORK_SECRET=") and "=" in line:
-                secret = line.split("=", 1)[1].strip().strip('"').strip("'")
-                break
-
-    secret = os.environ.get("BRN_NETWORK_SECRET", secret)
+    # [MELH v3.2] o .env já foi carregado no topo do módulo; lê direto
+    secret = os.environ.get("BRN_NETWORK_SECRET", "").strip()
 
     if secret:
         fp = hashlib.sha256(secret.encode()).hexdigest()[:16]
@@ -205,15 +272,24 @@ def check_config() -> dict:
 # ============================================================
 def check_node_alive() -> bool:
     header("2. Nó HTTP respondendo")
+    # [MELH v3.2] valida JSON body tem ok!=false
     try:
-        r = requests.get(f"{API}/health", timeout=3)
+        r = requests.get(f"{API}/health", timeout=3, proxies=_NO_PROXY)
         if r.status_code == 200:
-            ok(f"HTTP {API} OK")
-            return True
+            try:
+                data = r.json()
+                if isinstance(data, dict) and data.get("ok") is False:
+                    pass  # health diz não-ok, tenta /api/status
+                else:
+                    ok(f"HTTP {API} OK")
+                    return True
+            except ValueError:
+                ok(f"HTTP {API} OK (200)")
+                return True
     except Exception:
         pass
     try:
-        r = requests.get(f"{API}/api/status", timeout=3)
+        r = requests.get(f"{API}/api/status", timeout=3, proxies=_NO_PROXY)
         if r.status_code == 200:
             ok(f"HTTP {API} OK (via /api/status)")
             return True
@@ -234,12 +310,19 @@ def check_chain() -> dict:
         err(f"chain-info falhou: {ci['_error']}")
         return {"ok": False}
 
-    height = int(ci.get("height", -1))
-    tip_hash = ci.get("tip_hash", "")
-    difficulty = ci.get("difficulty", 0)
+    height = _safe_int(ci.get("height"), -1)
+    tip_hash = str(ci.get("tip_hash", "") or "")
+    difficulty = _safe_int(ci.get("difficulty"), 0)
 
-    work = http_get("/api/work")
-    cumulative_work = int(work.get("cumulative_work", 0)) if isinstance(work, dict) else 0
+    # [FIX v3.2] cumulative_work: prioridade chain-info; fallback /api/work
+    if "cumulative_work" in ci:
+        cumulative_work = _safe_int(ci.get("cumulative_work"), 0)
+    else:
+        work = http_get("/api/work")
+        if isinstance(work, dict) and "_error" not in work:
+            cumulative_work = _safe_int(work.get("cumulative_work"), 0)
+        else:
+            cumulative_work = 0
 
     ok(f"Altura: {C.BOLD}{height}{C.RESET}")
     info(f"Tip hash: {tip_hash[:32]}...")
@@ -256,13 +339,15 @@ def check_chain() -> dict:
 def check_pool() -> dict:
     header("4. Pool (Mineração Compartilhada)")
 
-    # 4a. PoolManager (se for origem)
     manager = http_get("/api/pool/stats")
     if "_error" not in manager:
-        total = manager.get("total", manager.get("active_miners", 0))
-        shares = manager.get("shares", manager.get("total_shares", 0))
-        blocks = manager.get("blocks", manager.get("blocks_found", 0))
-        ok(f"PoolManager ATIVO")
+        total = _safe_int(manager.get("total",
+                                       manager.get("active_miners", 0)), 0)
+        shares = _safe_int(manager.get("shares",
+                                        manager.get("total_shares", 0)), 0)
+        blocks = _safe_int(manager.get("blocks",
+                                        manager.get("blocks_found", 0)), 0)
+        ok("PoolManager ATIVO")
         info(f"Mineradores no pool: {total}")
         info(f"Shares processados: {shares}")
         info(f"Blocos encontrados pelo pool: {blocks}")
@@ -271,22 +356,23 @@ def check_pool() -> dict:
     else:
         info("PoolManager desligado (normal em clientes)")
 
-    # 4b. PoolClient (se for cliente e estiver minerando)
     local = http_get("/api/pool/local_status")
     if "_error" not in local:
-        running = local.get("running", False)
+        running = bool(local.get("running", False))
         if running:
-            ok(f"PoolClient MINERANDO")
-            hr = local.get("hashrate_khs", 0)
-            acc = local.get("shares_accepted", 0)
-            sub = local.get("shares_submitted", 0)
+            ok("PoolClient MINERANDO")
+            # [FIX v3.2] _safe_float evita "None / abc" crash
+            hr = _safe_float(local.get("hashrate_khs"), 0.0)
+            acc = _safe_int(local.get("shares_accepted"), 0)
+            sub = _safe_int(local.get("shares_submitted"), 0)
             info(f"Hashrate: {hr:.2f} kH/s")
             info(f"Shares: {acc} aceitos de {sub} enviados")
             info(f"Job atual: #{local.get('job_height', '?')}")
         else:
             warn("PoolClient parado (clique em 'Minerar Pool' na GUI)")
 
-    return {"ok": True, "manager": manager if "_error" not in manager else None,
+    return {"ok": True,
+            "manager": manager if "_error" not in manager else None,
             "local": local if "_error" not in local else None}
 
 
@@ -302,7 +388,7 @@ def check_trust_network() -> dict:
         return {"ok": False, "nodes": []}
 
     nodes = nodes_resp.get("nodes", [])
-    if not nodes:
+    if not isinstance(nodes, list) or not nodes:
         warn("Nenhum nó no Trust Network")
         return {"ok": False, "nodes": []}
 
@@ -312,10 +398,13 @@ def check_trust_network() -> dict:
     out(f"  {'─' * 26} {'─' * 8} {'─' * 8} {'─' * 12}")
 
     for n in nodes[:10]:
-        addr = (n.get("address") or "?")[:26]
-        h = int(n.get("height", 0) or 0)
-        score = float(n.get("trust_score", 0) or 0)
-        stat = (n.get("status") or "new").upper()
+        if not isinstance(n, dict):
+            continue
+        addr = str(n.get("address") or "?")[:26]
+        # [FIX v3.2] _safe_int/_safe_float — antes float("abc") crashava
+        h = _safe_int(n.get("height"), 0)
+        score = _safe_float(n.get("trust_score"), 0.0)
+        stat = str(n.get("status") or "new").upper()
         h_color = C.GREEN if h > 0 else C.YELLOW
         out(f"  {addr:<26} {h_color}{h:>8}{C.RESET} {score:>8.1f} {stat:<12}")
 
@@ -328,16 +417,27 @@ def check_trust_network() -> dict:
 def check_peers() -> dict:
     header("6. Peers P2P conectados")
 
-    peers_data = http_get("/api/peers")
-    if "_error" in peers_data:
-        err(f"/api/peers falhou: {peers_data['_error']}")
+    # [FIX v3.2] tenta /api/peers e fallback /api/peers/score
+    peers_data = None
+    tried = []
+    for path in ("/api/peers", "/api/peers/score"):
+        tried.append(path)
+        peers_data = http_get(path)
+        if "_error" not in peers_data:
+            break
+
+    if not peers_data or "_error" in peers_data:
+        err(f"Nenhum endpoint de peers respondeu "
+            f"(tentou: {', '.join(tried)})")
         return {"ok": False, "count": 0, "peers": []}
 
     peers = peers_data.get("peers", []) or []
+    if not isinstance(peers, list):
+        peers = []
     count = len(peers)
 
     if count == 0:
-        warn(f"Nenhum peer P2P conectado")
+        warn("Nenhum peer P2P conectado")
         return {"ok": False, "count": 0, "peers": []}
 
     ok(f"{count} peer(s) P2P conectado(s)")
@@ -345,15 +445,16 @@ def check_peers() -> dict:
     parsed_peers = []
     for p in peers[:15]:
         if isinstance(p, dict):
-            addr = p.get("address", "?")
-            h = p.get("height", 0) or 0
-            last = int(p.get("last_seen", 0) or 0)
+            addr = str(p.get("address", "?") or "?")
+            h = _safe_int(p.get("height"), 0)
+            last = _safe_int(p.get("last_seen"), 0)
             age = int(time.time()) - last if last > 0 else -1
             if age >= 0:
                 info(f"  {addr:<24} altura={h:<6} visto há {age}s")
             else:
                 info(f"  {addr:<24} altura={h}")
-            parsed_peers.append({"address": addr, "height": h, "last_seen": last})
+            parsed_peers.append({"address": addr, "height": h,
+                                  "last_seen": last})
 
     return {"ok": count > 0, "count": count, "peers": parsed_peers}
 
@@ -370,14 +471,15 @@ def check_sync() -> dict:
             break
     else:
         err("Sync status não respondeu")
-        return {"ok": False}
+        return {"ok": False, "synced": False, "syncing": False,
+                "error": "no endpoint"}
 
     if "synced" in data:
         synced = bool(data.get("synced", False))
         syncing = bool(data.get("syncing", False))
-        progress = float(data.get("progress", 0))
-        local_h = int(data.get("local_height", 0))
-        target_h = int(data.get("target_height", 0))
+        progress = _safe_float(data.get("progress"), 0.0)
+        local_h = _safe_int(data.get("local_height"), 0)
+        target_h = _safe_int(data.get("target_height"), 0)
 
         if synced:
             ok(f"Sincronizado · altura {local_h}/{target_h} · 100%")
@@ -388,7 +490,11 @@ def check_sync() -> dict:
 
         return {"ok": synced, "synced": synced, "syncing": syncing,
                 "local": local_h, "target": target_h}
-    return {"ok": False}
+
+    # [FIX v3.2] formato desconhecido — retorna ok=False + synced=False
+    # (antes retornava {"ok": False} sem `syncing` → final_summary silenciava)
+    return {"ok": False, "synced": False, "syncing": False,
+            "error": "formato de resposta desconhecido"}
 
 
 # ============================================================
@@ -399,23 +505,32 @@ def check_consensus() -> dict:
 
     val_info = http_get("/api/consensus/validators")
     required_sigs = 0
-    validators = []
+    validators: list = []
     if "_error" not in val_info:
-        required_sigs = int(val_info.get("required_sigs", 0) or 0)
-        validators = val_info.get("validators", [])
+        required_sigs = _safe_int(val_info.get("required_sigs"), 0)
+        v_raw = val_info.get("validators", [])
+        # [FIX v3.2] validators pode ser None (chave existe, valor null)
+        validators = v_raw if isinstance(v_raw, list) else []
         ok(f"Validadores ativos: {len(validators)}")
         info(f"Quórum exigido: {required_sigs}")
 
-    # Último bloco
     latest = http_get("/api/latest")
     if "_error" in latest or not isinstance(latest, list) or not latest:
         warn("Não foi possível obter o último bloco")
-        return {"ok": False}
+        return {"ok": False, "required_sigs": required_sigs,
+                "sigs": 0, "pbft_commits": 0}
 
     blk = latest[0]
+    if not isinstance(blk, dict):
+        warn("Último bloco com formato inesperado")
+        return {"ok": False, "required_sigs": required_sigs,
+                "sigs": 0, "pbft_commits": 0}
+
     sigs = blk.get("validators_sig", []) or []
     pbft_commits = blk.get("pbft_commits", []) or []
-    height = blk.get("height", 0)
+    height = _safe_int(blk.get("height"), 0)
+    sigs = sigs if isinstance(sigs, list) else []
+    pbft_commits = pbft_commits if isinstance(pbft_commits, list) else []
 
     info(f"Último bloco: #{height}")
     info(f"Assinaturas (validators_sig): {len(sigs)}")
@@ -448,7 +563,8 @@ def check_miner() -> dict:
         return {"ok": False}
 
     running = bool(data.get("running", False))
-    blocks = int(data.get("blocks_mined", 0) or 0)
+    # [FIX v3.2] _safe_int — antes int("abc") crashava
+    blocks = _safe_int(data.get("blocks_mined"), 0)
 
     if running:
         ok(f"Miner ATIVO · {blocks} bloco(s) minerado(s)")
@@ -466,7 +582,8 @@ def final_summary(config: dict, chain: dict, pool: dict,
                   consensus: dict, miner: dict) -> int:
     header("VEREDITO FINAL")
 
-    issues = []
+    issues: list[tuple[str, str]] = []   # WARN / ERR
+    notes: list[str] = []                 # INFO
     severity = 0
 
     if not config.get("secret_ok"):
@@ -481,51 +598,56 @@ def final_summary(config: dict, chain: dict, pool: dict,
         issues.append(("WARN", "Sem peers P2P conectados"))
         severity = max(severity, 1)
 
-    if not sync.get("synced") and sync.get("syncing") is not None:
+    # [FIX v3.2] sync check failure propaga corretamente
+    if not sync.get("ok"):
+        issues.append(("WARN", "Sync não pôde ser verificado"))
+        severity = max(severity, 1)
+    elif not sync.get("synced"):
         issues.append(("WARN", "Não sincronizado"))
         severity = max(severity, 1)
 
-    # Pool (só avisa se for origem)
     if IS_ORIGIN:
         pm = pool.get("manager")
         if not pm:
             issues.append(("WARN", "PoolManager não respondeu (você é Origin)"))
             severity = max(severity, 1)
-        elif not pm.get("total", pm.get("active_miners", 0)):
-            issues.append(("WARN", "PoolManager sem mineradores (você é Origin)"))
+        elif _safe_int(pm.get("total", pm.get("active_miners", 0)), 0) == 0:
+            issues.append(("WARN",
+                           "PoolManager sem mineradores (você é Origin)"))
             severity = max(severity, 1)
 
-    # Trust
     if trust.get("ok") and len(trust.get("nodes", [])) == 0:
         issues.append(("WARN", "Trust Network vazia"))
         severity = max(severity, 1)
 
-    # Consensus
     if not consensus.get("ok"):
         issues.append(("WARN",
                        f"Multi-sig: {consensus.get('sigs', 0)}/"
                        f"{consensus.get('required_sigs', 0)} assinaturas"))
         severity = max(severity, 1)
 
+    # [FIX v3.2] INFO separado de WARN/ERR
     if consensus.get("pbft_commits", 0) == 0:
-        issues.append(("INFO", "PBFT sem commits no último bloco"))
+        notes.append("PBFT sem commits no último bloco")
+
+    out()
 
     if not issues:
-        out()
         ok(f"{C.BOLD}TUDO OK — Rede e Consenso funcionando{C.RESET}")
         out(f"\n     {C.GREEN}Fingerprint: {config.get('fingerprint', '?')}{C.RESET}")
         out(f"     {C.GREEN}Altura: {chain.get('height', '?')}{C.RESET}")
         out(f"     {C.GREEN}Peers: {peers.get('count', 0)}{C.RESET}")
+        for note in notes:
+            info(note)
         return 0
 
-    out()
     for level, msg in issues:
         if level == "ERR":
             err(msg)
         elif level == "WARN":
             warn(msg)
-        else:
-            info(msg)
+    for note in notes:
+        info(note)
 
     if severity >= 3:
         return 2
@@ -541,8 +663,12 @@ def main() -> int:
     global _QUIET
 
     p = argparse.ArgumentParser(prog="check_network.py")
-    p.add_argument("--json", action="store_true")
-    p.add_argument("--quiet", action="store_true")
+    p.add_argument("--json", action="store_true",
+                   help="Saída JSON (silencia logs)")
+    p.add_argument("--quiet", action="store_true",
+                   help="Só imprime o veredito final")
+    p.add_argument("--version", action="version",
+                   version=f"check_network.py v{__version__}")
     args = p.parse_args()
 
     _QUIET = args.quiet or args.json
@@ -550,7 +676,7 @@ def main() -> int:
     if not _QUIET:
         print()
         print(f"{C.BOLD}{'═' * 64}{C.RESET}")
-        print(f"{C.BOLD}  BRN Node — Verificação de Rede e Consenso (v3.1){C.RESET}")
+        print(f"{C.BOLD}  BRN Node — Verificação de Rede e Consenso (v{__version__}){C.RESET}")
         print(f"  {C.GRAY}{time.strftime('%Y-%m-%d %H:%M:%S')}  |  "
               f"Host: {socket.gethostname()}{C.RESET}")
         print(f"  {C.GRAY}API: {API}  |  Modo: "
@@ -558,7 +684,22 @@ def main() -> int:
         print(f"{C.BOLD}{'═' * 64}{C.RESET}")
 
     config = check_config()
-    if not check_node_alive():
+    node_alive = check_node_alive()
+
+    # [FIX v3.2] emite JSON mesmo com node morto (antes, return 3 silencioso)
+    if not node_alive:
+        if args.json:
+            print(json.dumps({
+                "version": __version__,
+                "timestamp": time.time(),
+                "hostname": socket.gethostname(),
+                "api": API,
+                "is_origin": IS_ORIGIN,
+                "node_alive": False,
+                "error": "node not responding",
+                "config": config,
+                "exit_code": 3,
+            }, indent=2, default=str))
         return 3
 
     chain = check_chain()
@@ -569,15 +710,17 @@ def main() -> int:
     consensus = check_consensus()
     miner = check_miner()
 
-    exit_code = final_summary(config, chain, pool, trust, peers, sync, consensus, miner)
+    exit_code = final_summary(config, chain, pool, trust, peers, sync,
+                               consensus, miner)
 
     if args.json:
         print(json.dumps({
-            "version": "3.1",
+            "version": __version__,
             "timestamp": time.time(),
             "hostname": socket.gethostname(),
             "api": API,
             "is_origin": IS_ORIGIN,
+            "node_alive": True,
             "config": config,
             "chain": chain,
             "pool": pool,
