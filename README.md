@@ -1,3 +1,123 @@
+# MANUAL DO NÓ BRN — BrunoCoin
+
+**Versão do manual:** 1.0 · **Data:** 2027-01-01
+**Aplicável a:** nó BRN v13.9.34 (main), blockchain v9.7.6, db v9.9.1, server v13.9.32-rev2
+
+---
+
+## 1. Visão geral
+
+BRN (BrunoCoin) é uma blockchain PoW com consenso **multi-sig** entre validadores. Cada nó:
+
+- Mantém uma cadeia local em SQLite (`brn_v2_chain.db`).
+- Aceita blocos validados por PoW, merkle root, auth_tag (HMAC) e assinaturas de validadores.
+- Sincroniza com peers via P2P (TCP `:6001`) e HTTP (`:5000`).
+- Expõe API HTTP (`server.py`) e dashboards web.
+- Suporta L2 (BTC → BRN) via escrow monitorado por `btc_watcher.py`.
+- Tem rede de confiança (Trust Network) que gerencia reputação e validadores.
+
+### Papéis do nó
+
+| Papel | Descrição | `BRN_IS_ORIGIN` |
+|---|---|---|
+| **Origin** | Produz blocos, mantém PoolManager, distribui recompensas | `1` |
+| **Cliente** | Sincroniza do Origin, pode minerar em pool, co-assinar blocos | `0` |
+
+---
+
+## 2. Estrutura de arquivos
+
+### Entrypoints
+
+| Arquivo | Função |
+|---|---|
+| `main.py` | Entrypoint principal do nó (v13.9.34) |
+| `run_brn.py` | Supervisor 24/7 com auto-restart (v2.0) |
+| `server.py` | API HTTP Flask (v13.9.32-rev2) |
+| `server_fastapi.py` | Ponte FastAPI + rotas `/wallet`, `/peers`, `/monitor` (v13.9.22) |
+| `explorer.py` | Explorador de blocos (`:8080`) |
+| `p2p_node.py` | Processo P2P standalone (alternativa ao P2P embutido) |
+| `btc_watcher.py` | Monitor de depósitos BTC para L2 (v2.1) |
+
+### Core
+
+| Arquivo | Função |
+|---|---|
+| `blockchain.py` | Núcleo da blockchain (v9.7.6) — PoW, validação, reorg |
+| `db.py` | Camada SQLite (v9.9.1) — blocos, UTXOs, mempool, peers |
+| `crypto.py` | Primitivas (v3.3) — Schnorr BIP-340, ECDSA RFC6979 |
+| `wallet.py` | Carteira (v3.3) — chave privada, endereço `brn1...` |
+| `bech32.py` | Codificação de endereços (v2.1) |
+| `checkpoints.py` | Checkpoints assinados (v1.2) |
+| `reorg.py` | Reorganização de cadeia (v2.5) |
+
+### Rede
+
+| Arquivo | Função |
+|---|---|
+| `p2p_unified.py` | P2P Manager (TCP `:6001`) |
+| `p2p_auth.py` | Autenticação Ed25519 dos peers (v4.1) |
+| `p2p_node.py` | Processo P2P standalone (v1.1) |
+| `sync_manager.py` | Sync em background via `accept_block` |
+| `sync_all_peers.py` | Sync CLI multi-peer (v3.0) |
+| `auto_discovery.py` | Descoberta via Tailscale (v2.1) |
+| `peer_ai.py` | Priorização de peers (v1.1) |
+| `rendezvous_discovery.py` | Fachada de rendezvous (v1.1) |
+| `rendezvous_mongo.py` | Rendezvous via MongoDB (v1.2) |
+| `rendezvous_http.py` | Rendezvous via HTTP tracker (v1.1) |
+
+### Validação e consenso
+
+| Arquivo | Função |
+|---|---|
+| `trust_network.py` | Reputação de validadores (v3.15.4) |
+| `trust_daemon.py` | Daemon de heartbeat do trust |
+| `validator_manager.py` | Gestão de validadores (v1.2) |
+| `brn_multisig.py` | Coletor de assinaturas multi-sig |
+| `wallet_integrator.py` | Propaga pubkey ao Origin (v2.6) |
+| `pbft_consensus.py` | Motor PBFT opcional |
+
+### Operação e diagnóstico
+
+| Arquivo | Função |
+|---|---|
+| `check_network.py` | Diagnóstico completo (v3.2) |
+| `brn_autoconfig.py` | Auto-configuração de bootstrap (v2.1) |
+| `update_peers.py` | Heartbeat em `peers.json` (v3.1) |
+| `monitor_mineracao.py` | Monitor CLI em tempo real (v1.1) |
+| `security.py` | Rate limiting + audit log (v6.4) |
+| `isolation_detector.py` | Detecção de isolamento de rede |
+
+### Dashboards HTML
+
+| Arquivo | Rota | Função |
+|---|---|---|
+| `monitor.html` | `/monitor` | Monitor de rede (peers, trust, consenso) |
+| `node_panel.html` | `/node-panel` | Painel de controle do nó |
+| `sync_dashboard.html` | `/api/sync/live` | Sync + validadores + env vars |
+| `index_wallet.html` | `/wallet/{pid}` | Carteira web (GUI) |
+| `/peers` | direto | Menu de peers (HTML gerado) |
+
+### L2 (BTC → BRN)
+
+| Arquivo | Função |
+|---|---|
+| `l2_manager.py` | Gerencia ordens BTC → BRN (v1.2) |
+| `btc_watcher.py` | Monitor de depósitos BTC (v2.1) |
+| `contracts/factory.py` | Fábrica de escrows |
+| `contracts/escrow_btc_brn.py` | Modelo do escrow |
+
+---
+
+## 3. Instalação
+
+### Requisitos
+
+- Python **3.10+**
+- SQLite 3.35+
+
+### Dependências Python
+
 # BRN Tracker
 
 Tracker HTTP público para **descoberta** de peers da rede BRN.
