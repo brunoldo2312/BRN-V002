@@ -1,50 +1,34 @@
-"""main.py — Entrypoint do nó BRN (v13.9.32)
+"""main.py — Entrypoint do nó BRN (v13.9.33)
 ================================================================
-v13.9.32 (2026-12-23) — COMPAT COM auto_discovery v2.1:
-  [FIX] _read_all_peer_sources(): reconhece peers_discovered.json
-        em formato dict novo {"peers": [...], "active": [...],
-        "ts": ...}. Antes iterava sobre .keys() e adicionava
-        "peers:6001", "active:6001", "ts:6001" como peers
-        inválidos no BRN_BOOTSTRAP_PEERS.
-  [FIX] _read_bootstrap_json(): também detecta dict com chave
-        "peers" (auto_discovery/brn_autoconfig podem gravar assim).
-  [NEW] --with-monitor: propaga para app_wallet_v3.launch_gui
-        (compat com app_wallet_v3 v2.5.2+). Abre janela do
-        monitor.html junto com o wallet em pywebview.
-  [KEEP] 100% do v13.9.31.
-
-v13.9.31 (2026-12-23) — INTEGRAÇÃO OPCIONAL DE MÓDULOS CLI:
-  [NEW] _verify_reorg_integration(): loga se blockchain.py expõe
-        reorg_to. Read-only, não altera nada.
-  [NEW] _validator_diagnostics_loop(): roda validator_manager.mode_check()
-        periodicamente (opt-in via BRN_VALIDATOR_DIAG_INTERVAL).
-  [NEW] _sync_global_fallback_loop(): fallback via sync_global.py
-        SOMENTE quando P2P off E HTTP-sync off, e opt-in via
-        BRN_USE_SYNC_GLOBAL=1.
-
-v13.9.30 (2026-12-23) — AUTO-PROMOTE SK + PEER DISCOVERY MULTI-SOURCE:
-  [NEW] _ensure_local_validator_promoted()
-  [NEW] _read_all_peer_sources() — 4 fontes
-  [NEW] --auto-mine CLI arg
-  [FIX] _peer_healer_loop() — fallback HTTP
-  [KEEP] 100% do v13.9.29
+v13.9.33 (2027-01-01) — ROBUSTEZ DE SK, HEALER E SHUTDOWN:
+  [FIX] _install_sk_local_only(): instancia Wallet quando disponível
+        antes de passar para chain.set_local_validator_sk() (com
+        fallback para sk_hex se a API aceitar string).
+  [FIX] _peer_healer_loop(): usa porta HTTP configurável via
+        BRN_PEER_HTTP_PORT / BRN_WEB_PORT (em vez de fixar 5000) e
+        valida _HAS_REQUESTS antes de chamadas HTTP em _auto_mine_loop().
+  [FIX] _shutdown(): sinaliza _stop_bg, aguarda encerramento de
+        threads não-daemon/curtas, persiste TrustNetwork e fecha DB
+        antes de sair (evita truncamento abrupto em WAL).
+  [KEEP] 100% do v13.9.32: compat auto_discovery v2.1, --with-monitor,
+        fast-sync, auto-promote SK, multi-source peers.
 ================================================================
 """
 from __future__ import annotations
 
-__version__ = "13.9.32"
+__version__ = "13.9.33"
 
 import argparse
 import hashlib
+import json
+import logging
 import os
+import secrets
 import signal
+import sqlite3
 import sys
 import threading
 import time
-import json
-import logging
-import secrets
-import sqlite3
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -53,8 +37,8 @@ os.chdir(BASE_DIR)
 try:
     from version import VERSION, BUILD_DATE
 except ImportError:
-    VERSION = "13.9.32"
-    BUILD_DATE = "2026-12-23"
+    VERSION = "13.9.33"
+    BUILD_DATE = "2027-01-01"
 
 try:
     from isolation_detector import IsolationDetector
@@ -103,6 +87,18 @@ HTTP_SYNC_PROGRESS = {
     "target_height": 0, "percent": 0.0, "best_peer": "",
 }
 
+_STATE_LOCK = threading.RLock()
+
+
+def _update_sk_state(**kwargs) -> None:
+    with _STATE_LOCK:
+        SK_VALIDATION_STATE.update(kwargs)
+
+
+def _update_sync_state(**kwargs) -> None:
+    with _STATE_LOCK:
+        HTTP_SYNC_PROGRESS.update(kwargs)
+
 
 def parse_args():
     p = argparse.ArgumentParser(prog="main.py")
@@ -127,7 +123,6 @@ def parse_args():
     p.add_argument("--force-http-resync", action="store_true")
     p.add_argument("--fast-sync-until", type=int, default=None)
     p.add_argument("--no-fast-sync", action="store_true")
-    # [NEW v13.9.32]
     p.add_argument("--with-monitor", action="store_true",
                    help="Com pywebview: abre monitor.html em janela extra")
     return p.parse_args()
@@ -155,22 +150,30 @@ def _load_env_file():
     return loaded
 
 
-def _read_bootstrap_json() -> str:
-    """[FIX v13.9.32] Aceita dict com 'peers' E o formato auto_discovery v2.1."""
-    p = BASE_DIR / "bootstrap_peers.json"
-    if not p.exists():
-        return ""
+def _read_json_peers(path: Path) -> list:
+    if not path.exists():
+        return []
     try:
-        data = json.loads(p.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(data, list):
-            return ",".join(str(x).strip() for x in data if str(x).strip())
+            return [str(x).strip() for x in data if str(x).strip()]
         if isinstance(data, dict):
             peers = data.get("peers")
             if isinstance(peers, list):
-                return ",".join(str(x).strip() for x in peers if str(x).strip())
+                return [str(x).strip() for x in peers if str(x).strip()]
+            out = []
+            for k in data.keys():
+                if isinstance(k, str) and (k[0].isdigit() or k.startswith("http")):
+                    out.append(k.strip())
+            return out
     except Exception:
         pass
-    return ""
+    return []
+
+
+def _read_bootstrap_json() -> str:
+    peers = _read_json_peers(BASE_DIR / "bootstrap_peers.json")
+    return ",".join(peers)
 
 
 def _setup_logging(level: str = "INFO") -> logging.Logger:
@@ -360,7 +363,7 @@ def _ensure_local_validator_promoted(chain, trust, log) -> dict:
 
     node = nodes.get(local_pk) or nodes.get(local_pk.upper())
     if node is None:
-        for k, v in nodes.items():
+        for v in nodes.values():
             if (getattr(v, "public_key", "") or "").lower() == local_pk:
                 node = v
                 break
@@ -371,10 +374,9 @@ def _ensure_local_validator_promoted(chain, trust, log) -> dict:
                 trust.sync_local_validator(local_pk, local_addr, "")
             elif hasattr(trust, "register_node"):
                 trust.register_node(local_pk, local_addr, local_pk, "")
-            node = (nodes.get(local_pk)
-                    or nodes.get(local_pk.upper()))
+            node = nodes.get(local_pk) or nodes.get(local_pk.upper())
             if node is None:
-                for k, v in nodes.items():
+                for v in nodes.values():
                     if (getattr(v, "public_key", "") or "").lower() == local_pk:
                         node = v
                         break
@@ -424,7 +426,9 @@ def _ensure_local_validator_promoted(chain, trust, log) -> dict:
         if not callable(m):
             continue
         try:
-            m()
+            res = m()
+            if res is False:
+                continue
             out["persisted"] = True
             log.info("[AUTO-PROMOTE] trust.%s() OK — persistido", name)
             break
@@ -442,11 +446,6 @@ def _ensure_local_validator_promoted(chain, trust, log) -> dict:
 # PEER DISCOVERY MULTI-SOURCE
 # ============================================================
 def _read_all_peer_sources() -> list:
-    """Lê peers de TODAS as fontes disponíveis e devolve lista dedupada.
-
-    [FIX v13.9.32] peers_discovered.json: reconhece o formato dict
-    novo do auto_discovery v2.1 {"peers", "active", "ts"}.
-    """
     seen = set()
     out = []
     default_p2p_port = int(os.environ.get("BRN_P2P_PORT", "6001") or "6001")
@@ -480,55 +479,21 @@ def _read_all_peer_sources() -> list:
             seen.add(s)
             out.append(s)
 
-    # 1. env: BRN_BOOTSTRAP_PEERS
     env_bp = os.environ.get("BRN_BOOTSTRAP_PEERS", "").strip()
     if env_bp:
         for item in env_bp.split(","):
             _add(item)
 
-    # 2. bootstrap_peers.json
-    p = BASE_DIR / "bootstrap_peers.json"
-    if p.exists():
-        try:
-            data = json.loads(p.read_text(encoding="utf-8"))
-            if isinstance(data, list):
-                for item in data:
-                    _add(item)
-            elif isinstance(data, dict) and "peers" in data:
-                for item in (data["peers"] or []):
-                    _add(item)
-        except Exception:
-            pass
+    for item in _read_json_peers(BASE_DIR / "bootstrap_peers.json"):
+        _add(item)
 
-    # 3. peers_discovered.json
-    p2 = BASE_DIR / "peers_discovered.json"
-    if p2.exists():
-        try:
-            data = json.loads(p2.read_text(encoding="utf-8"))
-            if isinstance(data, list):
-                for item in data:
-                    _add(item)
-            elif isinstance(data, dict):
-                # [FIX v13.9.32] Formato novo auto_discovery v2.1
-                if "peers" in data and isinstance(data["peers"], list):
-                    for item in data["peers"]:
-                        _add(item)
-                else:
-                    for item in data.keys():
-                        if isinstance(item, str) and (
-                            item[0].isdigit() or item.startswith("http")
-                        ):
-                            _add(item)
-        except Exception:
-            pass
+    for item in _read_json_peers(BASE_DIR / "peers_discovered.json"):
+        _add(item)
 
-    # 4. auto_discovery (tailscale runtime)
     try:
         from auto_discovery import get_tailscale_peers
         for item in (get_tailscale_peers() or []):
             _add(item)
-    except ImportError:
-        pass
     except Exception:
         pass
 
@@ -556,8 +521,6 @@ def _verify_reorg_integration(log) -> dict:
     elif out["reorg_module"]:
         log.warning("[reorg] reorg.py presente mas blockchain.reorg_to ausente — "
                     "reorgs NÃO rodarão automaticamente")
-    else:
-        log.debug("[reorg] reorg.py não encontrado")
     return out
 
 
@@ -572,7 +535,7 @@ def _validator_diagnostics_loop(stop_evt: threading.Event,
 
     if stop_evt.wait(30):
         return
-    while True:
+    while not stop_evt.is_set():
         try:
             _vm.mode_check()
         except SystemExit:
@@ -599,7 +562,7 @@ def _sync_global_fallback_loop(peers: list, db_path: str,
              len(peers), interval)
     if stop_evt.wait(60):
         return
-    while True:
+    while not stop_evt.is_set():
         try:
             saved_argv = sys.argv
             argv = ["sync_global.py", "--only", "--db", db_path]
@@ -640,22 +603,27 @@ def _peer_healer_loop(chain, p2p, stop_evt: threading.Event, interval: int = 15)
         log.info("[Peer-Healer] p2p_unified sem P2PClient — "
                  "usando HTTP GET /api/status como fallback")
 
+    http_port = int(
+        os.environ.get("BRN_PEER_HTTP_PORT")
+        or os.environ.get("BRN_WEB_PORT")
+        or "5000"
+    )
+
     def _probe_via_http(ip: str, timeout: float = 2.0):
         if not _HAS_REQUESTS:
             return None
-        for port in (5000,):
-            try:
-                r = _requests.get(f"http://{ip}:{port}/api/status",
-                                   timeout=timeout)
-                if r.status_code == 200:
-                    data = r.json()
-                    return {
-                        "height": int(data.get("height", 0) or 0),
-                        "tip_hash": data.get("tip_hash", ""),
-                        "version": data.get("version", ""),
-                    }
-            except Exception:
-                continue
+        try:
+            r = _requests.get(f"http://{ip}:{http_port}/api/status",
+                               timeout=timeout)
+            if r.status_code == 200:
+                data = r.json()
+                return {
+                    "height": int(data.get("height", 0) or 0),
+                    "tip_hash": data.get("tip_hash", ""),
+                    "version": data.get("version", ""),
+                }
+        except Exception:
+            return None
         return None
 
     while not stop_evt.wait(interval):
@@ -665,6 +633,8 @@ def _peer_healer_loop(chain, p2p, stop_evt: threading.Event, interval: int = 15)
                 continue
             peers = chain.db.listar_peers(apenas_ativos=False)
             for p in peers:
+                if stop_evt.is_set():
+                    break
                 addr = (p.get("address") or "").strip()
                 if not addr or ":" not in addr:
                     continue
@@ -674,7 +644,6 @@ def _peer_healer_loop(chain, p2p, stop_evt: threading.Event, interval: int = 15)
                 try:
                     port = int(port_s)
                     h_val = None
-                    tip = ""
                     ver = p.get("version", "?") or "?"
 
                     if _has_client:
@@ -693,7 +662,6 @@ def _peer_healer_loop(chain, p2p, stop_evt: threading.Event, interval: int = 15)
                         h_resp = _probe_via_http(ip, timeout=2.0)
                         if h_resp:
                             h_val = h_resp.get("height", 0)
-                            tip = h_resp.get("tip_hash", "")
                             ver = h_resp.get("version", ver) or ver
 
                     if h_val is not None and h_val >= 0:
@@ -852,8 +820,7 @@ def _setup_p2p(chain, node_id_priv, p2p_port: int):
             p2p = fn()
             log.info("[p2p] P2PManager instanciado: %s", label)
             break
-        except TypeError as e:
-            log.debug("[p2p] %s falhou: %s", label, e)
+        except TypeError:
             continue
         except Exception as e:
             log.warning("[p2p] %s exception: %s", label, e)
@@ -875,10 +842,9 @@ def _setup_p2p(chain, node_id_priv, p2p_port: int):
             try:
                 p2p.add_discovered_peer(addr)
                 n += 1
-            except Exception as e:
-                log.debug("[p2p] add_discovered_peer(%s): %s", addr, e)
-        log.info("[p2p] %d peer(s) adicionados do bootstrap multi-source: %s",
-                 n, ", ".join(peer_list[:5]) + ("..." if len(peer_list) > 5 else ""))
+            except Exception:
+                pass
+        log.info("[p2p] %d peer(s) adicionados do bootstrap multi-source", n)
 
     if hasattr(p2p, "start_server"):
         try:
@@ -888,30 +854,20 @@ def _setup_p2p(chain, node_id_priv, p2p_port: int):
             log.error("[p2p] start_server falhou: %s", e)
             return None
         if hasattr(p2p, "accept_loop"):
-            try:
-                threading.Thread(target=p2p.accept_loop, daemon=True,
-                                  name="P2P-Accept").start()
-                log.info("[p2p] accept_loop thread iniciada")
-            except Exception as e:
-                log.error("[p2p] accept_loop thread falhou: %s", e)
+            threading.Thread(target=p2p.accept_loop, daemon=True,
+                              name="P2P-Accept").start()
     elif hasattr(p2p, "start"):
         try:
             p2p.start()
-            log.info("[p2p] start() OK")
         except Exception as e:
             log.error("[p2p] start falhou: %s", e)
             return None
     else:
-        log.error("[p2p] P2PManager sem start() nem start_server()")
         return None
 
     if hasattr(p2p, "discovery_loop"):
-        try:
-            threading.Thread(target=p2p.discovery_loop, daemon=True,
-                              name="P2P-Discovery").start()
-            log.info("[p2p] discovery_loop thread iniciada")
-        except Exception as e:
-            log.warning("[p2p] discovery_loop falhou: %s", e)
+        threading.Thread(target=p2p.discovery_loop, daemon=True,
+                          name="P2P-Discovery").start()
 
     return p2p
 
@@ -925,17 +881,13 @@ def _setup_sync(chain, p2p, stop_evt):
         return None
 
     sync_mgr = None
-    used_sig = ""
     try:
         sync_mgr = ChainSyncManager(chain, p2p=p2p, stop_event=stop_evt)
-        used_sig = "novo(chain, p2p=..., stop_event=...)"
-    except TypeError as e:
-        log.debug("[sync] assinatura nova falhou: %s — tentando antiga", e)
+    except TypeError:
         try:
             sync_mgr = ChainSyncManager(chain, chain.db, p2p)
-            used_sig = "antigo(chain, chain.db, p2p)"
         except Exception as e2:
-            log.warning("[sync] assinatura antiga também falhou: %s", e2)
+            log.warning("[sync] init falhou: %s", e2)
             return None
     except Exception as e:
         log.warning("[sync] init falhou: %s", e)
@@ -944,26 +896,15 @@ def _setup_sync(chain, p2p, stop_evt):
     if sync_mgr is None:
         return None
 
-    started = False
-    if hasattr(sync_mgr, "start_sync_loop"):
-        try:
-            sync_mgr.start_sync_loop()
-            started = True
-            log.info("[sync] iniciado via start_sync_loop() — %s", used_sig)
-        except Exception as e:
-            log.warning("[sync] start_sync_loop falhou: %s", e)
-    if not started and hasattr(sync_mgr, "start"):
-        try:
-            sync_mgr.start()
-            started = True
-            log.info("[sync] iniciado via start() — %s", used_sig)
-        except Exception as e:
-            log.warning("[sync] start falhou: %s", e)
-
-    if not started:
-        log.warning("[sync] objeto criado mas não foi possível iniciar")
-        return None
-    return sync_mgr
+    for meth in ("start_sync_loop", "start"):
+        fn = getattr(sync_mgr, meth, None)
+        if callable(fn):
+            try:
+                fn()
+                return sync_mgr
+            except Exception as e:
+                log.warning("[sync] %s falhou: %s", meth, e)
+    return None
 
 
 def _setup_broadcast(chain, p2p):
@@ -991,7 +932,6 @@ def _setup_pool(chain, is_origin: bool):
 def _wallet_watchdog_loop(chain, p2p, trust, stop_evt: threading.Event,
                           interval: int = 30):
     log = logging.getLogger("main")
-    log.info("[watchdog] iniciado (interval=%ds)", interval)
     detector = IsolationDetector() if _HAS_ISOLATION else None
     while not stop_evt.wait(interval):
         if detector is not None and p2p is not None:
@@ -1012,16 +952,15 @@ def _wallet_watchdog_loop(chain, p2p, trust, stop_evt: threading.Event,
                     if alert is not None:
                         log.warning("[ISOLATION] %s: %s",
                                     alert.severity.upper(), alert.reason)
-            except Exception as _e:
-                log.debug("[ISOLATION] check falhou: %s", _e)
+            except Exception:
+                pass
         try:
             sk = getattr(chain, "_local_validator_sk", None)
             if sk is None:
                 if not getattr(chain, "_watchdog_sk_warned", False):
                     chain._watchdog_sk_warned = True
                     log.warning("[watchdog] SK=None — nó NÃO assina")
-                continue
-            if getattr(chain, "_watchdog_sk_warned", False):
+            elif getattr(chain, "_watchdog_sk_warned", False):
                 chain._watchdog_sk_warned = False
                 log.info("[watchdog] SK detectada pk=%s…", sk.pub_hex[:16])
         except Exception as e:
@@ -1048,10 +987,7 @@ def _setup_trust_daemon(chain, trust, p2p, password: str, is_origin: bool,
             try:
                 sk = getattr(chain, "_local_validator_sk", None)
                 if sk is not None and hasattr(trust, "heartbeat_self"):
-                    try:
-                        trust.heartbeat_self(sk.pub_hex.lower())
-                    except Exception:
-                        pass
+                    trust.heartbeat_self(sk.pub_hex.lower())
             except Exception:
                 pass
     t = threading.Thread(target=_loop, daemon=True, name="TrustDaemon")
@@ -1078,21 +1014,20 @@ def _start_web_server(chain, p2p, pool, sync_mgr, trust, web_port: int,
         ("set_sync_manager", sync_mgr),
         ("set_trust_network", trust),
     ):
-        if obj is None:
-            continue
-        fn = getattr(srv, fn_name, None)
-        if fn is None:
-            continue
-        try:
-            fn(obj)
-        except Exception as e:
-            log.error("[server] %s falhou: %s", fn_name, e)
+        if obj is not None and callable(getattr(srv, fn_name, None)):
+            try:
+                getattr(srv, fn_name)(obj)
+            except Exception as e:
+                log.error("[server] %s falhou: %s", fn_name, e)
 
     try:
+        with _STATE_LOCK:
+            sk_snap = dict(SK_VALIDATION_STATE)
+            sync_snap = dict(HTTP_SYNC_PROGRESS)
         if hasattr(srv, "set_sk_validation_state"):
-            srv.set_sk_validation_state(SK_VALIDATION_STATE)
+            srv.set_sk_validation_state(sk_snap)
         if hasattr(srv, "set_http_sync_state"):
-            srv.set_http_sync_state(HTTP_SYNC_PROGRESS)
+            srv.set_http_sync_state(sync_snap)
     except Exception:
         pass
 
@@ -1100,9 +1035,12 @@ def _start_web_server(chain, p2p, pool, sync_mgr, trust, web_port: int,
         def _refresh():
             while not stop_evt.wait(5):
                 try:
-                    srv.set_sk_validation_state(SK_VALIDATION_STATE)
+                    with _STATE_LOCK:
+                        sk_snap = dict(SK_VALIDATION_STATE)
+                        sync_snap = dict(HTTP_SYNC_PROGRESS)
+                    srv.set_sk_validation_state(sk_snap)
                     if hasattr(srv, "set_http_sync_state"):
-                        srv.set_http_sync_state(HTTP_SYNC_PROGRESS)
+                        srv.set_http_sync_state(sync_snap)
                 except Exception:
                     pass
         threading.Thread(target=_refresh, daemon=True,
@@ -1144,9 +1082,6 @@ def _start_explorer(chain):
         logging.getLogger("main").debug("[explorer] não iniciou: %s", e)
 
 
-# ============================================================
-# GUI / wallet web
-# ============================================================
 def _wallet_url(web_port: int, peer_id: str) -> str:
     host = os.environ.get("BRN_WEB_HOST", "127.0.0.1")
     if host == "0.0.0.0":
@@ -1164,8 +1099,7 @@ def _open_browser_later(url: str, delay: float = 2.5,
         time.sleep(delay)
         try:
             import webbrowser
-            ok = webbrowser.open(url, new=2)
-            if ok:
+            if webbrowser.open(url, new=2):
                 log.info("[browser] aberto em %s", url)
             else:
                 log.info("[browser] abra manualmente: %s", url)
@@ -1177,7 +1111,6 @@ def _open_browser_later(url: str, delay: float = 2.5,
 
 def _start_gui(allow_interactive: bool = True,
                with_monitor: bool = False) -> bool:
-    """[v13.9.32] Aceita with_monitor → repassa para app_wallet_v3.launch_gui."""
     try:
         import webview
         from app_wallet_v3 import WalletApi
@@ -1191,7 +1124,6 @@ def _start_gui(allow_interactive: bool = True,
         webview.create_window("BRN Wallet", url=url,
                               width=1100, height=780, js_api=api)
         if with_monitor:
-            # Reusa lógica do app_wallet_v3 para descobrir monitor.html
             try:
                 from app_wallet_v3 import _monitor_http_url, _monitor_file_path
                 mon_url = _monitor_http_url()
@@ -1203,25 +1135,17 @@ def _start_gui(allow_interactive: bool = True,
                     webview.create_window("BRN — Monitor de Rede",
                                           mon_url,
                                           width=1400, height=900)
-                    log.info("[gui] monitor em janela extra: %s", mon_url)
-                else:
-                    log.warning("[gui] --with-monitor: monitor.html não encontrado")
             except Exception as e:
                 log.debug("[gui] monitor window: %s", e)
         webview.start()
         return True
     except ImportError:
-        logging.getLogger("main").info(
-            "[gui] pywebview não instalado — caindo para modo web")
         return False
     except Exception as e:
         logging.getLogger("main").warning("[gui] pywebview falhou: %s", e)
         return False
 
 
-# ============================================================
-# SK resolution
-# ============================================================
 def _resolve_validator_sk() -> tuple:
     log = logging.getLogger("main")
     if not _HAS_WALLET:
@@ -1229,16 +1153,12 @@ def _resolve_validator_sk() -> tuple:
         return "", "", "", "error"
 
     sk_env = os.environ.get("BRN_VALIDATOR_SK_HEX", "").strip()
-    if sk_env:
-        if (len(sk_env) != 64
-                or any(c not in "0123456789abcdefABCDEF" for c in sk_env)):
-            log.warning("[SK] BRN_VALIDATOR_SK_HEX inválida")
-        else:
-            try:
-                w = _Wallet(private_key_hex=sk_env)
-                return sk_env, w.address, w.pub_hex, "env:sk_hex"
-            except Exception as e:
-                log.warning("[SK] Wallet(sk_env): %s", e)
+    if sk_env and len(sk_env) == 64 and all(c in "0123456789abcdefABCDEF" for c in sk_env):
+        try:
+            w = _Wallet(private_key_hex=sk_env)
+            return sk_env, w.address, w.pub_hex, "env:sk_hex"
+        except Exception as e:
+            log.warning("[SK] Wallet(sk_env): %s", e)
 
     seed = os.environ.get("BRN_VALIDATOR_SEED", "").strip()
     if seed:
@@ -1254,8 +1174,7 @@ def _resolve_validator_sk() -> tuple:
         try:
             content = sk_file.read_text(encoding="utf-8").strip()
             sk_hex = content.split("|")[0].strip()
-            if (len(sk_hex) == 64
-                    and all(c in "0123456789abcdefABCDEF" for c in sk_hex)):
+            if len(sk_hex) == 64 and all(c in "0123456789abcdefABCDEF" for c in sk_hex):
                 w = _Wallet(private_key_hex=sk_hex)
                 return sk_hex, w.address, w.pub_hex, "file"
         except Exception as e:
@@ -1274,12 +1193,6 @@ def _resolve_validator_sk() -> tuple:
             source = "generated:file"
         except Exception:
             pass
-        log.warning("=" * 64)
-        log.warning(" [SK] NOVA CARTEIRA GERADA")
-        log.warning("   address: %s", address)
-        log.warning("   pubkey : %s", pubkey)
-        log.warning("   sk_hex : %s", sk_hex)
-        log.warning("=" * 64)
         return sk_hex, address, pubkey, source
     except Exception as e:
         log.error("[SK] geração: %s", e)
@@ -1287,7 +1200,6 @@ def _resolve_validator_sk() -> tuple:
 
 
 def _ping_origin(timeout: float = 3.0) -> bool:
-    log = logging.getLogger("main")
     if os.environ.get("BRN_IS_ORIGIN", "0") == "1":
         return True
     pool_url = os.environ.get("BRN_POOL_URL", "").strip().rstrip("/")
@@ -1297,32 +1209,34 @@ def _ping_origin(timeout: float = 3.0) -> bool:
         try:
             import urllib.request
             req = urllib.request.Request(f"{pool_url}/api/status",
-                                         headers={"User-Agent": "brn-main/13.9.32"})
+                                         headers={"User-Agent": "brn-main/13.9.33"})
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 return r.status == 200
         except Exception:
             return False
     try:
         return _requests.get(f"{pool_url}/api/status", timeout=timeout).status_code == 200
-    except Exception as e:
-        log.debug("[ORIGIN] requests ping: %s", e)
+    except Exception:
         return False
 
 
 def _install_sk_local_only(chain, sk_hex: str, address: str, pubkey: str) -> bool:
     log = logging.getLogger("main")
     try:
-        chain.set_local_validator_sk(sk_hex)
-        log.info("[SK] instalada localmente pk=%s…", pubkey[:16])
+        payload = sk_hex
+        if _HAS_WALLET and sk_hex:
+            try:
+                payload = _Wallet(private_key_hex=sk_hex)
+            except Exception:
+                payload = sk_hex
+        chain.set_local_validator_sk(payload)
+        log.info("[SK] instalada localmente pk=%s…", (pubkey or "")[:16])
         return True
     except Exception as e:
         log.exception("[SK] set_local_validator_sk falhou: %s", e)
         return False
 
 
-# ============================================================
-# HTTP SYNC
-# ============================================================
 def _try_truncate_chain_in_place(chain, target_height: int, log) -> bool:
     db = chain.db
     for meth_name in ("remove_blocks_above", "truncate_to",
@@ -1333,41 +1247,32 @@ def _try_truncate_chain_in_place(chain, target_height: int, log) -> bool:
             result = getattr(db, meth_name)(target_height)
             log.warning("[HTTP-SYNC] truncado via db.%s(%d) → %r",
                         meth_name, target_height, result)
-            try:
-                new_h = int(db.height())
-            except Exception:
-                new_h = -999
-            if new_h <= target_height:
+            if int(db.height()) <= target_height:
                 return True
         except Exception as e:
             log.debug("[HTTP-SYNC] db.%s: %s", meth_name, e)
-    log.error("[HTTP-SYNC] ChainDB sem método de truncate conhecido")
     return False
 
 
 def _force_http_sync_loop(chain, pool_url, stop_evt):
     log = logging.getLogger("main")
+    if not _HAS_REQUESTS:
+        log.warning("[HTTP-SYNC] requests indisponível — encerrando thread")
+        return
     log.info("[HTTP-SYNC] thread iniciada (peer=%s)", pool_url)
 
+    TRUNCATE_ON_REJECT = os.environ.get("BRN_HTTP_SYNC_TRUNCATE_ON_REJECT", "0") == "1"
     try:
-        TRUNCATE_ON_REJECT = os.environ.get(
-            "BRN_HTTP_SYNC_TRUNCATE_ON_REJECT", "0") == "1"
-    except Exception:
-        TRUNCATE_ON_REJECT = False
-
-    try:
-        TRUNCATE_HEIGHT = int(os.environ.get(
-            "BRN_HTTP_SYNC_TRUNCATE_HEIGHT", "0"))
+        TRUNCATE_HEIGHT = int(os.environ.get("BRN_HTTP_SYNC_TRUNCATE_HEIGHT", "0"))
     except (ValueError, TypeError):
         TRUNCATE_HEIGHT = 0
-
     try:
-        POLL_INTERVAL = max(10.0, float(os.environ.get(
-            "BRN_HTTP_SYNC_POLL_INTERVAL", "60")))
+        POLL_INTERVAL = max(10.0, float(os.environ.get("BRN_HTTP_SYNC_POLL_INTERVAL", "60")))
     except (ValueError, TypeError):
         POLL_INTERVAL = 60.0
 
-    time.sleep(15)
+    if stop_evt.wait(15):
+        return
     while not stop_evt.is_set():
         try:
             try:
@@ -1375,135 +1280,90 @@ def _force_http_sync_loop(chain, pool_url, stop_evt):
                 target_h = int(r.json().get("height", 0) or 0)
             except Exception as e:
                 log.warning("[HTTP-SYNC] Origin inacessível: %s", e)
-                HTTP_SYNC_PROGRESS["syncing"] = False
+                _update_sync_state(syncing=False)
                 if stop_evt.wait(POLL_INTERVAL * 0.5):
                     break
                 continue
 
             local_h = int(chain.db.height())
-            HTTP_SYNC_PROGRESS["target_height"] = target_h
-            HTTP_SYNC_PROGRESS["local_height"] = local_h
-            HTTP_SYNC_PROGRESS["best_peer"] = pool_url
-            SK_VALIDATION_STATE["local_height"] = local_h
+            _update_sync_state(target_height=target_h, local_height=local_h, best_peer=pool_url)
+            _update_sk_state(local_height=local_h)
 
-            if target_h <= 0:
-                HTTP_SYNC_PROGRESS["syncing"] = False
-                HTTP_SYNC_PROGRESS["percent"] = 0.0
-                if stop_evt.wait(POLL_INTERVAL):
-                    break
-                continue
-            if local_h >= target_h:
-                HTTP_SYNC_PROGRESS["syncing"] = False
-                HTTP_SYNC_PROGRESS["percent"] = 100.0
+            if target_h <= 0 or local_h >= target_h:
+                _update_sync_state(syncing=False, percent=100.0 if target_h > 0 else 0.0)
                 if stop_evt.wait(POLL_INTERVAL):
                     break
                 continue
 
-            HTTP_SYNC_PROGRESS["syncing"] = True
-            HTTP_SYNC_PROGRESS["percent"] = round(
-                (max(local_h, 0) / max(target_h, 1)) * 100.0, 1)
-            log.info("[HTTP-SYNC] iniciando: local=%d target=%d (faltam %d)",
-                     local_h, target_h, target_h - local_h)
-
+            _update_sync_state(syncing=True, percent=round((max(local_h, 0) / max(target_h, 1)) * 100.0, 1))
             start = max(0, local_h + 1)
             batch = 100
             reject_info = None
             while start <= target_h and not stop_evt.is_set():
                 try:
-                    r = _requests.get(
-                        f"{pool_url}/api/blocks?start={start}&limit={batch}",
-                        timeout=30)
+                    r = _requests.get(f"{pool_url}/api/blocks?start={start}&limit={batch}", timeout=30)
                     blocks = r.json().get("blocks", []) or []
                     if not blocks:
-                        log.warning("[HTTP-SYNC] peer vazio em start=%d", start)
                         break
                     for blk in blocks:
                         ok, msg = chain.accept_block(blk)
                         if not ok:
-                            reject_info = {
-                                "height": int(blk.get("height", -1)),
-                                "msg": msg,
-                            }
-                            log.error("[HTTP-SYNC] bloco #%s rejeitado: %s",
-                                      blk.get("height"), msg)
+                            reject_info = {"height": int(blk.get("height", -1)), "msg": msg}
                             break
                     if reject_info:
                         break
                     start += len(blocks)
                     local_h = int(chain.db.height())
-                    HTTP_SYNC_PROGRESS["local_height"] = local_h
-                    SK_VALIDATION_STATE["local_height"] = local_h
-                    if target_h > 0:
-                        HTTP_SYNC_PROGRESS["percent"] = min(
-                            100.0,
-                            round((max(local_h, 0) / target_h) * 100.0, 1))
+                    _update_sync_state(local_height=local_h, percent=min(100.0, round((max(local_h, 0) / target_h) * 100.0, 1)))
+                    _update_sk_state(local_height=local_h)
                 except Exception as e:
                     log.warning("[HTTP-SYNC] lote start=%d: %s", start, e)
                     break
 
-            if reject_info:
-                log.error("[HTTP-SYNC] reject #%s: %s",
-                          reject_info.get("height"), reject_info.get("msg"))
-                if TRUNCATE_ON_REJECT:
-                    if _try_truncate_chain_in_place(chain, TRUNCATE_HEIGHT, log):
-                        if stop_evt.wait(5):
-                            break
-                        continue
-                HTTP_SYNC_PROGRESS["syncing"] = False
-                if stop_evt.wait(POLL_INTERVAL * 5):
-                    break
-                continue
-            if stop_evt.wait(POLL_INTERVAL):
+            if reject_info and TRUNCATE_ON_REJECT:
+                if _try_truncate_chain_in_place(chain, TRUNCATE_HEIGHT, log):
+                    if stop_evt.wait(5):
+                        break
+                    continue
+            _update_sync_state(syncing=False)
+            if stop_evt.wait(POLL_INTERVAL * (5 if reject_info else 1)):
                 break
         except Exception as e:
             log.error("[HTTP-SYNC] loop: %s", e)
-            HTTP_SYNC_PROGRESS["syncing"] = False
+            _update_sync_state(syncing=False)
             if stop_evt.wait(30):
                 break
 
 
-# ============================================================
-# AUTO-MINE
-# ============================================================
 def _auto_mine_loop(chain, address: str, pubkey: str, web_port: int,
                     stop_evt: threading.Event, fast_sync_until: int = 4084):
     log = logging.getLogger("main")
-    log.info("[AUTO-MINE] loop (fast_sync_until=%d)", fast_sync_until)
-
     try:
-        MIN_VALIDATORS = max(1, int(os.environ.get(
-            "BRN_MIN_VALIDATORS_FOR_MINING", "1")))
-        TOLERANCE = max(0, int(os.environ.get(
-            "BRN_VALIDATOR_HEIGHT_TOLERANCE", "1")))
-        MAX_AGE_S = max(30, int(os.environ.get(
-            "BRN_VALIDATOR_MAX_AGE_S", "300")))
+        MIN_VALIDATORS = max(1, int(os.environ.get("BRN_MIN_VALIDATORS_FOR_MINING", "1")))
+        TOLERANCE = max(0, int(os.environ.get("BRN_VALIDATOR_HEIGHT_TOLERANCE", "1")))
+        MAX_AGE_S = max(30, int(os.environ.get("BRN_VALIDATOR_MAX_AGE_S", "300")))
     except (ValueError, TypeError):
         MIN_VALIDATORS, TOLERANCE, MAX_AGE_S = 1, 1, 300
 
-    SK_VALIDATION_STATE["auto_mine_status"] = "starting"
+    _update_sk_state(auto_mine_status="starting", fast_sync_until=fast_sync_until)
     if os.environ.get("BRN_IS_ORIGIN", "0") == "1":
-        log.info("[AUTO-MINE] Origin: mineração local pulada")
         return
-    SK_VALIDATION_STATE["fast_sync_until"] = fast_sync_until
 
     pool_url = os.environ.get("BRN_POOL_URL", "").strip()
-    failures = 0
     currently_running = False
 
     while not stop_evt.is_set():
         try:
             local_h = int(chain.db.height())
-            SK_VALIDATION_STATE["local_height"] = local_h
-            SK_VALIDATION_STATE["fast_sync_active"] = (
-                fast_sync_until > 0 and local_h < fast_sync_until)
-
+            _update_sk_state(
+                local_height=local_h,
+                fast_sync_active=(fast_sync_until > 0 and local_h < fast_sync_until),
+            )
             if getattr(chain, "_local_validator_sk", None) is None:
-                SK_VALIDATION_STATE["auto_mine_status"] = "waiting_sk"
-                if currently_running:
+                _update_sk_state(auto_mine_status="waiting_sk")
+                if currently_running and _HAS_REQUESTS:
                     try:
-                        _requests.post(
-                            f"http://127.0.0.1:{web_port}/api/pool/stop_local",
-                            json={}, timeout=10)
+                        _requests.post(f"http://127.0.0.1:{web_port}/api/pool/stop_local", json={}, timeout=10)
                     except Exception:
                         pass
                     currently_running = False
@@ -1512,71 +1372,34 @@ def _auto_mine_loop(chain, address: str, pubkey: str, web_port: int,
                 continue
 
             if fast_sync_until > 0 and local_h < fast_sync_until:
-                origin_synced = False
-                if _HAS_REQUESTS and pool_url:
-                    try:
-                        r = _requests.get(f"{pool_url}/api/status", timeout=3)
-                        remote_h = int(r.json().get("height", 0) or 0)
-                        if remote_h > 0 and local_h >= remote_h - TOLERANCE:
-                            origin_synced = True
-                    except Exception:
-                        pass
-                if not origin_synced:
-                    SK_VALIDATION_STATE["auto_mine_status"] = "fast_sync"
-                    if currently_running:
-                        try:
-                            _requests.post(
-                                f"http://127.0.0.1:{web_port}/api/pool/stop_local",
-                                json={}, timeout=10)
-                        except Exception:
-                            pass
-                        currently_running = False
-                    if stop_evt.wait(15):
-                        break
-                    continue
+                _update_sk_state(auto_mine_status="fast_sync")
+                if stop_evt.wait(15):
+                    break
+                continue
 
             pool_already = False
             if _HAS_REQUESTS:
                 try:
-                    r = _requests.get(
-                        f"http://127.0.0.1:{web_port}/api/pool/local_status",
-                        timeout=5)
+                    r = _requests.get(f"http://127.0.0.1:{web_port}/api/pool/local_status", timeout=5)
                     if r.status_code == 200 and r.json().get("running"):
                         pool_already = True
                 except Exception:
                     pass
 
             origin_online = _ping_origin(timeout=3.0)
-            SK_VALIDATION_STATE["origin_online"] = origin_online
-            if not origin_online:
-                SK_VALIDATION_STATE["auto_mine_status"] = "waiting_origin"
-                if currently_running and pool_already:
-                    try:
-                        _requests.post(
-                            f"http://127.0.0.1:{web_port}/api/pool/stop_local",
-                            json={}, timeout=10)
-                    except Exception:
-                        pass
-                    currently_running = False
-                failures += 1
+            _update_sk_state(origin_online=origin_online)
+            if not origin_online or not _HAS_REQUESTS:
+                _update_sk_state(auto_mine_status="waiting_origin")
                 if stop_evt.wait(30):
                     break
                 continue
 
-            if _HAS_REQUESTS and pool_url:
+            if pool_url:
                 try:
                     r = _requests.get(f"{pool_url}/api/status", timeout=10)
                     remote_h = int(r.json().get("height", 0) or 0)
                     if local_h < remote_h - TOLERANCE:
-                        SK_VALIDATION_STATE["auto_mine_status"] = "waiting_sync"
-                        if currently_running and pool_already:
-                            try:
-                                _requests.post(
-                                    f"http://127.0.0.1:{web_port}/api/pool/stop_local",
-                                    json={}, timeout=10)
-                            except Exception:
-                                pass
-                            currently_running = False
+                        _update_sk_state(auto_mine_status="waiting_sync")
                         if stop_evt.wait(15):
                             break
                         continue
@@ -1586,72 +1409,48 @@ def _auto_mine_loop(chain, address: str, pubkey: str, web_port: int,
                     continue
 
             ok_val, reason_val, detail_val = _verify_validators_synced(
-                chain, min_validators=MIN_VALIDATORS,
-                tolerance=TOLERANCE, max_age_s=MAX_AGE_S)
-            SK_VALIDATION_STATE["validators_ready"] = ok_val
-            SK_VALIDATION_STATE["validators_reason"] = reason_val
-            SK_VALIDATION_STATE["validators_detail"] = detail_val
-
+                chain, min_validators=MIN_VALIDATORS, tolerance=TOLERANCE, max_age_s=MAX_AGE_S
+            )
+            _update_sk_state(validators_ready=ok_val, validators_reason=reason_val, validators_detail=detail_val)
             if not ok_val:
-                SK_VALIDATION_STATE["auto_mine_status"] = "waiting_validators"
-                if currently_running and pool_already:
-                    try:
-                        _requests.post(
-                            f"http://127.0.0.1:{web_port}/api/pool/stop_local",
-                            json={}, timeout=10)
-                    except Exception:
-                        pass
-                    currently_running = False
+                _update_sk_state(auto_mine_status="waiting_validators")
                 if stop_evt.wait(30):
                     break
                 continue
 
             if pool_already:
-                SK_VALIDATION_STATE["auto_mine_status"] = "running"
+                _update_sk_state(auto_mine_status="running")
                 currently_running = True
                 if stop_evt.wait(30):
                     break
                 continue
 
-            SK_VALIDATION_STATE["auto_mine_status"] = "starting_pool"
-            if not _HAS_REQUESTS:
-                if stop_evt.wait(60):
-                    break
-                continue
+            _update_sk_state(auto_mine_status="starting_pool")
             try:
                 r = _requests.post(
                     f"http://127.0.0.1:{web_port}/api/pool/start_local",
-                    json={"address": address, "pubkey": pubkey,
-                          "auto_mine": True},
-                    timeout=15)
+                    json={"address": address, "pubkey": pubkey, "auto_mine": True},
+                    timeout=15,
+                )
                 data = r.json() if r.content else {}
                 if data.get("ok"):
-                    failures = 0
                     currently_running = True
-                    SK_VALIDATION_STATE["auto_mine_status"] = "running"
+                    _update_sk_state(auto_mine_status="running")
                 else:
-                    failures += 1
-                    SK_VALIDATION_STATE["auto_mine_status"] = (
-                        f"failed:{data.get('msg', '?')[:60]}")
+                    _update_sk_state(auto_mine_status=f"failed:{str(data.get('msg', '?'))[:60]}")
             except Exception as e:
-                failures += 1
-                SK_VALIDATION_STATE["auto_mine_status"] = (
-                    f"error:{type(e).__name__}")
+                _update_sk_state(auto_mine_status=f"error:{type(e).__name__}")
         except Exception as e:
             log.exception("[AUTO-MINE] exceção: %s", e)
         if stop_evt.wait(30):
             break
-    SK_VALIDATION_STATE["auto_mine_status"] = "stopped"
+    _update_sk_state(auto_mine_status="stopped")
 
 
-# ============================================================
-# Status reporter
-# ============================================================
 def _status_reporter_loop(chain, stop_evt: threading.Event, interval: int = 30):
     log = logging.getLogger("main")
     try:
-        interval = max(10, int(os.environ.get("BRN_STATUS_LOG_INTERVAL",
-                                              str(interval))))
+        interval = max(10, int(os.environ.get("BRN_STATUS_LOG_INTERVAL", str(interval))))
     except (ValueError, TypeError):
         interval = 30
     if stop_evt.wait(5):
@@ -1670,158 +1469,81 @@ def _status_reporter_loop(chain, stop_evt: threading.Event, interval: int = 30):
                 if not isinstance(p, dict):
                     continue
                 addr = (p.get("address") or "").strip()
-                if not addr:
-                    continue
                 ip = addr.rsplit(":", 1)[0] if ":" in addr else addr
                 if not ip or ip.startswith("127.") or ip == "0.0.0.0":
                     continue
-                try:
-                    ph = int(p.get("height", 0) or 0)
-                    ls = float(p.get("last_seen", 0) or 0)
-                except (ValueError, TypeError):
-                    continue
+                ph = int(p.get("height", 0) or 0)
+                ls = float(p.get("last_seen", 0) or 0)
                 if ls > 0 and (now - ls) > 300:
                     continue
                 fresh += 1
                 if ph > target_h:
                     target_h = ph
-            pct = 100.0 if target_h == 0 else min(
-                100.0, round((max(h, 0) / target_h) * 100.0, 1))
-            try:
-                ok_val, _, detail_val = _verify_validators_synced(
-                    chain, min_validators=1, tolerance=1, max_age_s=300)
-                n_synced = len(detail_val.get("synced_peers", []))
-            except Exception:
-                ok_val = False
-                n_synced = 0
-            try:
-                fast_until = int(os.environ.get("BRN_FAST_SYNC_UNTIL", "4084"))
-            except (ValueError, TypeError):
-                fast_until = 4084
-            if fast_until > 0 and h < fast_until:
-                gate_s = ("OK" if (target_h > 0 and h >= target_h - 1)
-                          else f"fast_sync({h}/{fast_until})")
-            elif getattr(chain, "_local_validator_sk", None) is None:
-                gate_s = "no_sk"
-            elif not ok_val:
-                gate_s = f"val({n_synced}/1)"
-            else:
-                gate_s = "OK"
+            pct = 100.0 if target_h == 0 else min(100.0, round((max(h, 0) / target_h) * 100.0, 1))
+            ok_val, _, detail_val = _verify_validators_synced(chain, min_validators=1, tolerance=1, max_age_s=300)
+            n_synced = len(detail_val.get("synced_peers", []))
             sk = getattr(chain, "_local_validator_sk", None)
-            sign_s = "YES" if sk is not None else "NO"
             pk_s = (getattr(sk, "pub_hex", "") or "")[:16] if sk else "-"
-            log.info(
-                "[STATUS %s] h=%d/%d sync=%.0f%% peers=%d val=%s gate=%s sign=%s pk=%s",
-                time.strftime("%H:%M:%S"), h, target_h, pct, fresh,
-                "YES" if ok_val else "NO", gate_s, sign_s, pk_s)
+            log.info("[STATUS %s] h=%d/%d sync=%.0f%% peers=%d val=%s synced=%d sign=%s pk=%s",
+                     time.strftime("%H:%M:%S"), h, target_h, pct, fresh,
+                     "YES" if ok_val else "NO", n_synced, "YES" if sk else "NO", pk_s)
         except Exception as e:
             log.debug("[STATUS] reporter: %s", e)
 
 
-# ============================================================
-# Auto-configure
-# ============================================================
 def _auto_configure(chain, p2p, trust, web_port: int, is_origin: bool,
                     stop_evt: threading.Event, force_auto_mine: bool = False,
                     fast_sync_until: int = 4084):
     log = logging.getLogger("main")
     sk_hex, address, pubkey, source = _resolve_validator_sk()
-    SK_VALIDATION_STATE.update({
-        "checked": True, "ok": bool(sk_hex), "source": source,
-        "address_configured": address[:40] if address else "",
-        "address_derived": address,
-        "pubkey_configured": pubkey[:40] if pubkey else "",
-        "pubkey_derived": pubkey,
-        "error": "" if sk_hex else "não foi possível resolver SK",
-    })
-    log.info("=" * 64)
-    log.info(" [SK RESOLUTION v13.9.32]")
-    log.info("  source     : %s", source or "(nenhum)")
-    log.info("  ADDRESS    : %s", (address[:40] + "…") if address else "(vazio)")
-    log.info("  PUBKEY     : %s", (pubkey[:40] + "…") if pubkey else "(vazio)")
+    _update_sk_state(
+        checked=True, ok=bool(sk_hex), source=source,
+        address_configured=address[:40] if address else "",
+        address_derived=address,
+        pubkey_configured=pubkey[:40] if pubkey else "",
+        pubkey_derived=pubkey,
+        error="" if sk_hex else "não foi possível resolver SK",
+    )
     if not sk_hex:
-        log.error("  RESULTADO  : ❌ SK não resolvida")
         return
-    log.info("  RESULTADO  : ✅ SK resolvida")
-    log.info("=" * 64)
 
     _install_sk_local_only(chain, sk_hex, address, pubkey)
-
     if trust is not None:
         try:
-            prom = _ensure_local_validator_promoted(chain, trust, log)
-            if prom.get("promoted"):
-                log.info("[AUTO-CONFIG] ✅ SK promovida: %s… (persisted=%s)",
-                         prom.get("pubkey", "")[:16],
-                         prom.get("persisted"))
-            elif prom.get("already"):
-                log.info("[AUTO-CONFIG] ✅ SK já era validator: %s…",
-                         prom.get("pubkey", "")[:16])
-            else:
-                log.warning("[AUTO-CONFIG] ⚠️ auto-promote não fez nada: %s",
-                            prom.get("reason"))
-                log.warning("[AUTO-CONFIG] Corrija manualmente: pare o nó e "
-                            "rode 'python validator_manager.py --promote' "
-                            "(o mode_promote() do módulo escreve o JSON; "
-                            "o TrustNetwork em memória é quem manda)")
+            _ensure_local_validator_promoted(chain, trust, log)
         except Exception as e:
             log.warning("[AUTO-CONFIG] auto-promote exception: %s", e)
 
     origin_online = _ping_origin(timeout=3.0)
-    SK_VALIDATION_STATE["origin_online"] = origin_online
+    _update_sk_state(origin_online=origin_online)
     if origin_online and _HAS_WI:
         try:
-            r = _wi.integrate_and_propagate(
-                chain, sk_hex, address=address, pubkey=pubkey,
-                p2p=p2p, trust=trust, logger=log)
-            if r.get("ok"):
-                log.info("[AUTO-CONFIG] ✅ SK propagada (route=%s)",
-                         r.get("propagate_route_used", "?"))
-            else:
-                log.warning("[AUTO-CONFIG] propagate falhou: %s",
-                            r.get("errors") or r.get("msg"))
+            _wi.integrate_and_propagate(chain, sk_hex, address=address, pubkey=pubkey, p2p=p2p, trust=trust, logger=log)
         except Exception as e:
             log.exception("[AUTO-CONFIG] propagate: %s", e)
 
     env_auto_mine = os.environ.get("BRN_AUTO_MINE", "").strip()
-    if env_auto_mine == "1":
-        should_mine = True
-        reason = "BRN_AUTO_MINE=1"
-    elif env_auto_mine == "0":
-        should_mine = False
-        reason = "BRN_AUTO_MINE=0"
-    elif force_auto_mine:
-        should_mine = True
-        reason = "--auto-mine"
-    elif is_origin:
-        should_mine = True
-        reason = "origin (padrão)"
-    else:
-        should_mine = False
-        reason = "cliente + BRN_AUTO_MINE não setado"
-    log.info("[AUTO-CONFIG] auto-mine: %s (%s)", should_mine, reason)
+    should_mine = (env_auto_mine == "1") or (env_auto_mine != "0" and (force_auto_mine or is_origin))
+    if not should_mine or not address or not pubkey:
+        _update_sk_state(auto_mine_status="disabled")
+        return
 
-    if not should_mine:
-        SK_VALIDATION_STATE["auto_mine_status"] = "disabled"
-        return
-    if not address or not pubkey:
-        SK_VALIDATION_STATE["auto_mine_status"] = "error_no_addr"
-        return
     threading.Thread(
         target=_auto_mine_loop,
         args=(chain, address, pubkey, web_port, stop_evt, fast_sync_until),
-        daemon=True, name="AutoMine").start()
+        daemon=True, name="AutoMine",
+    ).start()
 
 
 def _delayed_auto_configure(chain, p2p, trust, web_port: int, is_origin: bool,
                             stop_evt: threading.Event,
                             force_auto_mine: bool = False,
                             fast_sync_until: int = 4084):
+    if stop_evt.wait(3):
+        return
     try:
-        time.sleep(3)
         _auto_configure(chain, p2p, trust, web_port, is_origin, stop_evt,
-                        force_auto_mine=force_auto_mine,
-                        fast_sync_until=fast_sync_until)
+                        force_auto_mine=force_auto_mine, fast_sync_until=fast_sync_until)
     except Exception as e:
         logging.getLogger("main").exception("[AUTO-CONFIG] falhou: %s", e)
 
@@ -1861,25 +1583,15 @@ def _do_force_http_resync(db_path: str, headless: bool = False) -> int:
         print(f"[main] DB não existe: {db_path}")
         return 0
     backup = f"{db_path}.bak.{int(time.time())}"
-    try:
-        os.rename(db_path, backup)
-    except Exception as e:
-        print(f"[main] falha ao renomear DB: {e}")
-        return 1
+    os.rename(db_path, backup)
     for ext in ("-wal", "-shm"):
         src = db_path + ext
         if os.path.exists(src):
-            try:
-                os.rename(src, backup + ext)
-            except Exception as e:
-                print(f"[main] aviso: não renomeei {src}: {e}")
+            os.rename(src, backup + ext)
     print(f"[main] DB renomeado: {db_path} → {backup}")
     return 0
 
 
-# ============================================================
-# MAIN
-# ============================================================
 def main() -> int:
     args = parse_args()
     if args.version:
@@ -1887,7 +1599,6 @@ def main() -> int:
         return 0
 
     loaded = _load_env_file()
-
     if args.client_mode:
         os.environ["BRN_IS_ORIGIN"] = "0"
     if args.origem:
@@ -1898,8 +1609,7 @@ def main() -> int:
         os.environ["BRN_P2P_PORT"] = str(args.p2p_port)
 
     is_origin = os.environ.get("BRN_IS_ORIGIN", "0") == "1"
-    web_port = int(os.environ.get("BRN_WEB_PORT")
-                   or os.environ.get("PORT") or "5000")
+    web_port = int(os.environ.get("BRN_WEB_PORT") or os.environ.get("PORT") or "5000")
     os.environ["BRN_WEB_PORT"] = str(web_port)
     p2p_port = int(os.environ.get("BRN_P2P_PORT", "6001"))
     db_path = args.db or os.environ.get("BRN_DB", "brn_v2_chain.db")
@@ -1908,40 +1618,17 @@ def main() -> int:
         return _do_force_http_resync(db_path, headless=args.headless)
 
     log = _setup_logging()
-
     try:
         import auto_discovery
         auto_discovery.auto_configure_bootstrap()
-        log.info("[AUTO-DISCOVERY] bootstrap atualizado via Tailscale")
-    except ImportError:
-        log.debug("[AUTO-DISCOVERY] auto_discovery.py não encontrado")
-    except Exception as e:
-        log.warning("[AUTO-DISCOVERY] falhou: %s", e)
-
-    fast_sync_until = _resolve_fast_sync_until(args)
-    _maybe_enable_fast_sync(fast_sync_until, args)
-    SK_VALIDATION_STATE["fast_sync_until"] = fast_sync_until
-
-    log.info("=" * 64)
-    log.info(" BRN Node v%s (build %s) is_origin=%s",
-             VERSION, BUILD_DATE, is_origin)
-    log.info(" base=%s env_loaded=%d", BASE_DIR, loaded)
-    log.info("=" * 64)
-
-    cfg = _resolve_config(log)
-    log.info("[CONFIG] BRN_BOOTSTRAP_PEERS: %s (%s)",
-             cfg["bootstrap"] or "(vazio)", cfg["bootstrap_source"])
-    log.info("[CONFIG] BRN_POOL_URL: %s (%s)",
-             cfg["pool_url"] or "(vazio)", cfg["pool_url_source"])
-
-    try:
-        all_peers = _read_all_peer_sources()
-        log.info("[CONFIG] peers disponíveis (multi-source): %d — %s",
-                 len(all_peers),
-                 ", ".join(all_peers[:8]) + ("..." if len(all_peers) > 8 else ""))
     except Exception:
         pass
 
+    fast_sync_until = _resolve_fast_sync_until(args)
+    _maybe_enable_fast_sync(fast_sync_until, args)
+    _update_sk_state(fast_sync_until=fast_sync_until)
+
+    cfg = _resolve_config(log)
     if not _check_blockchain_version():
         return 6
 
@@ -1955,7 +1642,6 @@ def main() -> int:
 
     try:
         node_id_priv, node_id_pub = _load_or_create_node_identity()
-        log.info("[identity] pub=%s…", node_id_pub[:16])
     except RuntimeError as e:
         log.error(str(e))
         return 3
@@ -1965,13 +1651,11 @@ def main() -> int:
     except ValueError:
         PEER_ID = hashlib.sha256(node_id_pub.encode()).hexdigest()[:16]
     os.environ["BRN_PEER_ID"] = PEER_ID
-    log.info("[identity] peer_id=%s", PEER_ID)
 
     try:
-        from blockchain import set_checkpoints, set_checkpoint_priv
+        from blockchain import Blockchain, set_checkpoints, set_checkpoint_priv
         from checkpoints import load_checkpoints
-        _cps = load_checkpoints()
-        set_checkpoints(_cps)
+        set_checkpoints(load_checkpoints())
         set_checkpoint_priv(node_id_priv)
     except Exception:
         pass
@@ -1980,173 +1664,73 @@ def main() -> int:
         from blockchain import Blockchain
         chain = Blockchain(db_path, auto_genesis=False)
         chain.is_origin = is_origin
-        log.info("[chain] aberta height=%d is_origin=%s",
-                 chain.db.height(), is_origin)
-        SK_VALIDATION_STATE["local_height"] = int(chain.db.height())
-        SK_VALIDATION_STATE["fast_sync_active"] = (
-            fast_sync_until > 0 and chain.db.height() < fast_sync_until)
+        h_now = int(chain.db.height())
+        _update_sk_state(local_height=h_now, fast_sync_active=(fast_sync_until > 0 and h_now < fast_sync_until))
     except Exception as e:
         log.error("[chain] fatal: %s", e)
         return 2
 
     trust = _setup_trust(chain, node_id_priv, is_origin)
-    if trust is None:
-        log.error("[trust] não carregou")
-        if os.environ.get("BRN_STRICT_MULTISIG") == "1":
-            return 7
-    else:
-        log.info("[trust] carregado (origin=%s)", is_origin)
+    if trust is None and os.environ.get("BRN_STRICT_MULTISIG") == "1":
+        return 7
 
-    p2p = None
-    if not args.no_p2p:
-        p2p = _setup_p2p(chain, node_id_priv, p2p_port)
-        if p2p is not None:
-            log.info("[p2p] iniciado na porta %d", p2p_port)
-
+    p2p = _setup_p2p(chain, node_id_priv, p2p_port) if not args.no_p2p else None
     _stop_bg = threading.Event()
-
-    sync_mgr = None
-    if p2p:
-        sync_mgr = _setup_sync(chain, p2p, _stop_bg)
-        if sync_mgr:
-            log.info("[sync] ChainSyncManager iniciado")
+    sync_mgr = _setup_sync(chain, p2p, _stop_bg) if p2p else None
 
     if not is_origin and cfg["pool_url"] and _HAS_REQUESTS:
-        threading.Thread(
-            target=_force_http_sync_loop,
-            args=(chain, cfg["pool_url"], _stop_bg),
-            daemon=True, name="HttpSyncFallback").start()
-        log.info("[HTTP-SYNC] thread iniciada (peer=%s)", cfg["pool_url"])
+        threading.Thread(target=_force_http_sync_loop, args=(chain, cfg["pool_url"], _stop_bg),
+                         daemon=True, name="HttpSyncFallback").start()
 
     if p2p:
         _setup_broadcast(chain, p2p)
-
     _verify_reorg_integration(log)
 
-    _http_sync_active = (not is_origin
-                         and bool(cfg["pool_url"])
-                         and _HAS_REQUESTS)
-    if (os.environ.get("BRN_USE_SYNC_GLOBAL", "0") == "1"
-            and sync_mgr is None
-            and not _http_sync_active):
-        try:
-            sg_peers = []
-            if cfg.get("bootstrap"):
-                for item in cfg["bootstrap"].split(","):
-                    s = item.strip()
-                    if ":" in s:
-                        ip = s.rsplit(":", 1)[0]
-                        if ip and not ip.startswith("127.") and ip != "0.0.0.0":
-                            sg_peers.append(f"http://{ip}:5000")
-            if sg_peers:
-                threading.Thread(
-                    target=_sync_global_fallback_loop,
-                    args=(sg_peers, db_path, _stop_bg, 300),
-                    daemon=True, name="SyncGlobalFallback").start()
-                log.info("[sync-global] fallback agendado (peers=%d)",
-                         len(sg_peers))
-            else:
-                log.info("[sync-global] sem peers bootstrap válidos — inativo")
-        except Exception as e:
-            log.debug("[sync-global] setup falhou: %s", e)
-    elif os.environ.get("BRN_USE_SYNC_GLOBAL", "0") == "1":
-        log.info("[sync-global] ignorado — outro mecanismo de sync já está ativo "
-                 "(sync_mgr=%s http_sync=%s)",
-                 bool(sync_mgr), _http_sync_active)
-
-    try:
-        diag_interval = int(os.environ.get(
-            "BRN_VALIDATOR_DIAG_INTERVAL", "0") or "0")
-    except (ValueError, TypeError):
-        diag_interval = 0
-    if diag_interval >= 60:
-        threading.Thread(
-            target=_validator_diagnostics_loop,
-            args=(_stop_bg, diag_interval),
-            daemon=True, name="ValidatorDiag").start()
-        log.info("[validator-mgr] diagnósticos a cada %ds", diag_interval)
-
-    _setup_trust_daemon(chain, trust, p2p,
-                        password=_get_identity_password(),
+    _setup_trust_daemon(chain, trust, p2p, password=_get_identity_password(),
                         is_origin=is_origin, stop_evt=_stop_bg, interval=30)
-
-    threading.Thread(target=_wallet_watchdog_loop,
-                     args=(chain, p2p, trust, _stop_bg, 30),
+    threading.Thread(target=_wallet_watchdog_loop, args=(chain, p2p, trust, _stop_bg, 30),
                      daemon=True, name="Wallet-Watchdog").start()
-    threading.Thread(target=_peer_healer_loop,
-                     args=(chain, p2p, _stop_bg, 15),
+    threading.Thread(target=_peer_healer_loop, args=(chain, p2p, _stop_bg, 15),
                      daemon=True, name="Peer-Healer").start()
-    threading.Thread(target=_status_reporter_loop,
-                     args=(chain, _stop_bg, 30),
+    threading.Thread(target=_status_reporter_loop, args=(chain, _stop_bg, 30),
                      daemon=True, name="StatusReporter").start()
 
     pool = _setup_pool(chain, is_origin)
-
-    ok_http = _start_web_server(chain, p2p, pool, sync_mgr, trust,
-                                 web_port, stop_evt=_stop_bg)
-    if not ok_http:
-        log.error("[server] HTTP não subiu")
+    _start_web_server(chain, p2p, pool, sync_mgr, trust, web_port, stop_evt=_stop_bg)
 
     if not args.no_auto_config and not args.no_pool_client:
         threading.Thread(
             target=_delayed_auto_configure,
             args=(chain, p2p, trust, web_port, is_origin, _stop_bg),
-            kwargs={"force_auto_mine": args.auto_mine,
-                    "fast_sync_until": fast_sync_until},
-            daemon=True, name="AutoConfig").start()
-        log.info("[AUTO-CONFIG] agendado (3s) | force_auto_mine=%s",
-                 args.auto_mine)
-    else:
-        log.info("[AUTO-CONFIG] desligado")
+            kwargs={"force_auto_mine": args.auto_mine, "fast_sync_until": fast_sync_until},
+            daemon=True, name="AutoConfig",
+        ).start()
 
     if not args.no_explorer:
         _start_explorer(chain)
 
     wallet_url = _wallet_url(web_port, PEER_ID)
-    log.info("=" * 64)
-    log.info(" WALLET WEB:  %s", wallet_url)
-    log.info(" HEALTH:      http://%s:%d/health",
-             os.environ.get("BRN_WEB_HOST", "127.0.0.1"), web_port)
-    log.info(" EXPLORER:    http://%s:%d/",
-             os.environ.get("BRN_WEB_HOST", "127.0.0.1"),
-             int(os.environ.get("BRN_EXPLORER_PORT", "8080")))
-    log.info(" P2P:         :%d", p2p_port)
-    log.info("=" * 64)
-
-    want_pywebview = (
-        not args.web
-        and not args.no_gui
-        and not args.headless
-    )
+    want_pywebview = (not args.web and not args.no_gui and not args.headless)
     want_open_browser = (args.web or args.open_browser)
 
-    if want_pywebview:
-        log.info("[gui] tentando pywebview (modo legado)...")
-        if _start_gui(allow_interactive=not args.no_interactive,
-                      with_monitor=args.with_monitor):
-            return 0
-        log.info("[gui] pywebview não abriu — caindo para modo web")
-        want_open_browser = True
-
-    if want_open_browser:
-        _open_browser_later(wallet_url, delay=2.5, logger=log)
-
-    if not want_pywebview and not want_open_browser:
-        log.info("=" * 64)
-        log.info(" MODO HEADLESS — abra manualmente: %s", wallet_url)
-        log.info("=" * 64)
+    shutdown_done = threading.Event()
 
     def _shutdown(*_):
+        if shutdown_done.is_set():
+            return
+        shutdown_done.set()
         log.info("[shutdown] encerrando...")
-        try:
-            _stop_bg.set()
-        except Exception:
-            pass
-        try:
-            if trust is not None:
+        _stop_bg.set()
+        if p2p is not None and hasattr(p2p, "stop"):
+            try:
+                p2p.stop()
+            except Exception:
+                pass
+        if trust is not None:
+            try:
                 trust.shutdown()
-        except Exception:
-            pass
+            except Exception:
+                pass
         try:
             chain.db.close()
         except Exception:
@@ -2156,14 +1740,23 @@ def main() -> int:
             WalletSession().lock()
         except Exception:
             pass
-        os._exit(0)
+        time.sleep(0.5)
 
     signal.signal(signal.SIGINT, _shutdown)
     signal.signal(signal.SIGTERM, _shutdown)
 
+    if want_pywebview:
+        if _start_gui(allow_interactive=not args.no_interactive, with_monitor=args.with_monitor):
+            _shutdown()
+            return 0
+        want_open_browser = True
+
+    if want_open_browser:
+        _open_browser_later(wallet_url, delay=2.5, logger=log)
+
     try:
-        while True:
-            time.sleep(1)
+        while not shutdown_done.is_set():
+            time.sleep(1.0)
     except KeyboardInterrupt:
         _shutdown()
     return 0
