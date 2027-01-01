@@ -1,57 +1,34 @@
 # db.py — Banco de Dados SQLite para o Nó BRN
-# Versão: 9.9.0 | Data: 2026-11-27
+# Versão: 9.9.1 | Data: 2026-12-23
 # ============================================================
-# v9.9.0 (2026-11-27) — P0-1 + P0-4 (relatório de escalabilidade):
-#   [NEW] apply_block_atomic(block): UMA transação SQLite por bloco.
-#         Antes, accept_block fazia add_block + N×apply_tx +
-#         N×remove_mempool, gerando ~3N commits curtos (~1.500 em
-#         bloco cheio). Agora: BEGIN IMMEDIATE -> bloco -> todas as
-#         txs -> mempool -> tx_index -> COMMIT. Rollback desfaz tudo.
-#   [NEW] Pragmas P0-4 em TODA conexão:
-#           cache_size=-64000, mmap_size=268435456,
-#           temp_store=MEMORY, wal_autocheckpoint=1000,
-#           journal_size_limit=67108864, synchronous=NORMAL.
-#   [NEW] Conexões de leitura tentam mode=ro (URI) com fallback.
-#   [NEW] Índices: mempool(added_at), tx_index(height), utxos(height).
-#   [KEEP] 100% da API v9.8.2: apply_tx/add_block/save_block/
-#          remove_mempool individuais continuam funcionando (usados
-#          por mine_block e por código legado).
-#   [KEEP] _ConnAdapter, _FakeCursor, WAL, migração por inspeção,
-#          peers.score, bootstrap_peers, mining_gate, sync_status,
-#          L2 escrows, contracts, truncate_to, peers helpers.
-# ============================================================
-# v9.8.2 (2026-11-18) — FIX CRÍTICO: ORDEM DE CRIAÇÃO DOS ÍNDICES
-#   [FIX] _create_tables NÃO cria mais idx_peers_score. Em DB antigo
-#         (sem coluna score), o CREATE INDEX falhava com
-#         "no such column: score" e derrubava o boot inteiro
-#         (Blockchain.__init__ -> _init_database -> _create_tables).
-#         Agora o índice é criado SÓ em _migrate_schema, DEPOIS do
-#         ALTER TABLE peers ADD COLUMN score.
-#   [FIX] Todos os CREATE INDEX em _create_tables estão envoltos em
-#         try/except defensivo: se um índice falhar (schema muito
-#         antigo), o nó continua em vez de morrer.
-#   [KEEP] Todos os métodos v9.8.1 preservados (get_peer_score,
-#          set_peer_score, bump_peer_score, count_utxos, get_utxos,
-#          get_blocks_range, contar_peers, get_tx_by_txid, etc).
-# ============================================================
-# v9.8.1 (2026-11-18) — DESBLOQUEIA O P2P (get_peer_score):
-#   [FIX CRÍTICO] get_peer_score()              → p2p_unified.py / p2p_auth.py
-#   [FIX CRÍTICO] set_peer_score()              → (usado por rate limiting)
-#   [FIX CRÍTICO] bump_peer_score(delta)        → (ajuste incremental)
-#   [NEW]  Coluna 'score REAL DEFAULT 0' na tabela peers.
-#   [NEW]  Migração adiciona 'score' em DBs antigos (ALTER TABLE).
-#   [NEW]  upsert_peer(..., score=None) preserva score existente.
-#   [NEW]  Índice idx_peers_score para ordenação rápida.
-# ============================================================
-# v9.8.0 (2026-11-18) — COMPLETA OS MÉTODOS QUE O SERVER.PY USA:
-#   count_utxos / get_utxos / contar_peers / get_mempool_tx /
-#   get_tx_by_txid / get_txs_for_address / get_blocks_range /
-#   listar_peers(janela=...)  → todos adicionados.
-# ============================================================
-# v9.7.0 — COMPATIBILIDADE TOTAL COM blockchain.py 9.5.9 + l2_manager.py v1.2:
-#   BLOCKS / UTXO / MEMPOOL / TX INDEX / CONTRATOS / L2 ESCROW /
-#   META / COMPAT db.lock+db.conn / TRUNCATE recalcula nonces /
-#   ChainDB + peers + bootstrap_peers + mining_gate + WAL.
+# v9.9.1 (2026-12-23) — FIXES DE PERFORMANCE E CORREÇÃO:
+#   [FIX] _get_connection: pragmas aplicadas individualmente.
+#         Antes, `PRAGMA journal_mode = WAL` (write op) falhava em
+#         conexões mode=ro e derrubava TODAS as pragmas seguintes
+#         no mesmo try block (busy_timeout, cache_size, mmap_size,
+#         temp_store, synchronous). Resultado: conexões de leitura
+#         rodavam com busy_timeout=5s (default), cache_size=2MB —
+#         o P0-4 só funcionava pra write. Agora: journal_mode
+#         apenas em write=True; demais pragmas em try/except
+#         individual para não cascatear.
+#   [FIX] get_txs_for_address: agora detecta SPENDINGS corretamente.
+#         Antes, tx_cache era populado no scan newest→oldest, então
+#         txs que gastam saldo total (sem change output) ficavam
+#         invisíveis — input reference está em bloco ANTERIOR
+#         (lower height), nunca no cache. Fix: _tx_involves_address
+#         aceita ref_cache e faz lookup direto via get_tx_by_txid()
+#         quando o ref_tx não está em tx_cache.
+#   [FIX] apply_block_atomic: check de idempotência no início
+#         (SELECT hash por height + comparar). Antes, chamar 2x
+#         dobrava o incremento de nonces. accept_block já valida
+#         hash antes, mas defesa em profundidade é barata.
+#   [MELH] _migrate_schema: se o INSERT FROM premig.blocks_old
+#         falhar, log explícito do caminho do espelho para o
+#         operador poder recuperar manualmente.
+#   [KEEP] 100% do v9.9.0: apply_block_atomic (P0-1), pragmas
+#         (P0-4), índices novos, _ConnAdapter, migração por
+#         inspeção, peers.score, bootstrap_peers, mining_gate,
+#         sync_status, L2 escrows, contracts, truncate_to.
 # ============================================================
 from __future__ import annotations
 
@@ -68,7 +45,7 @@ import logging
 
 logger = logging.getLogger("db")
 
-__version__ = "9.9.0"
+__version__ = "9.9.1"
 
 
 # ------------------------------------------------------------
@@ -120,9 +97,7 @@ class Database:
             return
         self.db_path = self._resolve_path(db_path)
         self._write_lock = threading.Lock()
-        # blockchain.py usa self.db.lock
         self.lock = self._write_lock
-        # blockchain.py usa self.db.conn.execute(...)
         self.conn = _ConnAdapter(self)
         self._initialized = True
         self._init_database()
@@ -137,16 +112,20 @@ class Database:
         return str(base_dir / os.environ.get("BRN_DB", "brn_v2_chain.db"))
 
     # ============================================================
-    # [P0-4] Conexão com pragmas + mode=ro para leitura
+    # [FIX v9.9.1] Conexão com pragmas individuais
     # ============================================================
     @contextmanager
     def _get_connection(self, write: bool = False):
         """Abre uma conexão SQLite com os pragmas P0-4.
 
-        Leitura: tenta mode=ro (URI). Se o arquivo ainda não existir ou
-        o SQLite recusar (ex.: WAL ativo e -wal ainda vazio em alguns
-        builds), cai no modo normal sem quebrar chamadores.
-        Escrita: modo normal + BEGIN IMMEDIATE explícito.
+        [FIX v9.9.1] Antes, `PRAGMA journal_mode = WAL` (WRITE op)
+        era o PRIMEIRO pragma e, em conexões mode=ro, lançava
+        OperationalError('attempt to write a readonly database')
+        — derrubando TODAS as pragmas seguintes no mesmo try block.
+
+        Agora:
+          - journal_mode = WAL  → apenas write=True
+          - demais pragmas      → try/except individual (não cascateia)
         """
         conn = None
         if not write:
@@ -154,8 +133,8 @@ class Database:
                 uri = f"file:{Path(self.db_path).as_posix()}?mode=ro"
                 conn = sqlite3.connect(uri, uri=True, timeout=30.0,
                                        isolation_level=None)
-                # Verifica se o modo ro foi de fato aplicado; se o SQLite
-                # abriu RW (fallback interno), segue normal.
+                # Verifica se o ro foi aplicado (ro em arquivo inexistente
+                # levanta; alguns builds fazem fallback interno)
                 conn.execute("SELECT 1 FROM sqlite_master LIMIT 1")
             except Exception:
                 if conn is not None:
@@ -170,19 +149,31 @@ class Database:
 
         conn.row_factory = sqlite3.Row
 
-        # [P0-4] Pragmas de sessão
-        try:
-            conn.execute("PRAGMA journal_mode = WAL;")
-            conn.execute("PRAGMA busy_timeout = 30000;")
-            conn.execute("PRAGMA foreign_keys = ON;")
-            conn.execute("PRAGMA synchronous = NORMAL;")
-            conn.execute("PRAGMA cache_size = -64000;")          # ~64 MB
-            conn.execute("PRAGMA mmap_size = 268435456;")        # 256 MB
-            conn.execute("PRAGMA temp_store = MEMORY;")
-            conn.execute("PRAGMA wal_autocheckpoint = 1000;")
-            conn.execute("PRAGMA journal_size_limit = 67108864;")  # 64 MB
-        except Exception as e:
-            logger.debug("[DB] pragma falhou (%s): %s", "ro" if not write else "rw", e)
+        # [FIX v9.9.1] Pragmas de sessão: cada uma em try/except
+        # individual. Se uma falhar, as demais ainda são aplicadas.
+        _session_pragmas = (
+            "PRAGMA busy_timeout = 30000;",
+            "PRAGMA foreign_keys = ON;",
+            "PRAGMA synchronous = NORMAL;",
+            "PRAGMA cache_size = -64000;",         # ~64 MB
+            "PRAGMA mmap_size = 268435456;",       # 256 MB
+            "PRAGMA temp_store = MEMORY;",
+            "PRAGMA wal_autocheckpoint = 1000;",
+            "PRAGMA journal_size_limit = 67108864;",  # 64 MB
+        )
+        for pragma in _session_pragmas:
+            try:
+                conn.execute(pragma)
+            except Exception as e:
+                # Loga uma vez por pragma problemático, não cascateia
+                logger.debug("[DB] pragma falhou: %s → %s", pragma, e)
+
+        # journal_mode é WRITE op — só faz sentido em write=True
+        if write:
+            try:
+                conn.execute("PRAGMA journal_mode = WAL;")
+            except Exception as e:
+                logger.debug("[DB] pragma journal_mode falhou: %s", e)
 
         try:
             if write:
@@ -219,15 +210,10 @@ class Database:
         with self._get_connection(write=True) as conn:
             self._create_tables(conn)
             self._migrate_schema(conn)
-            # [v9.8.2] Cria TODOS os índices APÓS migração, garantindo
-            # que as colunas existem. try/except por índice: um falhando
-            # não derruba o boot.
             self._create_indexes(conn)
-        logger.info("[DB] Inicializado em: %s", self.db_path)
+        logger.info("[DB] Inicializado em: %s (v%s)", self.db_path, __version__)
 
     def _create_tables(self, conn: sqlite3.Connection):
-        # [v9.8.2] SEM CREATE INDEX aqui. Todos os índices são criados
-        # em _create_indexes(), chamado APÓS _migrate_schema().
         conn.execute("""
             CREATE TABLE IF NOT EXISTS blocks (
                 height INTEGER PRIMARY KEY,
@@ -302,7 +288,6 @@ class Database:
                 used_at INTEGER NOT NULL DEFAULT 0
             )
         """)
-        # [v9.8.1] peers com coluna 'score'
         conn.execute("""
             CREATE TABLE IF NOT EXISTS peers (
                 node_id TEXT PRIMARY KEY,
@@ -346,20 +331,11 @@ class Database:
         conn.execute("INSERT OR IGNORE INTO mining_gate (id) VALUES (1)")
 
     def _migrate_schema(self, conn: sqlite3.Connection):
-        """Adiciona colunas/tabelas novas em DBs antigos.
-
-        IMPORTANTE: NÃO cria índices aqui — isso é feito em
-        _create_indexes() após esta função, quando TODAS as colunas
-        já existem.
-        """
         tables = {r[0] for r in conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-        # DB antigo tinha blocks com outro formato -> recria se não tiver coluna data
         if "blocks" in tables:
             cols = [r[1] for r in conn.execute("PRAGMA table_info(blocks)").fetchall()]
             if "data" not in cols:
-                # [GUARD] Não descartar a cadeia antiga sem espelho:
-                # antes do DROP, copia os blocos para um SQLite lado a lado.
                 try:
                     mirror = str(Path(self.db_path).with_suffix(
                         f".pre_migration_{int(time.time())}.db"))
@@ -401,8 +377,6 @@ class Database:
                         created_at REAL NOT NULL DEFAULT (strftime('%s','now'))
                     )
                 """)
-                # [GUARD] Reaproveita os blocos espelhados em vez de perder
-                # a cadeia durante a troca de schema.
                 try:
                     conn.execute(
                         "INSERT INTO blocks "
@@ -415,9 +389,13 @@ class Database:
                         "[DB MIGRATION] %d blocos migrados para o schema novo",
                         n_old)
                 except Exception as _copy_e:
+                    # [MELH v9.9.1] log explícito do caminho do espelho
                     logger.error(
-                        "[DB MIGRATION] não copiei os blocos antigos (%s); "
-                        "espelho disponível em %s", _copy_e, mirror)
+                        "[DB MIGRATION] FALHA ao copiar blocos antigos (%s). "
+                        "A tabela blocks está VAZIA no DB principal. "
+                        "O espelho íntegro está em: %s — copie manualmente "
+                        "(ATTACH + INSERT) após investigar o schema antigo.",
+                        _copy_e, mirror)
                 finally:
                     try:
                         conn.commit()
@@ -450,7 +428,6 @@ class Database:
             if name not in tables:
                 logger.info("[DB MIGRATION] Criando tabela %s", name)
                 conn.execute(ddl)
-        # peers: colunas novas (ALTER TABLE) — precisa vir ANTES dos índices
         if "peers" in tables:
             cols = [r[1] for r in conn.execute("PRAGMA table_info(peers)").fetchall()]
             for col in ("genesis_hash", "version", "public_key"):
@@ -462,18 +439,6 @@ class Database:
                 conn.execute("ALTER TABLE peers ADD COLUMN score REAL NOT NULL DEFAULT 0")
 
     def _create_indexes(self, conn: sqlite3.Connection):
-        """Cria TODOS os índices. Chamado APÓS _migrate_schema().
-
-        [v9.8.2] Cada CREATE INDEX tem try/except individual: se um
-        falhar (DB de schema muito antigo sem alguma coluna), só loga
-        warning e continua. Diferente de _create_tables, que precisa
-        suceder tudo, os índices são otimização — não bloqueiam boot.
-
-        [v9.9.0 - P0-4] Adicionados índices que faltavam:
-          - mempool(added_at): a montagem do bloco faz ORDER BY added_at
-          - tx_index(height): truncate_to e reorg escaneiam por altura
-          - utxos(height): reorg/prune usam DELETE ... WHERE height > ?
-        """
         indexes = [
             "CREATE INDEX IF NOT EXISTS idx_peers_height ON peers(height);",
             "CREATE INDEX IF NOT EXISTS idx_peers_last_seen ON peers(last_seen DESC);",
@@ -494,10 +459,9 @@ class Database:
                                ddl.split("idx_")[1].split(" ")[0] if "idx_" in ddl else "?", e)
 
     # ============================================================
-    # BLOCKS — formato que blockchain.py espera (dict completo)
+    # BLOCKS
     # ============================================================
     def add_block(self, block: dict) -> None:
-        """blockchain.py chama add_block(block_dict)."""
         if isinstance(block, dict) and "height" in block:
             self.save_block(block)
             return
@@ -505,7 +469,6 @@ class Database:
 
     def save_block(self, block_or_height, hash_: str = "", prev_hash: str = "",
                     timestamp: float = 0, data: str = "{}") -> None:
-        # Aceita os 2 formatos: save_block(dict) ou save_block(height, hash, ...)
         if isinstance(block_or_height, dict):
             block = block_or_height
             height = int(block["height"])
@@ -580,11 +543,6 @@ class Database:
             return [b for b in (self._row_to_block(r) for r in cur.fetchall()) if b]
 
     def get_blocks_range(self, start: int, end: int) -> List[Dict[str, Any]]:
-        """Blocos entre start (inclusive) e end (EXCLUSIVO), em ordem crescente.
-
-        [v9.8.0] server.py::/api/blocks e /api/latest chamam
-        get_blocks_range(start, end).
-        """
         try:
             start = int(start)
             end = int(end)
@@ -612,42 +570,35 @@ class Database:
         return self.height()
 
     # ============================================================
-    # [P0-1] apply_block_atomic — UMA transação por bloco
+    # [FIX v9.9.1] apply_block_atomic — idempotente
     # ============================================================
     def apply_block_atomic(self, block: dict) -> None:
         """Aplica o bloco inteiro numa ÚNICA transação SQLite.
 
-        Substitui a sequência antiga em blockchain.py::accept_block:
-            add_block(block)                      # 1 commit
-            for tx: apply_tx(tx, h, coinbase=...) # N commits
-                    remove_mempool(tx['txid'])    # N commits
+        [FIX v9.9.1] Check de idempotência no início — se o bloco já
+        foi aplicado (mesmo height + mesmo hash), retorna sem fazer
+        nada. Antes, chamar 2x dobrava o incremento de nonces
+        (cada input incrementa +1 por chamada).
 
-        por:
-            BEGIN IMMEDIATE
-              INSERT blocks                (1)
-              INSERT tx_index / DELETE utxos / INSERT utxos / nonces (por tx)
-              DELETE mempool (por tx não-coinbase)
-            COMMIT                          (1)
-
-        Rollback desfaz tudo se algo falhar — fecha a janela em que o
-        bloco estava gravado mas as txs não tinham sido aplicadas.
-
-        Preserva EXATAMENTE a semântica do apply_tx individual:
-          - Não-coinbase: apaga UTXOs gastos e incrementa nonce do
-            pubkey do input.
-          - Sempre: INSERT OR REPLACE de UTXOs criados.
-          - Sempre: UPSERT em tx_index.
-          - Não-coinbase: remove da mempool.
-
-        O bloco NÃO é salvo em `save_block`; é inserido direto com
-        `data = json.dumps(block)` (mesmo formato de `save_block(dict)`).
+        `accept_block` já valida hash antes de chamar, mas defesa
+        em profundidade é barata (1 SELECT indexado por PK).
         """
         height = int(block["height"])
+        block_hash = block.get("hash", "")
         data_v = json.dumps(block, ensure_ascii=False)
         txs = block.get("transactions") or []
 
         with self._write_lock, self._get_connection(write=True) as conn:
-            # 1) Bloco
+            # [FIX v9.9.1] Idempotência: se já aplicado com mesmo hash, no-op
+            existing = conn.execute(
+                "SELECT hash FROM blocks WHERE height = ?", (height,)
+            ).fetchone()
+            if existing and existing[0] == block_hash:
+                logger.debug(
+                    "[DB] apply_block_atomic #%d: já aplicado (hash match) "
+                    "— no-op", height)
+                return
+
             conn.execute("""
                 INSERT INTO blocks
                 (height, hash, prev_hash, timestamp, nonce, merkle,
@@ -661,7 +612,7 @@ class Database:
                     data=excluded.data
             """, (
                 height,
-                block.get("hash", ""),
+                block_hash,
                 block.get("prev_hash", ""),
                 float(block.get("timestamp", 0) or 0),
                 int(block.get("nonce", 0) or 0),
@@ -671,12 +622,10 @@ class Database:
                 data_v,
             ))
 
-            # 2) Cada tx
             for i, tx in enumerate(txs):
                 coinbase = (i == 0)
                 txid = tx.get("txid", "")
 
-                # 2a) tx_index (sempre)
                 if txid:
                     conn.execute(
                         "INSERT INTO tx_index (txid, height) VALUES (?, ?) "
@@ -684,7 +633,6 @@ class Database:
                         (txid, height),
                     )
 
-                # 2b) Consome UTXOs + incrementa nonces (não-coinbase)
                 if not coinbase:
                     for inp in (tx.get("inputs") or []):
                         conn.execute(
@@ -699,7 +647,6 @@ class Database:
                                 (pk,),
                             )
 
-                # 2c) Cria UTXOs das saídas (sempre)
                 for vout, out in enumerate(tx.get("outputs") or []):
                     conn.execute("""
                         INSERT INTO utxos (txid, vout, address, amount, pubkey, height)
@@ -715,7 +662,6 @@ class Database:
                         height,
                     ))
 
-                # 2d) Remove da mempool (não-coinbase)
                 if not coinbase and txid:
                     conn.execute("DELETE FROM mempool WHERE txid = ?", (txid,))
 
@@ -723,7 +669,7 @@ class Database:
                      height, len(txs))
 
     # ============================================================
-    # UTXO / NONCE / TX INDEX — usado por validate_tx / apply_tx
+    # UTXO / NONCE / TX INDEX
     # ============================================================
     def get_utxo(self, txid: str, vout: int) -> Optional[Dict[str, Any]]:
         with self._get_connection() as conn:
@@ -732,11 +678,6 @@ class Database:
             return dict(row) if row else None
 
     def get_utxos(self, address: str) -> List[Dict[str, Any]]:
-        """Lista todos os UTXOs de um endereço, ordenados por amount DESC.
-
-        [v9.8.0] server.py::/api/transfer e /api/saldo chamam
-        get_utxos(address).
-        """
         if not address:
             return []
         with self._get_connection() as conn:
@@ -748,10 +689,6 @@ class Database:
             return [dict(r) for r in cur.fetchall()]
 
     def count_utxos(self) -> int:
-        """Número total de UTXOs ativos (usado em /api/status).
-
-        [v9.8.0] server.py::/api/status chama chain.db.count_utxos().
-        """
         with self._get_connection() as conn:
             row = conn.execute("SELECT COUNT(*) FROM utxos").fetchone()
             return int(row[0]) if row else 0
@@ -767,11 +704,6 @@ class Database:
             return int(row[0]) if row else -1
 
     def get_tx_by_txid(self, txid_str: str) -> Tuple[Optional[Dict[str, Any]], Optional[int]]:
-        """Retorna (tx_dict, block_height) ou (None, None) se não encontrado.
-
-        [v9.8.0] server.py::/api/tx-status e /api/verificar-recebimento
-        chamam get_tx_by_txid(txid).
-        """
         if not txid_str:
             return None, None
         with self._get_connection() as conn:
@@ -789,11 +721,6 @@ class Database:
         return None, None
 
     def get_mempool_tx(self, txid_str: str) -> Optional[Dict[str, Any]]:
-        """Retorna o tx dict da mempool, ou None.
-
-        [v9.8.0] server.py::/api/verificar-recebimento e /api/tx-status
-        consultam a mempool antes de tx_index.
-        """
         if not txid_str:
             return None
         with self._get_connection() as conn:
@@ -805,13 +732,23 @@ class Database:
             except Exception:
                 return None
 
+    # ============================================================
+    # [FIX v9.9.1] get_txs_for_address — detecta spends corretamente
+    # ============================================================
     def get_txs_for_address(self, address: str, limit: int = 200) -> List[Dict[str, Any]]:
         """Lista txs confirmadas + mempool envolvendo `address`.
 
-        Retorna lista de dicts {tx, block_height, is_mempool, timestamp},
-        ordenada da mais recente para a mais antiga.
+        [FIX v9.9.1] Antes, o `tx_cache` era populado durante um scan
+        newest→oldest. Um spend referencia tx de bloco ANTERIOR
+        (lower height), então o cache miss era garantido em 100% dos
+        spends. Resultado: txs que gastam saldo total (sem change
+        output) ficavam invisíveis — só apareciam na história as
+        txs em que `address` estava em algum output.
 
-        [v9.8.0] server.py::/api/minhas-txs chama get_txs_for_address.
+        Fix: `_tx_involves_address` aceita `ref_cache` e, quando o
+        `ref_tx` não está em `tx_cache`, faz lookup direto via
+        `get_tx_by_txid()` (memoizado em `ref_cache`). Custo
+        O(#spends) DB queries, aceitável para carteiras típicas.
         """
         if not address:
             return []
@@ -823,10 +760,16 @@ class Database:
 
         out: List[Dict[str, Any]] = []
 
-        # 1) mempool primeiro (mais recente por definição)
+        # Cache compartilhado entre mempool e confirmed (memoiza ref_tx
+        # lookups para não repetir get_tx_by_txid na mesma chamada).
+        ref_cache: Dict[str, Optional[Dict[str, Any]]] = {}
+
+        # 1) mempool primeiro
         try:
             for tx in self.all_mempool(limit=5000):
-                if self._tx_involves_address(tx, address, tx_cache=None):
+                if self._tx_involves_address(
+                    tx, address, tx_cache=None, ref_cache=ref_cache
+                ):
                     out.append({
                         "tx": tx,
                         "block_height": None,
@@ -836,8 +779,7 @@ class Database:
         except Exception as e:
             logger.warning("[DB] get_txs_for_address(mempool): %s", e)
 
-        # 2) confirmadas — escaneia blocos do mais recente pro mais antigo,
-        #    montando cache de txid → tx conforme avança (pra resolver inputs)
+        # 2) confirmadas — scan newest→oldest (para parar cedo em limit*2)
         h = self.height()
         if h >= 0:
             tx_cache: Dict[str, Dict[str, Any]] = {}
@@ -850,7 +792,11 @@ class Database:
                     if not txid:
                         continue
                     tx_cache[txid] = tx
-                    if self._tx_involves_address(tx, address, tx_cache=tx_cache):
+                    if self._tx_involves_address(
+                        tx, address,
+                        tx_cache=tx_cache,
+                        ref_cache=ref_cache,
+                    ):
                         out.append({
                             "tx": tx,
                             "block_height": height,
@@ -867,34 +813,46 @@ class Database:
         return out[:limit]
 
     def _tx_involves_address(self, tx: dict, address: str,
-                              tx_cache: Optional[Dict[str, Dict[str, Any]]]) -> bool:
-        """Helper: True se address aparece em outputs OU é dono de input."""
+                              tx_cache: Optional[Dict[str, Dict[str, Any]]] = None,
+                              ref_cache: Optional[Dict[str, Optional[Dict[str, Any]]]] = None) -> bool:
+        """Helper: True se address aparece em outputs OU é dono de input.
+
+        [FIX v9.9.1] Para input match, se o ref_tx não está em tx_cache,
+        faz lookup direto via get_tx_by_txid() (memoizado em ref_cache).
+        Antes, o cache só continha txs mais RECENTES que o atual, então
+        spends (que referenciam txs mais ANTIGAS) sempre davam miss.
+        """
         for o in (tx.get("outputs") or []):
             if o.get("address") == address:
                 return True
-        if tx_cache is not None:
-            for inp in (tx.get("inputs") or []):
-                ref_txid = inp.get("txid", "")
-                if ref_txid == "0" * 64 or not ref_txid:
-                    continue
+        for inp in (tx.get("inputs") or []):
+            ref_txid = inp.get("txid", "")
+            if ref_txid == "0" * 64 or not ref_txid:
+                continue
+            ref_tx = None
+            if tx_cache:
                 ref_tx = tx_cache.get(ref_txid)
-                if not ref_tx:
-                    continue
-                try:
-                    vout = int(inp.get("vout", 0))
-                except (ValueError, TypeError):
-                    continue
-                outputs = ref_tx.get("outputs") or []
-                if 0 <= vout < len(outputs) and outputs[vout].get("address") == address:
-                    return True
+            if ref_tx is None and ref_cache is not None:
+                if ref_txid in ref_cache:
+                    ref_tx = ref_cache[ref_txid]
+                else:
+                    try:
+                        ref_tx, _ = self.get_tx_by_txid(ref_txid)
+                    except Exception:
+                        ref_tx = None
+                    ref_cache[ref_txid] = ref_tx
+            if not ref_tx:
+                continue
+            try:
+                vout = int(inp.get("vout", 0))
+            except (ValueError, TypeError):
+                continue
+            outputs = ref_tx.get("outputs") or []
+            if 0 <= vout < len(outputs) and outputs[vout].get("address") == address:
+                return True
         return False
 
     def apply_tx(self, tx: dict, height: int, coinbase: bool = False) -> None:
-        """Aplica tx: gasta inputs, cria outputs, registra tx_index, avança nonce.
-
-        [KEEP] Mantido para mine_block e código legado. Para blocos
-        completos, prefira apply_block_atomic().
-        """
         txid = tx.get("txid", "")
         with self._write_lock, self._get_connection(write=True) as conn:
             if txid:
@@ -1082,14 +1040,14 @@ class Database:
         self._ensure_l2_tables()
         with self._write_lock, self._get_connection(write=True) as conn:
             if btc_txid is not None:
-                conn.execute(
+                cur = conn.execute(
                     "UPDATE l2_escrows SET status = ?, btc_txid = ? WHERE escrow_id = ?",
                     (status, btc_txid, escrow_id))
             else:
-                conn.execute(
+                cur = conn.execute(
                     "UPDATE l2_escrows SET status = ? WHERE escrow_id = ?",
                     (status, escrow_id))
-            return conn.total_changes > 0
+            return cur.rowcount > 0
 
     def is_btc_txid_used(self, btc_txid: str) -> bool:
         if not btc_txid:
@@ -1101,7 +1059,6 @@ class Database:
             return row is not None
 
     def mark_btc_txid_used(self, btc_txid: str, escrow_id: str = "") -> bool:
-        """Marca txid como usado. Retorna False se JÁ estava usado (anti-replay)."""
         if not btc_txid:
             return False
         self._ensure_l2_tables()
@@ -1120,12 +1077,6 @@ class Database:
     def upsert_peer(self, node_id: str, address: str, genesis_hash: str = "",
                     version: str = "", height: int = 0, is_miner: bool = False,
                     public_key: str = "", score: Optional[float] = None) -> None:
-        """Insere ou atualiza um peer.
-
-        [v9.8.1] score=None preserva o score atual (se o peer já existir)
-        ou usa 0.0 (se novo). Assim, o upsert periódico do Peer-Healer não
-        zera scores acumulados por get_peer_score/bump_peer_score.
-        """
         now = time.time()
         with self._write_lock, self._get_connection(write=True) as conn:
             if score is None:
@@ -1156,14 +1107,6 @@ class Database:
 
     def listar_peers(self, apenas_ativos: bool = True, max_age_s: int = 300,
                      janela: Optional[int] = None) -> List[Dict[str, Any]]:
-        """Lista peers.
-
-        [v9.8.0] Aceita kwarg 'janela' como alias de max_age_s (auto.py,
-        auto_trust.py, auto_trust_daemon.py chamam janela=1800).
-
-        [v9.8.0] Também filtra corretamente quando apenas_ativos=True e
-        peer.age_s < 0 (nunca visto).
-        """
         if janela is not None:
             try:
                 max_age_s = int(janela)
@@ -1187,11 +1130,6 @@ class Database:
 
     def contar_peers(self, apenas_ativos: bool = True,
                      max_age_s: int = 300) -> int:
-        """Número de peers.
-
-        [v9.8.0] server.py::/api/status e /api/sync-info chamam
-        contar_peers(apenas_ativos=True/False).
-        """
         try:
             return len(self.listar_peers(
                 apenas_ativos=bool(apenas_ativos), max_age_s=int(max_age_s)))
@@ -1199,16 +1137,6 @@ class Database:
             return 0
 
     def get_peer_score(self, identifier: str) -> float:
-        """Score de confiança do peer (usado pelo P2P e rate limiting).
-
-        [v9.8.1] p2p_unified.py e p2p_auth.py chamam
-        db.get_peer_score(addr_or_pubkey) no handshake. Sem isto, TODA
-        conexão P2P de entrada era rejeitada com AttributeError, o nó
-        ficava isolado e o mining gate nunca abria.
-
-        Aceita node_id (hash do pubkey), public_key ou address (com ou
-        sem :porta). Retorna 0.0 se o peer for desconhecido.
-        """
         if not identifier:
             return 0.0
         ident = str(identifier).strip()
@@ -1230,7 +1158,6 @@ class Database:
         return 0.0
 
     def set_peer_score(self, identifier: str, score: float) -> bool:
-        """Seta score absoluto. Aceita node_id/public_key/address."""
         if not identifier:
             return False
         try:
@@ -1255,7 +1182,6 @@ class Database:
         return False
 
     def bump_peer_score(self, identifier: str, delta: float) -> float:
-        """Adiciona delta ao score atual. Retorna o novo valor (ou 0 se ausente)."""
         try:
             delta = float(delta)
         except (ValueError, TypeError):
@@ -1332,8 +1258,6 @@ class Database:
         self.set_sync_value(str(key), v)
 
     def get_meta(self, key: str, default: Any = None) -> Any:
-        # IMPORTANTE: blockchain.py faz json.loads(db.get_meta("fila_mineracao"))
-        # então devolve a string crua, NÃO tenta converter.
         v = self.get_sync_value(str(key), None)
         return v if v is not None else default
 
@@ -1411,7 +1335,7 @@ class Database:
                         continue
                     for idx, tx in enumerate(blk.get("transactions") or []):
                         if idx == 0:
-                            continue  # coinbase não avança nonce
+                            continue
                         for inp in (tx.get("inputs") or []):
                             pk = inp.get("pubkey", "")
                             if pk:
@@ -1437,8 +1361,6 @@ class Database:
         return self.truncate_to(target_height)
 
     def close(self):
-        # [v9.9.0 - P0-4] PRAGMA optimize antes de fechar para que o
-        # SQLite consolide estatísticas (equivalente a ANALYZE parcial).
         try:
             conn = sqlite3.connect(self.db_path, timeout=5.0)
             try:
