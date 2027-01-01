@@ -1,46 +1,41 @@
-"""rendezvous_discovery.py — Fachada de descoberta remota
+"""rendezvous_discovery.py — Fachada de descoberta remota (v1.1)
 ================================================================
-Decide dinamicamente entre backends de rendezvous:
+v1.1 (2026-12-23) — FIXES DE START E ACOMPANHAMENTO:
+  [FIX] _try_mongo(): checa o retorno de impl.start(). Antes,
+        se RendezvousMongo.start() retornava False SEM lançar
+        (padrão comum), a fachada reportava "mongo ativo" e
+        is_active()=True sem o backend estar funcionando.
+        Agora: start_result is False → desiste (backend="none").
+  [FIX] is_active(): verifica impl.is_active() se o backend
+        expõe esse método. Antes, se o Mongo caísse internamente
+        mas _running continuava True, is_active() dava falso
+        positivo e main.py não tentava re-iniciar.
+  [FIX] atexit handler: registra stop() automático no exit do
+        processo. Antes, se main.py crashasse sem chamar stop(),
+        a conexão Mongo ficava aberta (leak em restarts rápidos).
+  [FIX] Validação de callables em __init__: on_peer e
+        running_flag precisam ser callable (senão TypeError
+        imediato). Antes, o erro só aparecia quando o backend
+        chamasse, minutos/horas depois.
+  [MELH] Avisa se node_uuid vazio (MongoDB usa como identificador
+        de nó — vazio é suspeito).
+  [MELH] _short_uuid() helper: só trunca com "..." se realmente
+        maior que 16 chars. Antes, "abc" virava "abc..." (feio).
+  [MELH] __version__ = "1.1" exposto (antes não existia).
 
-    Backend 1: RendezvousMongo (via MongoDB)
-        - Requer mongo_client.py configurado
-        - Ideal para peers em redes diferentes (NAT, Tailscale)
-
-    Backend 2: No-op
-        - Se nada estiver configurado, não faz nada (silencioso)
-
-A API é compatível com main.py v12.5:
-
-    rdv = RendezvousDiscovery(
-        tcp_port=6001,
-        node_uuid="<pubkey hex>",
-        on_peer=lambda ip, port: p2p.add_peer(ip, port),
-        running_flag=lambda: not _shutdown.is_set(),
-        sign_fn=node_id_priv.sign,   # opcional (não usado no Mongo)
-        blockchain=chain,            # opcional (usado para anunciar height/work)
-    )
-    rdv.start()
-    ...
-    rdv.stop()
-
-Env:
-    BRN_RENDEZVOUS_URL       (opcional — se setado, loga)
-    MONGO_USER, MONGO_PASS, MONGO_HOST, MONGO_DB
-        (usados pelo mongo_client para decidir se está configurado)
-
-Requer:
-    rendezvous_mongo.py
-    mongo_client.py (com is_configured, db)
+v1.0:
+  Versão inicial.
 ================================================================
 """
 from __future__ import annotations
 
+import atexit
 import logging
 import os
 import threading
-import time
 from typing import Callable, Optional
 
+__version__ = "1.1"
 
 log = logging.getLogger("rendezvous_discovery")
 
@@ -61,11 +56,39 @@ class RendezvousDiscovery:
                  running_flag: Callable[[], bool],
                  sign_fn: Optional[Callable] = None,
                  blockchain=None) -> None:
+        # [FIX v1.1] Valida callables obrigatórios — falha cedo,
+        # não no meio de um ping do backend
+        if not callable(on_peer):
+            raise TypeError(
+                f"RendezvousDiscovery: on_peer deve ser callable "
+                f"(recebido {type(on_peer).__name__})"
+            )
+        if not callable(running_flag):
+            raise TypeError(
+                f"RendezvousDiscovery: running_flag deve ser callable "
+                f"(recebido {type(running_flag).__name__})"
+            )
+        if sign_fn is not None and not callable(sign_fn):
+            # sign_fn é opcional — só avisa, não quebra
+            log.warning(
+                "rendezvous: sign_fn passado mas nao e callable (%s) — "
+                "ignorando", type(sign_fn).__name__
+            )
+            sign_fn = None
+
         self.tcp_port = int(tcp_port)
         self.node_uuid = str(node_uuid or "")
+
+        # [MELH v1.1] Avisa se uuid vazio — Mongo usa como identificador
+        if not self.node_uuid:
+            log.warning(
+                "rendezvous: node_uuid vazio — MongoDB pode nao "
+                "identificar este no corretamente"
+            )
+
         self.on_peer = on_peer
         self.running_flag = running_flag
-        self.sign_fn = sign_fn  # não usado por RendezvousMongo (compat com assinaturas antigas)
+        self.sign_fn = sign_fn  # não usado por RendezvousMongo (compat)
         self.blockchain = blockchain
 
         self._impl = None
@@ -73,8 +96,39 @@ class RendezvousDiscovery:
         self._backend = "none"
         self._lock = threading.RLock()
 
-        # Log config relacionada
         self._rdv_url = os.environ.get("BRN_RENDEZVOUS_URL", "").strip()
+
+        # [FIX v1.1] atexit — garante stop() em saída abrupta
+        try:
+            atexit.register(self._atexit_stop)
+        except Exception:
+            pass
+
+    # ============================================================
+    # Atexit (best-effort)
+    # ============================================================
+    def _atexit_stop(self) -> None:
+        """[FIX v1.1] Stop no exit do processo (best-effort).
+
+        Antes, se main.py crashasse sem chamar stop(), a conexão
+        Mongo ficava aberta (acúmulo em restarts rápidos).
+        """
+        try:
+            if self._impl is not None:
+                self.stop()
+        except Exception:
+            pass
+
+    # ============================================================
+    # Helpers
+    # ============================================================
+    def _short_uuid(self) -> str:
+        """[MELH v1.1] Trunca só se realmente maior que 16 chars."""
+        if not self.node_uuid:
+            return ""
+        if len(self.node_uuid) <= 16:
+            return self.node_uuid
+        return self.node_uuid[:16] + "..."
 
     # ============================================================
     # START
@@ -85,7 +139,7 @@ class RendezvousDiscovery:
         Retorna True se um backend ficou ativo.
         """
         with self._lock:
-            if self._running:
+            if self._running and self._impl is not None:
                 return True
 
             # ---- 1. MongoDB ----
@@ -130,20 +184,40 @@ class RendezvousDiscovery:
             return False
 
         try:
-            self._impl = RendezvousMongo(
+            impl = RendezvousMongo(
                 tcp_port=self.tcp_port,
                 node_uuid=self.node_uuid,
                 on_peer=self.on_peer,
                 running_flag=self.running_flag,
                 blockchain=self.blockchain,
             )
-            self._impl.start()
+
+            # [FIX v1.1] Checa retorno do start(). Antes, o impl era
+            # atribuído a self._impl ANTES do start(), e se start()
+            # retornasse False (sem exception), a fachada marcava
+            # backend="mongo" e is_active()=True mesmo assim.
+            start_result = impl.start()
+            if start_result is False:
+                log.warning(
+                    "rendezvous: RendezvousMongo.start() retornou False — "
+                    "backend nao iniciou (backend permanece 'none')"
+                )
+                # Tenta limpar caso impl tenha iniciado parcialmente
+                try:
+                    impl.stop()
+                except Exception:
+                    pass
+                return False
+
+            # [FIX v1.1] Só atribui self._impl APÓS start() bem-sucedido
+            # (evita janela inconsistente: _impl setado mas não iniciado)
+            self._impl = impl
             self._backend = "mongo"
             log.info("rendezvous: MongoDB ativo")
             return True
         except Exception as e:
             log.warning("rendezvous: falha ao subir Mongo: %s", e)
-            self._impl = None
+            # self._impl permanece None (não foi atribuído ainda)
             return False
 
     # ============================================================
@@ -175,14 +249,30 @@ class RendezvousDiscovery:
                 "backend":  self._backend,
                 "running":  self._running,
                 "tcp_port": self.tcp_port,
-                "node":     self.node_uuid[:16] + "..." if self.node_uuid else "",
+                "node":     self._short_uuid(),
             }
 
     # ============================================================
     # INFO
     # ============================================================
     def is_active(self) -> bool:
-        return self._running and self._impl is not None
+        """[FIX v1.1] Verifica impl.is_active() se disponível.
+
+        Antes: retornava True só checando self._running e self._impl.
+        Se o Mongo caísse internamente (thread morta, conexão
+        perdida) mas _running continuava True, dava falso positivo
+        e main.py não tentava re-iniciar rendezvous.
+        """
+        if not self._running or self._impl is None:
+            return False
+        # [FIX v1.1] Se impl expõe is_active(), usa
+        impl_check = getattr(self._impl, "is_active", None)
+        if callable(impl_check):
+            try:
+                return bool(impl_check())
+            except Exception:
+                pass
+        return True
 
     def backend_name(self) -> str:
         return self._backend
@@ -193,52 +283,173 @@ class RendezvousDiscovery:
 # ============================================================
 if __name__ == "__main__":
     import json
+    import sys
 
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 
-    print("Testando RendezvousDiscovery...")
+    print(f"Testando RendezvousDiscovery v{__version__}...")
+
+    failures = []
+
+    def _check(name, fn):
+        try:
+            fn()
+            print(f"  [ok]   {name}")
+        except AssertionError as e:
+            print(f"  [FAIL] {name}: {e}")
+            failures.append(name)
+        except Exception as e:
+            print(f"  [ERR]  {name}: {e}")
+            failures.append(name)
 
     # ---- 1. Sem Mongo configurado: vira no-op ----
-    received = []
-    stop_flag = [False]
+    def t1():
+        received = []
+        stop_flag = [False]
 
-    rdv = RendezvousDiscovery(
-        tcp_port=6001,
-        node_uuid="abc" * 21 + "de",
-        on_peer=lambda ip, port: received.append((ip, port)),
-        running_flag=lambda: not stop_flag[0],
-        blockchain=None,
-    )
+        rdv = RendezvousDiscovery(
+            tcp_port=6001,
+            node_uuid="abc" * 21 + "de",
+            on_peer=lambda ip, port: received.append((ip, port)),
+            running_flag=lambda: not stop_flag[0],
+            blockchain=None,
+        )
 
-    ok = rdv.start()
-    print(f"  start() retornou: {ok}")
-    st = rdv.get_status()
-    print(f"  status: {json.dumps(st, ensure_ascii=False)}")
+        ok = rdv.start()
+        st = rdv.get_status()
+        print(f"         start()={ok}, status={json.dumps(st, ensure_ascii=False)}")
 
-    if ok:
-        print("  [info] mongo estava configurado — backend ativo")
-        assert st["backend"] == "mongo"
-    else:
-        print("  [ok] sem mongo → virou no-op (esperado em dev)")
+        if ok:
+            print("         [info] mongo estava configurado — backend ativo")
+            assert st["backend"] == "mongo"
+        else:
+            print("         [ok] sem mongo → virou no-op (esperado em dev)")
 
-    # ---- 2. Stop funciona ----
-    rdv.stop()
-    print(f"  [ok] stop() — is_active={rdv.is_active()}")
+        rdv.stop()
+        assert rdv.is_active() is False
+        assert rdv.backend_name() in ("none", "mongo")
+    _check("start/stop sem mongo → no-op", t1)
 
-    # ---- 3. Backend name ----
-    print(f"  [info] backend_name = {rdv.backend_name()}")
+    # ---- 2. Validação: on_peer=None deve falhar ----
+    def t2():
+        try:
+            RendezvousDiscovery(
+                tcp_port=6001,
+                node_uuid="x" * 66,
+                on_peer=None,  # type: ignore
+                running_flag=lambda: True,
+            )
+            raise AssertionError("deveria rejeitar on_peer=None")
+        except TypeError as e:
+            assert "on_peer" in str(e)
+    _check("on_peer=None rejeitado com TypeError", t2)
 
-    # ---- 4. Instanciação com sign_fn (compat) ----
-    rdv2 = RendezvousDiscovery(
-        tcp_port=6002,
-        node_uuid="def" * 21 + "ab",
-        on_peer=lambda ip, port: None,
-        running_flag=lambda: False,
-        sign_fn=lambda data: b"fake_sig",
-        blockchain=None,
-    )
-    print(f"  [ok] instancia com sign_fn: backend={rdv2.backend_name()}")
+    # ---- 3. Validação: running_flag=None ----
+    def t3():
+        try:
+            RendezvousDiscovery(
+                tcp_port=6001,
+                node_uuid="x" * 66,
+                on_peer=lambda ip, p: None,
+                running_flag=None,  # type: ignore
+            )
+            raise AssertionError("deveria rejeitar running_flag=None")
+        except TypeError as e:
+            assert "running_flag" in str(e)
+    _check("running_flag=None rejeitado com TypeError", t3)
 
-    print("RendezvousDiscovery OK.")
+    # ---- 4. sign_fn não-callable: só avisa, não quebra ----
+    def t4():
+        rdv = RendezvousDiscovery(
+            tcp_port=6001,
+            node_uuid="x" * 66,
+            on_peer=lambda ip, p: None,
+            running_flag=lambda: False,
+            sign_fn="not-callable",  # type: ignore
+        )
+        # sign_fn foi zerado (None), não quebrou
+        assert rdv.sign_fn is None
+    _check("sign_fn não-callable → avisa mas não quebra", t4)
+
+    # ---- 5. Idempotência: start() x2 sem mongo ----
+    def t5():
+        rdv = RendezvousDiscovery(
+            tcp_port=6001,
+            node_uuid="x" * 66,
+            on_peer=lambda ip, p: None,
+            running_flag=lambda: True,
+        )
+        r1 = rdv.start()
+        r2 = rdv.start()
+        assert r1 == r2, f"idempotente: {r1} vs {r2}"
+    _check("start() idempotente", t5)
+
+    # ---- 6. is_active() antes do start ----
+    def t6():
+        rdv = RendezvousDiscovery(
+            tcp_port=6001,
+            node_uuid="x" * 66,
+            on_peer=lambda ip, p: None,
+            running_flag=lambda: True,
+        )
+        assert rdv.is_active() is False
+        assert rdv.backend_name() == "none"
+    _check("is_active()=False antes de start()", t6)
+
+    # ---- 7. stop() em nunca-iniciado: não crasha ----
+    def t7():
+        rdv = RendezvousDiscovery(
+            tcp_port=6001,
+            node_uuid="x" * 66,
+            on_peer=lambda ip, p: None,
+            running_flag=lambda: True,
+        )
+        rdv.stop()  # não deve crashar
+        rdv.stop()  # nem duas vezes
+    _check("stop() em nunca-iniciado: OK", t7)
+
+    # ---- 8. _short_uuid ----
+    def t8():
+        rdv1 = RendezvousDiscovery(
+            tcp_port=6001, node_uuid="abc",
+            on_peer=lambda ip, p: None, running_flag=lambda: True,
+        )
+        assert rdv1._short_uuid() == "abc"  # <=16 chars, não trunca
+
+        rdv2 = RendezvousDiscovery(
+            tcp_port=6001, node_uuid="a" * 66,
+            on_peer=lambda ip, p: None, running_flag=lambda: True,
+        )
+        assert rdv2._short_uuid() == "a" * 16 + "..."
+
+        rdv3 = RendezvousDiscovery(
+            tcp_port=6001, node_uuid="",
+            on_peer=lambda ip, p: None, running_flag=lambda: True,
+        )
+        assert rdv3._short_uuid() == ""
+    _check("_short_uuid trunca só quando >16 chars", t8)
+
+    # ---- 9. Instanciação com sign_fn (compat com v1.0) ----
+    def t9():
+        rdv = RendezvousDiscovery(
+            tcp_port=6002,
+            node_uuid="def" * 21 + "ab",
+            on_peer=lambda ip, port: None,
+            running_flag=lambda: False,
+            sign_fn=lambda data: b"fake_sig",
+            blockchain=None,
+        )
+        assert callable(rdv.sign_fn)
+    _check("sign_fn callable preservado (compat)", t9)
+
+    print()
+    print("=" * 60)
+    if failures:
+        print(f" FALHAS: {len(failures)} teste(s)")
+        for f in failures:
+            print(f"   - {f}")
+        sys.exit(1)
+    print(" TODOS OS TESTES PASSARAM")
+    print("=" * 60)
