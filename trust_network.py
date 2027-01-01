@@ -1,38 +1,14 @@
-# trust_network.py — Rede de confiança e reputação do BRN (v3.15.4)
+# trust_network.py — Rede de confiança e reputação do BRN (v3.15.4-rev1)
 # ================================================================
-# v3.15.4 (2026-12-23) — FIXES DE PERSISTÊNCIA E VALIDADOR:
-#   [FIX] flush() agora retorna bool (True se persistiu, False se
-#         falhou). Antes retornava None e save() sempre retornava
-#         True mesmo quando flush falhava silenciosamente — enganava
-#         main.py::_ensure_local_validator_promoted e
-#         validator_manager::mode_promote, marcando persisted=True
-#         sem ter gravado o JSON (admin reiniciava, promoção perdida).
-#   [FIX] remove_ghosts() guarda n.public_key contra None. Antes,
-#         um nó legado com "public_key": null em trust_network.json
-#         causava AttributeError: 'NoneType' object has no attribute
-#         'lower' — crashava remove_ghosts() inteiro.
-#   [FIX] get_top_validators() e get_active_validators() NÃO caem
-#         mais para o dict key (pk) quando n.public_key é vazio/None.
-#         Antes, um validator sem public_key vazava o dict key (IP
-#         ou node_id) na lista de validadores, inflando o quórum:
-#         blockchain._required_signatures() exigia N+1 sigs quando
-#         só N peers reais existiam → bloco rejeitado para sempre.
-#         Agora: skip com log.debug.
-#   [KEEP] 100% do v3.15.3: add_or_update_node, flush com reset de
-#         _dirty, dedup por n.public_key, register_node com isinstance,
-#         save() como alias, probe_and_prune, handle_ping,
-#         register_new_validator, record_block_signed (auto-promote),
-#         apply_decay, remove_ghosts (com fix), _prune_inactive,
-#         flush com assinatura Ed25519 do Origin, pin
-#         BRN_ORIGIN_PUBKEY, merge local para clientes.
-#
-# v3.15.3 (2026-12-21) — FIXES CRÍTICOS DO PIPELINE MULTI-SIG:
-#   [FIX CRÍTICO] Adicionado método add_or_update_node(...)
-#   [FIX] flush() para clientes agora reseta _dirty=False
-#   [FIX] get_top_validators() e get_active_validators() dedup por n.public_key
-#   [FIX] register_node() valida tipos antes de .strip()
-#   [NEW] save() como alias de flush()
-#   [KEEP] 100% do v3.15.2
+# v3.15.4-rev1:
+#   [FIX] _probe_one() e probe_and_prune() recebem tcp_timeout e
+#         http_timeout explicitamente — sem mutar globais de módulo.
+#   [FIX] shutdown() aguarda _flush_thread brevemente com try/except.
+#   [FIX] Nomes de arquivo temporário em flush() incluem thread_id
+#         para evitar colisão concorrente.
+#   [FIX] record_share_submitted() recalcula success_rate em shares
+#         válidos e inválidos.
+#   [KEEP] 100% das APIs, persistência e fixes do v3.15.4.
 # ================================================================
 from __future__ import annotations
 
@@ -237,19 +213,24 @@ class TrustNetwork:
             self.flush()
 
     def set_origin_pubkey(self, pk: str) -> None:
-        self._origin_pubkey = (pk or "").strip().lower()
-        if self._origin_pubkey:
+        with self._lock:
+            self._origin_pubkey = (pk or "").strip().lower()
+            origin_pk = self._origin_pubkey
+        if origin_pk:
             log.info("[TrustNetwork] origin_pubkey=%s… (protegida)",
-                     self._origin_pubkey[:16])
+                     origin_pk[:16])
 
     def set_local_pubkey(self, pk: str) -> None:
-        self._local_pubkey = (pk or "").strip().lower()
-        if self._local_pubkey:
+        with self._lock:
+            self._local_pubkey = (pk or "").strip().lower()
+            local_pk = self._local_pubkey
+        if local_pk:
             log.info("[TrustNetwork] local_pubkey=%s… (protegida do probe)",
-                     self._local_pubkey[:16])
+                     local_pk[:16])
 
     def get_local_pubkey(self) -> str:
-        return self._local_pubkey
+        with self._lock:
+            return self._local_pubkey
 
     @staticmethod
     def _split_addr(addr: str, default_port: int) -> tuple:
@@ -309,8 +290,10 @@ class TrustNetwork:
             return None
         url = f"http://{ip}:{int(port)}/api/trust/ping"
         try:
+            with self._lock:
+                local_pk = self._local_pubkey
             body = json.dumps({
-                "pubkey": self._local_pubkey,
+                "pubkey": local_pk,
                 "from": os.environ.get("BRN_PEER_ID", ""),
             }).encode()
             req = urllib.request.Request(
@@ -332,20 +315,22 @@ class TrustNetwork:
         except Exception:
             return None
 
-    def _probe_one(self, pubkey: str, addr: str) -> Dict:
+    def _probe_one(self, pubkey: str, addr: str,
+                   tcp_timeout: float = PROBE_TCP_TIMEOUT,
+                   http_timeout: float = PROBE_HTTP_TIMEOUT) -> Dict:
         t0 = time.time()
         ip, p2p_port = self._split_addr(addr, PROBE_P2P_PORT_DEFAULT)
         if not ip:
             return {"alive": False, "source": "none", "height": -1,
                     "elapsed_ms": 0}
 
-        r = self._tcp_ping(ip, p2p_port, PROBE_TCP_TIMEOUT)
+        r = self._tcp_ping(ip, p2p_port, tcp_timeout)
         if r is not None and r.get("height", -1) >= 0:
             return {"alive": True, "source": "tcp",
                     "height": int(r["height"]),
                     "elapsed_ms": int((time.time() - t0) * 1000)}
 
-        r2 = self._http_ping(ip, PROBE_HTTP_PORT, PROBE_HTTP_TIMEOUT)
+        r2 = self._http_ping(ip, PROBE_HTTP_PORT, http_timeout)
         if r2 is not None and r2.get("pong"):
             return {"alive": True, "source": "http",
                     "height": int(r2.get("height", -1)),
@@ -359,8 +344,6 @@ class TrustNetwork:
                         tcp_timeout: Optional[float] = None,
                         max_fails: Optional[int] = None,
                         local_pubkey: Optional[str] = None) -> dict:
-        global PROBE_TCP_TIMEOUT, PROBE_HTTP_TIMEOUT
-
         if not PROBE_ENABLED:
             return {"ok": False, "msg": "probe desabilitado por env",
                     "probed": 0, "alive": 0, "pruned": [], "still_dead": []}
@@ -368,9 +351,6 @@ class TrustNetwork:
         t_max_fails = int(max_fails if max_fails is not None else PROBE_MAX_FAILS)
         t_http = float(http_timeout if http_timeout is not None else PROBE_HTTP_TIMEOUT)
         t_tcp = float(tcp_timeout if tcp_timeout is not None else PROBE_TCP_TIMEOUT)
-
-        _prev_tcp, _prev_http = PROBE_TCP_TIMEOUT, PROBE_HTTP_TIMEOUT
-        PROBE_TCP_TIMEOUT, PROBE_HTTP_TIMEOUT = t_tcp, t_http
 
         if local_pubkey:
             local_pk = local_pubkey.strip().lower()
@@ -398,6 +378,7 @@ class TrustNetwork:
         origin_marked = False
 
         with self._lock:
+            origin_pk = self._origin_pubkey
             snapshot = [
                 (nid, (n.public_key or "").lower(),
                  n.peer_addr or "", bool(n.is_validator))
@@ -421,12 +402,14 @@ class TrustNetwork:
                 alive_count += 1
                 continue
 
-            if self._origin_pubkey and pk == self._origin_pubkey:
-                ip, p2p_port = self._split_addr(peer_addr, PROBE_P2P_PORT_DEFAULT)
+            if origin_pk and pk == origin_pk:
+                ip, _ = self._split_addr(peer_addr, PROBE_P2P_PORT_DEFAULT)
                 probe_res = {"alive": False, "source": "none"}
                 if ip:
                     probed += 1
-                    probe_res = self._probe_one(pk, peer_addr)
+                    probe_res = self._probe_one(pk, peer_addr,
+                                                tcp_timeout=t_tcp,
+                                                http_timeout=t_http)
                 with self._lock:
                     n = self.nodes.get(nid)
                     if n is not None:
@@ -451,7 +434,9 @@ class TrustNetwork:
                 continue
 
             probed += 1
-            probe_res = self._probe_one(pk, peer_addr)
+            probe_res = self._probe_one(pk, peer_addr,
+                                        tcp_timeout=t_tcp,
+                                        http_timeout=t_http)
             with self._lock:
                 n = self.nodes.get(nid)
                 if n is None:
@@ -510,16 +495,17 @@ class TrustNetwork:
                 self._mark_dirty()
 
         cutoff = now - 3600
-        self._pruned_history = [
-            h for h in self._pruned_history if h.get("ts", 0) >= cutoff
-        ]
-
-        PROBE_TCP_TIMEOUT, PROBE_HTTP_TIMEOUT = _prev_tcp, _prev_http
+        with self._lock:
+            self._pruned_history = [
+                h for h in self._pruned_history if h.get("ts", 0) >= cutoff
+            ]
+            if pruned:
+                self._mark_dirty()
+            total_after = len(self.nodes)
 
         elapsed = int((time.time() - t_start) * 1000)
 
         if pruned:
-            self._mark_dirty()
             log.warning(
                 "[TrustNetwork] probe_and_prune: %d removido(s), %d vivo(s), "
                 "%d com falha pendente (%.0fms)",
@@ -541,7 +527,7 @@ class TrustNetwork:
             "elapsed_ms": elapsed,
             "local_marked": local_marked,
             "origin_marked": origin_marked,
-            "total_nodes_after": len(self.nodes),
+            "total_nodes_after": total_after,
         }
 
     def handle_ping(self, pubkey: str, address: str = "",
@@ -641,13 +627,9 @@ class TrustNetwork:
                  pk[:16], "sim" if self.is_origin else "não")
         return True
 
-    # ============================================================
-    # add_or_update_node — API de alto nível
-    # ============================================================
     def add_or_update_node(self, pubkey: str, trust_score: float = 500.0,
                            is_validator: bool = False, address: str = "",
                            peer_addr: str = "", node_id: str = "") -> NodeRecord:
-        """Adiciona ou atualiza um nó no trust (API de alto nível)."""
         pk = (pubkey or "").strip().lower() if isinstance(pubkey, str) else ""
         if not pk:
             raise ValueError("add_or_update_node: pubkey vazia")
@@ -696,11 +678,6 @@ class TrustNetwork:
                         existing.validator_since = now
                 existing.update_trust_level()
                 self._mark_dirty()
-                log.info(
-                    "[TrustNetwork] add_or_update_node: %s… atualizado "
-                    "(score=%.0f, is_validator=%s)",
-                    pk[:16], existing.trust_score, existing.is_validator,
-                )
                 return existing
 
             n = NodeRecord(
@@ -724,21 +701,14 @@ class TrustNetwork:
             if n.node_id and n.node_id != pk and n.node_id not in self.nodes:
                 self.nodes[n.node_id] = n
             self._mark_dirty()
-            log.info(
-                "[TrustNetwork] add_or_update_node: NOVO %s… "
-                "(score=%.0f, is_validator=%s)",
-                pk[:16], trust_score, n.is_validator,
-            )
             return n
 
     def register_node(self, node_id: str, address: str = "",
                       public_key: str = "",
                       peer_addr: str = "") -> NodeRecord:
-        """Registra (ou atualiza) um nó no trust."""
         nid = (node_id or "").strip() if isinstance(node_id, str) else ""
         if not nid:
             raise ValueError("register_node: node_id vazio")
-
         if not isinstance(public_key, str):
             raise ValueError(
                 f"register_node: public_key deve ser str "
@@ -783,13 +753,8 @@ class TrustNetwork:
             n.update_trust_level()
             self.nodes[nid] = n
             if pk and pk != nid:
-                self.nodes[pk] = n  # alias por pubkey
+                self.nodes[pk] = n
             self._mark_dirty()
-            log.info(
-                "[TrustNetwork] register_node: novo %s… (pk=%s…, addr=%s)",
-                nid[:12], pk[:16] if pk else "?",
-                peer or addr or "?",
-            )
             return n
 
     def register_new_validator(self, pubkey: str, address: str = "",
@@ -816,19 +781,11 @@ class TrustNetwork:
                     last_seen=time.time(),
                     connected=False,
                 )
-                log.info(
-                    "[TrustNetwork] register_new_validator: NOVO %s… score=%.0f",
-                    pk[:16], score,
-                )
             else:
                 if existing.trust_score < score and not existing.banned:
                     existing.trust_score = score
                     existing.update_trust_level()
                 existing.last_seen = time.time()
-                log.info(
-                    "[TrustNetwork] register_new_validator: %s… já existe, last_seen atualizado",
-                    pk[:16],
-                )
             n = self.nodes[pk]
             self._mark_dirty()
             return {
@@ -855,17 +812,11 @@ class TrustNetwork:
             if (n.blocks_signed >= AUTO_PROMOTE_MIN_BLOCKS
                     and n.trust_score < AUTO_PROMOTE_SCORE
                     and not n.banned):
-                old = n.trust_score
                 n.trust_score = AUTO_PROMOTE_SCORE
                 n.update_trust_level()
                 if not n.validator_since:
                     n.validator_since = time.time()
                 n.is_validator = True
-                log.warning(
-                    "[TrustNetwork] AUTO-PROMOÇÃO: %s… %.0f → %.0f após "
-                    "%d blocos assinados",
-                    nid[:16], old, AUTO_PROMOTE_SCORE, n.blocks_signed,
-                )
                 self._mark_dirty()
 
     def heartbeat(self, pubkey: str) -> None:
@@ -908,25 +859,9 @@ class TrustNetwork:
                 n.banned = True
                 n.ban_reason = reason or f"score atingiu {MIN_TRUST_SCORE}"
                 n.update_trust_level()
-                log.warning(
-                    "[TrustNetwork] BAN: %s… score=%.0f (%s)",
-                    pk[:16], n.trust_score, n.ban_reason,
-                )
             self._mark_dirty()
 
-    # ============================================================
-    # get_top_validators / get_active_validators
-    # [FIX v3.15.4] skip empty public_key — não cai para dict key
-    # ============================================================
     def get_top_validators(self, count: int = MAX_VALIDATORS) -> List[str]:
-        """Top N validadores por trust_score. Não exige connected.
-
-        [FIX v3.15.4] NÃO cai mais para o dict key (pk) quando
-        n.public_key é vazio/None. Antes, um validator sem public_key
-        vazava o dict key (IP/node_id) na lista, inflando o quórum
-        exigido por blockchain._required_signatures() → bloco
-        rejeitado para sempre.
-        """
         try:
             count = max(1, int(count))
         except (TypeError, ValueError):
@@ -937,7 +872,6 @@ class TrustNetwork:
             for pk, n in self.nodes.items():
                 if not n.is_validator or n.banned:
                     continue
-                # [FIX v3.15.4] Só considera public_key real — nunca dict key
                 real_pk = (n.public_key or "").strip().lower()
                 if not real_pk:
                     log.debug(
@@ -954,10 +888,6 @@ class TrustNetwork:
         return [pk for pk, _ in candidates[:count]]
 
     def get_active_validators(self, count: int = MAX_VALIDATORS) -> List[str]:
-        """Top N validadores ATIVOS (connected ou last_seen recente).
-
-        [FIX v3.15.4] Mesma correção: skip empty public_key.
-        """
         try:
             count = max(1, int(count))
         except (TypeError, ValueError):
@@ -972,7 +902,6 @@ class TrustNetwork:
                     continue
                 if not (n.connected or n.last_seen >= cutoff):
                     continue
-                # [FIX v3.15.4] Só considera public_key real
                 real_pk = (n.public_key or "").strip().lower()
                 if not real_pk:
                     log.debug(
@@ -1074,12 +1003,9 @@ class TrustNetwork:
                                    "share válido submetido")
             else:
                 n.invalid_shares += 1
-                try:
-                    total = n.valid_shares + n.invalid_shares
-                    n.success_rate = (n.valid_shares / total * 100.0
-                                      if total > 0 else 100.0)
-                except Exception:
-                    pass
+            total = n.valid_shares + n.invalid_shares
+            n.success_rate = (n.valid_shares / total * 100.0
+                              if total > 0 else 100.0)
             self._mark_dirty()
 
     def record_reward_distributed(self, pubkey: str) -> None:
@@ -1119,25 +1045,13 @@ class TrustNetwork:
             self.last_decay_time = now
             if n_affected:
                 self._mark_dirty()
-                log.info(
-                    "[TrustNetwork] decay: %.2f pts/dia × %d dia(s) → "
-                    "%d nó(s) afetado(s)",
-                    TRUST_DECAY_DAILY, days, n_affected,
-                )
             return n_affected
 
     def remove_ghosts(self, max_age_s: int = 300) -> int:
-        """Remove nós inativos de baixo score.
-
-        [FIX v3.15.4] Guarda n.public_key contra None — antes,
-        um nó legado com "public_key": null causava AttributeError
-        no .lower() e crashava o método inteiro.
-        """
         now = time.time()
         to_remove = []
         with self._lock:
             for nid, n in list(self.nodes.items()):
-                # [FIX v3.15.4] guard contra None
                 pub = (n.public_key or "").strip().lower()
                 if self._origin_pubkey and pub == self._origin_pubkey:
                     continue
@@ -1183,24 +1097,13 @@ class TrustNetwork:
         if not self.is_origin:
             self._dirty_local = True
 
-    # ============================================================
-    # [FIX v3.15.4] flush retorna bool; save() propaga
-    # ============================================================
+    def _tmp_suffix(self) -> str:
+        return f".tmp.{os.getpid()}.{threading.get_ident()}"
+
     def flush(self) -> bool:
-        """Persiste o estado em disco.
-
-        Retorna:
-          - True: persistiu (ou não havia nada a persistir)
-          - False: falha real de I/O
-
-        [FIX v3.15.4] Antes retornava None e save() não conseguia
-        distinguir sucesso de falha (sempre retornava True).
-        Agora main.py::_ensure_local_validator_promoted e
-        validator_manager::mode_promote podem detectar a falha.
-        """
         with self._lock:
             if not self._dirty and not self._dirty_local:
-                return True  # nada a fazer = sucesso
+                return True
             self._prune_inactive()
             data = {
                 "nodes": {nid: n.to_dict() for nid, n in self.nodes.items()},
@@ -1213,15 +1116,16 @@ class TrustNetwork:
             data_file = self.data_file
             local_file = self.local_file
 
+        suffix = self._tmp_suffix()
         if not is_origin:
             try:
                 data["saved_at"] = time.time()
                 data["client_written"] = True
-                tmp_local = local_file.with_suffix(f".tmp.{os.getpid()}")
+                tmp_local = local_file.with_suffix(suffix)
                 with open(tmp_local, "w", encoding="utf-8") as f:
                     json.dump(data, f, indent=2, ensure_ascii=False)
                 os.replace(tmp_local, local_file)
-                tmp_main = data_file.with_suffix(f".tmp.{os.getpid()}")
+                tmp_main = data_file.with_suffix(suffix)
                 with open(tmp_main, "w", encoding="utf-8") as f:
                     json.dump(data, f, indent=2, ensure_ascii=False)
                 os.replace(tmp_main, data_file)
@@ -1244,11 +1148,11 @@ class TrustNetwork:
                 pub = node_sk.public_key().public_bytes_raw().hex()
                 data["origin_pubkey"] = pub
             data["saved_at"] = time.time()
-            tmp_main = data_file.with_suffix(f".tmp.{os.getpid()}")
+            tmp_main = data_file.with_suffix(suffix)
             with open(tmp_main, "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2, ensure_ascii=False)
             os.replace(tmp_main, data_file)
-            tmp_local = local_file.with_suffix(f".tmp.{os.getpid()}")
+            tmp_local = local_file.with_suffix(suffix)
             try:
                 with open(tmp_local, "w", encoding="utf-8") as f:
                     json.dump(data, f, indent=2, ensure_ascii=False)
@@ -1265,17 +1169,18 @@ class TrustNetwork:
             return False
 
     def save(self) -> bool:
-        """[FIX v3.15.4] Propaga o resultado real de flush().
-
-        Antes sempre retornava True mesmo quando flush() falhava
-        silenciosamente — enganando main.py e validator_manager
-        que marcavam persisted=True sem gravação real.
-        """
         return self.flush()
 
     def shutdown(self) -> None:
         self._stop_flush.set()
-        self.flush()
+        try:
+            self._flush_thread.join(timeout=2.0)
+        except Exception:
+            pass
+        try:
+            self.flush()
+        except Exception as e:
+            log.warning("[TrustNetwork] flush no shutdown falhou: %s", e)
 
     def _load(self) -> None:
         if self.data_file.exists():
@@ -1306,8 +1211,7 @@ class TrustNetwork:
                             log.warning(
                                 "[TrustNetwork] BRN_ORIGIN_PUBKEY não setado — "
                                 "verificando assinatura com a pubkey do próprio "
-                                "arquivo (TOFU inseguro). Defina BRN_ORIGIN_PUBKEY "
-                                "no brn_network.env para pinagem forte."
+                                "arquivo (TOFU inseguro)."
                             )
                             pk_bytes = bytes.fromhex(origin_pub_hex)
                         pk = Ed25519PublicKey.from_public_bytes(pk_bytes)
@@ -1316,8 +1220,7 @@ class TrustNetwork:
                                  " (pinada)" if pinned else " (TOFU)")
                     except Exception as e:
                         log.error(
-                            "[TrustNetwork] ASSINATURA INVÁLIDA! O arquivo foi alterado. "
-                            "(%s)", e,
+                            "[TrustNetwork] ASSINATURA INVÁLIDA! (%s)", e,
                         )
                         if not self.is_origin:
                             data = {"nodes": {}}
@@ -1375,10 +1278,10 @@ class TrustNetwork:
             except Exception as e:
                 log.warning("[TrustNetwork] load local falhou: %s", e)
 
-        # Finalização: pin do origin via env var.
         pinned = (os.environ.get("BRN_ORIGIN_PUBKEY") or "").strip().lower()
         if pinned and len(pinned) == 64:
-            self._origin_pubkey = pinned
+            with self._lock:
+                self._origin_pubkey = pinned
             log.info("[TrustNetwork] origin_pubkey pinada via env: %s…",
                      pinned[:16])
         elif pinned:
@@ -1389,7 +1292,7 @@ class TrustNetwork:
 
         local_pinned = (os.environ.get("BRN_LOCAL_PUBKEY") or "").strip().lower()
         if local_pinned and len(local_pinned) == 64:
-            self._local_pubkey = local_pinned
+            with self._lock:
+                self._local_pubkey = local_pinned
             log.info("[TrustNetwork] local_pubkey pinada via env: %s…",
                      local_pinned[:16])
-                    
