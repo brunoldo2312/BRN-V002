@@ -1,22 +1,51 @@
-"""main.py — Entrypoint do nó BRN (v13.9.33)
+"""main.py — Entrypoint do nó BRN (v13.9.34)
 ================================================================
+v13.9.34 (2027-01-01) — SHUTDOWN E GUARD DE ENV:
+  [FIX CRÍTICO] _shutdown(): adicionado os._exit(0) no fim (removido
+        por engano no v13.9.33). Sem isso, SIGTERM durante o GUI
+        (webview.start() bloqueia o main thread) fazia o signal
+        handler retornar para dentro do webview — o processo NÃO
+        saía até o usuário fechar a janela manualmente. systemd
+        stop travava 90s e caía em SIGKILL (WAL não flushed, trust
+        não persistido). Regressão do v13.9.32.
+  [FIX] _shutdown(): logging.shutdown() antes do os._exit(0) —
+        os._exit pula atexit handlers; sem flush, logs em buffer
+        podem ser perdidos.
+  [FIX] _peer_healer_loop: parse de BRN_PEER_HTTP_PORT/BRN_WEB_PORT
+        agora tem try/except + validação de range. Antes, typo
+        ("abc") no .env crashava a thread Peer-Healer silenciosamente
+        no startup (sem log explicando).
+  [KEEP] 100% do v13.9.33: _STATE_LOCK, _read_json_peers,
+        env port no healer, Wallet instance em _install_sk_local_only,
+        res-is-False check em _ensure_local_validator_promoted,
+        os._exit via atexit fix do v13.9.32.
+
 v13.9.33 (2027-01-01) — ROBUSTEZ DE SK, HEALER E SHUTDOWN:
   [FIX] _install_sk_local_only(): instancia Wallet quando disponível
-        antes de passar para chain.set_local_validator_sk() (com
-        fallback para sk_hex se a API aceitar string).
-  [FIX] _peer_healer_loop(): usa porta HTTP configurável via
-        BRN_PEER_HTTP_PORT / BRN_WEB_PORT (em vez de fixar 5000) e
-        valida _HAS_REQUESTS antes de chamadas HTTP em _auto_mine_loop().
-  [FIX] _shutdown(): sinaliza _stop_bg, aguarda encerramento de
-        threads não-daemon/curtas, persiste TrustNetwork e fecha DB
-        antes de sair (evita truncamento abrupto em WAL).
-  [KEEP] 100% do v13.9.32: compat auto_discovery v2.1, --with-monitor,
-        fast-sync, auto-promote SK, multi-source peers.
+        antes de passar para chain.set_local_validator_sk().
+  [FIX] _peer_healer_loop(): porta HTTP configurável via env.
+  [FIX] _shutdown(): sinaliza _stop_bg, persiste TrustNetwork e
+        fecha DB antes de sair.
+  [KEEP] 100% do v13.9.32.
+
+v13.9.32 (2026-12-23) — COMPAT COM auto_discovery v2.1:
+  [FIX] _read_all_peer_sources(): reconhece peers_discovered.json
+        em formato dict novo {"peers": [...], "active": [...], "ts": ...}.
+  [NEW] --with-monitor: propaga para app_wallet_v3.launch_gui.
+  [KEEP] 100% do v13.9.31.
+
+v13.9.31 (2026-12-23) — INTEGRAÇÃO OPCIONAL DE MÓDULOS CLI:
+  [NEW] _verify_reorg_integration(), _validator_diagnostics_loop(),
+        _sync_global_fallback_loop().
+
+v13.9.30 (2026-12-23) — AUTO-PROMOTE SK + PEER DISCOVERY MULTI-SOURCE:
+  [NEW] _ensure_local_validator_promoted(), _read_all_peer_sources(),
+        --auto-mine, _peer_healer_loop fallback HTTP.
 ================================================================
 """
 from __future__ import annotations
 
-__version__ = "13.9.33"
+__version__ = "13.9.34"
 
 import argparse
 import hashlib
@@ -37,7 +66,7 @@ os.chdir(BASE_DIR)
 try:
     from version import VERSION, BUILD_DATE
 except ImportError:
-    VERSION = "13.9.33"
+    VERSION = "13.9.34"
     BUILD_DATE = "2027-01-01"
 
 try:
@@ -582,7 +611,7 @@ def _sync_global_fallback_loop(peers: list, db_path: str,
 
 
 # ============================================================
-# PEER HEALER
+# PEER HEALER  [FIX v13.9.34] guard no parse de BRN_PEER_HTTP_PORT
 # ============================================================
 def _peer_healer_loop(chain, p2p, stop_evt: threading.Event, interval: int = 15):
     log = logging.getLogger("main")
@@ -603,11 +632,23 @@ def _peer_healer_loop(chain, p2p, stop_evt: threading.Event, interval: int = 15)
         log.info("[Peer-Healer] p2p_unified sem P2PClient — "
                  "usando HTTP GET /api/status como fallback")
 
-    http_port = int(
+    # [FIX v13.9.34] Guard contra env malformado (typo "abc" no .env
+    # crashava a thread Peer-Healer silenciosamente no startup).
+    _raw_http_port = (
         os.environ.get("BRN_PEER_HTTP_PORT")
         or os.environ.get("BRN_WEB_PORT")
         or "5000"
     )
+    try:
+        http_port = int(_raw_http_port)
+        if not (1 <= http_port <= 65535):
+            raise ValueError(f"fora do range 1-65535: {http_port}")
+    except (ValueError, TypeError):
+        log.warning(
+            "[Peer-Healer] BRN_PEER_HTTP_PORT inválido (%r) — usando 5000",
+            _raw_http_port,
+        )
+        http_port = 5000
 
     def _probe_via_http(ip: str, timeout: float = 2.0):
         if not _HAS_REQUESTS:
@@ -1209,7 +1250,7 @@ def _ping_origin(timeout: float = 3.0) -> bool:
         try:
             import urllib.request
             req = urllib.request.Request(f"{pool_url}/api/status",
-                                         headers={"User-Agent": "brn-main/13.9.33"})
+                                         headers={"User-Agent": "brn-main/13.9.34"})
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 return r.status == 200
         except Exception:
@@ -1715,6 +1756,10 @@ def main() -> int:
 
     shutdown_done = threading.Event()
 
+    # [FIX v13.9.34] _shutdown com logging.shutdown() + os._exit(0).
+    # Sem os._exit(0), SIGTERM durante o GUI (webview.start() bloqueia
+    # o main thread) retorna para dentro do webview e o processo NÃO
+    # sai — systemd stop travava 90s → SIGKILL → WAL não flushed.
     def _shutdown(*_):
         if shutdown_done.is_set():
             return
@@ -1740,7 +1785,16 @@ def main() -> int:
             WalletSession().lock()
         except Exception:
             pass
+        # [FIX v13.9.34] flush logs antes do os._exit (os._exit pula
+        # atexit handlers; sem flush, logs em buffer podem se perder)
+        try:
+            logging.shutdown()
+        except Exception:
+            pass
         time.sleep(0.5)
+        # [FIX v13.9.34] CRÍTICO: os._exit(0) garante saída imediata
+        # mesmo se webview.start() estiver bloqueando o main thread
+        os._exit(0)
 
     signal.signal(signal.SIGINT, _shutdown)
     signal.signal(signal.SIGTERM, _shutdown)
