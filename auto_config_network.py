@@ -53,7 +53,7 @@ ENV_EXAMPLE = BASE_DIR / "brn_network.env.example"
 BOOTSTRAP_FILE = BASE_DIR / "bootstrap_peers.json"
 PEER_FILE = BASE_DIR / "brn_tailscale_peer.txt"
 
-DEFAULT_TRACKER_PORT = 9000
+DEFAULT_TRACKER_PORT = 10000
 DEFAULT_P2P_PORT = 6001
 TAILSCALE_CGNAT = ipaddress.ip_network("100.64.0.0/10")
 
@@ -489,7 +489,7 @@ def _self_test() -> int:
         "value'with'apostrophes",
         "",  # vazio
         "100.64.1.5:6001",
-        "http://100.64.1.5:9000",
+        "http://100.64.1.5:10000",
         "[fd00::1]:6001",
         "amazonas#01",  # # no meio sem espaço antes
     ]
